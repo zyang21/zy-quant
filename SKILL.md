@@ -62,11 +62,12 @@ Every strategy, adapter, risk-gate, or backtest change **must** respect these do
    - Order state transitions (`ZyTradeOrderHandler` push callbacks + `reconcile_open_orders()` polling) must acquire `self._order_lock` and settle strictly by incremental `delta_shares = filled_shares - reconciled_shares`.
    - SQLite schema changes in `StateStore._init_db()` must be idempotent (`CREATE TABLE IF NOT EXISTS` + column existence checks before `ALTER TABLE`).
    - `launchd` runs `deploy/run_daemon.sh` with `WorkingDirectory=/tmp`: never assume `cwd` is repo root; never use interactive `sudo` inside daemon/stop scripts (use `sudo -n` with warning fallback); preserve `data/.manual_start` vs. scheduled `StartCalendarInterval` auto-exit semantics (`./deploy/stop.sh --superkill` completely uninstalls `launchd` + `pmset` on Dev hosts).
-6. **Mandatory Multi-Cycle Empirical A/B Benchmark & Operational Simplicity Gate:**
+6. **Mandatory Multi-Cycle Empirical A/B Benchmark & Anti-Over-Engineering Gate:**
+   - **Never over-engineer functions, abstractions, or mathematical formulas:** Every extra state branch, indirection layer, or free parameter in a formula multiplies the risk of silent miscalculation, backtest-to-live divergence, overfitting, and edge-case bugs. Prefer flat, auditable, closed-form arithmetic and single-path control flow where every term has a clear physical/financial meaning.
    - **Never adopt a new strategy concept, indicator, exit rule, or polling cadence on theoretical intuition or a single 1–1.5Y window alone** (single regimes create false `+30%` mirages that vanish or reverse in adjacent years).
    - Every proposed model/rule change **must** run a controlled backtest A/B against the **current baseline** (and relevant **prior practice/model**) across **full multi-regime market cycles (`2021` Bull, `2022` Bear, `2023–2024` Recovery, and `2025–2026` Cycle)** before becoming default.
-   - Compare Net Return, Profit Factor (`PF`), Max Drawdown (`MaxDD`), trade/RPC count, and **system runtime exposure / failure surface**.
-   - **Occam's Reliability Tie-Breaker:** If a higher-frequency, longer-uptime, or higher-complexity design delivers near-equal multi-cycle risk-adjusted return (`PF` / `MaxDD`), **reject it and keep the simpler, shorter-uptime architecture** — less active system open time and fewer moving parts strictly maximize live production reliability.
+   - Compare Net Return, Profit Factor (`PF`), Max Drawdown (`MaxDD`), trade/RPC count, and **code/formula complexity & runtime failure surface**.
+   - **Occam's Reliability Tie-Breaker:** If a more complex formula, extra abstraction, or longer-uptime design delivers near-equal multi-cycle risk-adjusted return (`PF` / `MaxDD`), **reject it and keep the simpler code and shorter-uptime architecture**.
 
 ---
 
@@ -149,7 +150,7 @@ Launch a **separate `Review Agent`** (`task` tool with fresh context, or dedicat
 | **`G5` State, Locks & Recovery** | `_order_lock` + `delta_shares` idempotency intact under concurrent push + poll? SQLite migrations backward-compatible with existing `data/zy_quant_*.db`? |
 | **`G6` Daemon, CLI & Deploy** | `WorkingDirectory=/tmp` imports clean? English-only shell scripts? `.manual_start` vs scheduled auto-exit preserved? Non-interactive `sudo -n`? Web API sanitized against secret leaks? |
 | **`G7` Spec & Test Completeness** | Every bullet in `TODO.md` implemented and covered by deterministic automated tests (no network-flaky unit tests)? |
-| **`G8` Multi-Cycle A/B & Simplicity** | For any strategy/model/cadence change: did a controlled `2021–2026` multi-regime A/B benchmark prove a real upgrade over current & prior baselines (not a backward downgrade or single-window mirage), and does any added runtime/RPC complexity earn its keep? |
+| **`G8` Multi-Cycle A/B & Anti-Over-Engineering** | Did a controlled `2021–2026` multi-regime A/B benchmark prove a real upgrade over current & prior baselines? Is any function, abstraction, or mathematical equation over-engineered where simpler, auditable arithmetic avoids backtest/live miscalculation risk? |
 
 The `Review Agent` must return:
 - Severity-ranked findings (`[CRITICAL]`, `[HIGH]`, `[MEDIUM]`, `[LOW]`) with exact `path/to/file.py:line` references and concrete failure scenarios, ending with **`VERDICT: BLOCK`** or **`VERDICT: APPROVE FOR MERGE`**.
