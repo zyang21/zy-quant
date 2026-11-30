@@ -22,8 +22,7 @@ from zy_quant.intel.regime import MarketRegimeDetector
 from zy_quant.intel.universe_manager import PointInTimeUniverseFilter
 from zy_quant.intel.watchlist_scorer import SwingWatchlistScorer
 from zy_quant.models import Bar, EarningsEvent, OpenPosition, OrderSide, RegimeLight
-from zy_quant.risk.correlation import compute_max_pairwise_correlation
-from zy_quant.risk.mandate_gate import compute_portfolio_heat
+from zy_quant.risk.mandate_gate import evaluate_pure_portfolio_risk
 from zy_quant.strategy.exit_models import ScientificExitAndSizingEngine
 from zy_quant.strategy.indicators import compute_wilder_atr_series
 from zy_quant.strategy.signals import IntradaySignalEngine
@@ -1083,6 +1082,7 @@ class BacktestEngine:
             avail_cash = cash - sum(qp.notional_usd for qp, _ in queued_next_open)
             queued_active_buys: List[Dict[str, Any]] = [
                 {
+                    "symbol": qp.symbol,
                     "shares": qp.shares,
                     "filled_shares": 0.0,
                     "limit_price": qp.limit_price,
@@ -1102,10 +1102,8 @@ class BacktestEngine:
                 if sym in batch_pending_syms:
                     continue
                 buys_today = sum(1 for bd in buy_dates if bd == cur_d) + len(queued_next_open)
-                if buys_today >= tier.max_trades_per_day:
-                    break
                 buys_7d = sum(1 for bd in buy_dates if (cur_d - bd).days <= 7) + len(queued_next_open)
-                if buys_7d >= tier.max_trades_per_week:
+                if buys_today >= tier.max_trades_per_day or buys_7d >= tier.max_trades_per_week:
                     break
 
                 sector = str(cand_row["sector"])
@@ -1140,45 +1138,31 @@ class BacktestEngine:
                 if plan is None or st != "APPROVED":
                     continue
 
-                # Single-Asset Cap + Portfolio Heat (Principal & Open-Equity Drawdown) + Sector Cap + 60d Correlation
-                is_etf = sector.endswith("_ETF")
-                single_cap = (
-                    min(tier.max_position_pct, tier.max_sector_etf_pct if is_etf else tier.max_single_equity_pct)
-                    if (tier.enforce_swing_caps or tier.max_concurrent_positions >= 3)
-                    else tier.max_position_pct
-                )
-                if (plan.notional_usd / max(1.0, curr_eq)) > single_cap + 1e-6:
-                    continue
-
-                heat = compute_portfolio_heat(positions, queued_active_buys, curr_eq)
-                if (heat.principal_heat_usd + plan.total_risk_usd) / max(1.0, curr_eq) > tier.max_portfolio_heat_pct + 1e-6:
-                    continue
-                if (heat.open_drawdown_heat_usd + plan.total_risk_usd) / max(1.0, curr_eq) > tier.max_drawdown_heat_pct + 1e-6:
-                    continue
-
-                sec_notional = sum(
-                    p.shares * p.entry_price for p in positions.values() if p.sector == sector
-                ) + sum(
-                    qp.shares * qp.limit_price for qp, _ in queued_next_open if qp.sector == sector
-                )
-                if (sec_notional + plan.notional_usd) / max(1.0, curr_eq) > tier.max_sector_weight_pct + 1e-6:
-                    continue
-
+                # Delegate all portfolio risk & correlation checks to the single shared pure kernel!
                 corr_ref_d = add_trading_days(cur_d, 1) if include_today_1d else cur_d
-                max_corr, _ = compute_max_pairwise_correlation(
-                    candidate_symbol=sym,
-                    comparison_symbols=batch_pending_syms,
+                risk_dec = evaluate_pure_portfolio_risk(
+                    plan=plan,
+                    tier=tier,
+                    account_equity_usd=curr_eq,
+                    open_positions=positions,
+                    active_buys=queued_active_buys,
+                    extra_pending_symbols=batch_pending_syms,
+                    daily_pnl_usd=daily_realized_pnl.get(cur_d, 0.0),
+                    buys_today=buys_today,
+                    buys_7d=buys_7d,
                     daily_bars_map=symbol_daily,
                     as_of_date=corr_ref_d,
-                    lookback_days=self.settings.strategy_cfg.swing.correlation_lookback_days,
+                    enforce_swing_heat=True,
+                    corr_lookback_days=self.settings.strategy_cfg.swing.correlation_lookback_days,
                 )
-                if max_corr is not None and max_corr > tier.max_pair_corr:
+                if not risk_dec.allowed:
                     continue
 
                 if clock_mode == "1d":
                     queued_next_open.append((plan, sig))
                     queued_active_buys.append(
                         {
+                            "symbol": plan.symbol,
                             "shares": plan.shares,
                             "filled_shares": 0.0,
                             "limit_price": plan.limit_price,

@@ -588,6 +588,107 @@ class TradingDaemon:
             and held_qty >= expected_shares - 1e-5
         )
 
+    def submit_broker_exit_order(
+        self,
+        cid: str,
+        pos: OpenPosition,
+        shares_to_sell: float,
+        limit_price: float,
+        note: str,
+        is_partial_exit: bool,
+        prev_stop: float,
+        prev_scaled_out: bool,
+        prev_breakeven: bool,
+        prev_earnings_date: Optional[str] = None,
+    ) -> bool:
+        """
+        Single shared async broker SELL state machine (used by both `DailySwingPipeline` and `run_cycle`):
+          1. Reverts premature in-memory flags (`scaled_out`, `current_stop`, `earnings_cushion_applied_date`) until fill.
+          2. Pre-reduces server-side `GTC STOP` qty on partial scale-outs (freeing `can_sell_qty`) or cancels/verifies
+             dead `GTC STOP` before full exits (preventing dual-SELL short-flips).
+          3. Verifies live SQLite share count under `_order_lock`, submits `place_limit_order(SELL)`,
+             and restores full `GTC STOP` coverage immediately if `place_limit_order` rejects!
+        """
+        sym = pos.symbol
+        prior_stop_oid = pos.broker_stop_order_id
+        pos.earnings_cushion_applied_date = prev_earnings_date
+
+        if is_partial_exit:
+            pos.scaled_out = prev_scaled_out
+            pos.current_stop = prev_stop
+            pos.breakeven_armed = prev_breakeven
+            if prior_stop_oid and self.settings.strategy_cfg.daemon.place_server_side_stop:
+                rem_sh = round(pos.shares - shares_to_sell, 6)
+                reduced_oid = self._place_stop_order(sym, rem_sh, prev_stop, prior_stop_oid)
+                if not reduced_oid or not getattr(self.gateway, "last_stop_sync_ok", True):
+                    self.store.update_order_status(
+                        cid,
+                        status=OrderStatus.FAILED,
+                        reason=f"{note} | Aborted partial SELL: could not reduce GTC stop qty",
+                    )
+                    return False
+                pos.broker_stop_order_id = reduced_oid
+        elif prior_stop_oid:
+            if not self._cancel_or_verify_dead_stop(sym, prior_stop_oid, pos.shares):
+                self.store.update_order_status(
+                    cid,
+                    status=OrderStatus.FAILED,
+                    reason=f"{note} | Aborted SELL: existing GTC stop {prior_stop_oid} cancel failed",
+                )
+                return False
+            pos.broker_stop_order_id = None
+
+        with self._order_lock:
+            live_p = self.store.get_positions().get(sym)
+            if live_p is None or abs(live_p.shares - pos.shares) > 1e-5:
+                self.store.update_order_status(
+                    cid,
+                    status=OrderStatus.CANCELLED,
+                    reason=f"{note} | Position changed concurrently before SELL submit",
+                )
+                return False
+            self.store.upsert_position(pos)
+
+        b_oid = self.gateway.place_limit_order(sym, OrderSide.SELL, shares_to_sell, limit_price, remark=cid)
+        if self._mark_order_submitted_safely(cid, b_oid, f"{note} | Broker rejected SELL"):
+            return True
+
+        if self.settings.strategy_cfg.daemon.place_server_side_stop:
+            with self._order_lock:
+                rem_p = self.store.get_positions().get(sym)
+                if rem_p is not None and rem_p.shares > 1e-5:
+                    restored_oid = self._place_stop_order(
+                        sym, rem_p.shares, rem_p.current_stop, rem_p.broker_stop_order_id
+                    )
+                    if restored_oid and getattr(self.gateway, "last_stop_sync_ok", True):
+                        rem_p.broker_stop_order_id = restored_oid
+                        self.store.upsert_position(rem_p)
+        return False
+
+    def commit_ratcheted_position(
+        self, pos: OpenPosition, prev_stop: float, prev_breakeven: bool
+    ) -> None:
+        """
+        Thread-safe upward stop ratchet commit: verifies `pos.symbol` was not concurrently closed
+        by a push callback and reverts `current_stop` / `breakeven_armed` if broker modify RPC failed.
+        """
+        sym = pos.symbol
+        with self._order_lock:
+            live_p = self.store.get_positions().get(sym)
+            if live_p is None or abs(live_p.shares - pos.shares) > 1e-5:
+                return
+            if pos.current_stop > prev_stop and self.settings.strategy_cfg.daemon.place_server_side_stop:
+                new_st_oid = self._place_stop_order(
+                    sym, pos.shares, pos.current_stop, live_p.broker_stop_order_id
+                )
+                if new_st_oid and getattr(self.gateway, "last_stop_sync_ok", True):
+                    pos.broker_stop_order_id = new_st_oid
+                else:
+                    pos.current_stop = prev_stop
+                    pos.breakeven_armed = prev_breakeven
+                    pos.broker_stop_order_id = live_p.broker_stop_order_id
+            self.store.upsert_position(pos)
+
     def _handle_protective_stop_update(
         self, pos: OpenPosition, update: BrokerOrderUpdate
     ) -> Optional[str]:
@@ -1036,63 +1137,19 @@ class TradingDaemon:
                     created_at=now,
                 ):
                     if has_target_acc:
-                        # Async broker lifecycle (SIMULATE sub-account or REAL):
-                        # Keep position intact in SQLite until ZyTradeOrderHandler / sync_open_orders confirms fill!
-                        prior_stop_oid = pos.broker_stop_order_id
-                        if is_scale_out:
-                            pos.scaled_out = prev_scaled_out
-                            pos.current_stop = prev_stop
-                            pos.breakeven_armed = prev_be_armed
-                            if prior_stop_oid and self.settings.strategy_cfg.daemon.place_server_side_stop:
-                                rem_sh = round(pos.shares - action.shares_to_sell, 6)
-                                reduced_oid = self._place_stop_order(
-                                    sym, rem_sh, prev_stop, prior_stop_oid
-                                )
-                                if not reduced_oid or not getattr(self.gateway, "last_stop_sync_ok", True):
-                                    self.store.update_order_status(
-                                        cid,
-                                        status=OrderStatus.FAILED,
-                                        reason=f"{action.note} | Aborted scale-out SELL: could not reduce GTC stop qty",
-                                    )
-                                    continue
-                                pos.broker_stop_order_id = reduced_oid
-                        elif prior_stop_oid:
-                            if not self._cancel_or_verify_dead_stop(sym, prior_stop_oid, pos.shares):
-                                self.store.update_order_status(
-                                    cid,
-                                    status=OrderStatus.FAILED,
-                                    reason=f"{action.note} | Aborted SELL: existing stop {prior_stop_oid} cancel failed",
-                                )
-                                continue
-                            pos.broker_stop_order_id = None
-                        with self._order_lock:
-                            live_p = self.store.get_positions().get(sym)
-                            if live_p is None or abs(live_p.shares - pos.shares) > 1e-5:
-                                self.store.update_order_status(
-                                    cid,
-                                    status=OrderStatus.CANCELLED,
-                                    reason=f"{action.note} | Position changed concurrently before SELL submit",
-                                )
-                                continue
-                            self.store.upsert_position(pos)
-
-                        broker_oid = self.gateway.place_limit_order(
-                            sym, OrderSide.SELL, action.shares_to_sell, action.exit_price, remark=cid
-                        )
-                        if self._mark_order_submitted_safely(
-                            cid, broker_oid, f"{action.note} | Broker rejected SELL submission"
+                        if self.submit_broker_exit_order(
+                            cid=cid,
+                            pos=pos,
+                            shares_to_sell=action.shares_to_sell,
+                            limit_price=action.exit_price,
+                            note=action.note,
+                            is_partial_exit=is_scale_out,
+                            prev_stop=prev_stop,
+                            prev_scaled_out=prev_scaled_out,
+                            prev_breakeven=prev_be_armed,
+                            prev_earnings_date=pos.earnings_cushion_applied_date,
                         ):
                             exits_triggered.append(f"{sym} SUBMITTED ({action.note})")
-                        elif self.settings.strategy_cfg.daemon.place_server_side_stop:
-                            with self._order_lock:
-                                rem_p = self.store.get_positions().get(sym)
-                                if rem_p is not None and rem_p.shares > 1e-5:
-                                    restored_oid = self._place_stop_order(
-                                        sym, rem_p.shares, rem_p.current_stop, rem_p.broker_stop_order_id
-                                    )
-                                    if restored_oid and getattr(self.gateway, "last_stop_sync_ok", True):
-                                        rem_p.broker_stop_order_id = restored_oid
-                                        self.store.upsert_position(rem_p)
                     else:
                         # PAPER-LOCAL mode (no Futu sub-account): preserve immediate virtual fill
                         self._settle_paper_local_sell(
@@ -1109,24 +1166,7 @@ class TradingDaemon:
                             open_positions.pop(sym, None)
                         exits_triggered.append(f"{sym} ({action.note})")
             else:
-                # If Chandelier / Breakeven ratcheted stop upward, sync protective stop under _order_lock!
-                with self._order_lock:
-                    live_p = self.store.get_positions().get(sym)
-                    if live_p is not None and abs(live_p.shares - pos.shares) <= 1e-5:
-                        if (
-                            pos.current_stop > prev_stop
-                            and self.settings.strategy_cfg.daemon.place_server_side_stop
-                        ):
-                            new_st_oid = self._place_stop_order(
-                                sym, pos.shares, pos.current_stop, live_p.broker_stop_order_id
-                            )
-                            if new_st_oid and getattr(self.gateway, "last_stop_sync_ok", True):
-                                pos.broker_stop_order_id = new_st_oid
-                            else:
-                                pos.current_stop = prev_stop
-                                pos.breakeven_armed = prev_be_armed
-                                pos.broker_stop_order_id = live_p.broker_stop_order_id
-                        self.store.upsert_position(pos)
+                self.commit_ratcheted_position(pos, prev_stop=prev_stop, prev_breakeven=prev_be_armed)
 
         # Refresh open_positions snapshot in case push callback settled an exit immediately
         open_positions = self.store.get_positions()

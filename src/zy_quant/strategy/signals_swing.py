@@ -189,9 +189,6 @@ class DailySwingSignalEngine:
         if regime_light == RegimeLight.YELLOW and rs_20 < max(0.03, self.entry_cfg.yellow_min_rs_outperformance):
             return None
 
-        if capital_flow is not None and capital_flow.big_order_net_inflow < 0:
-            return None
-
         # --- Setup 4: PEAD Continuation (T+1..T+5 trading days after earnings reaction gap-up) ---
         if recent_earnings is not None:
             # AMC earnings react on the next NYSE trading day (`T+1` open); BMO reacts on `report_date`

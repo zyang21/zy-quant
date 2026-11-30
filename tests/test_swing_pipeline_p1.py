@@ -1752,3 +1752,80 @@ def test_round5_sip_cache_isolation_scoped_stop_reconcile_eod_retry_readonly_sca
     p_rat = store_rat.get_positions()["XOM"]
     assert p_rat.current_stop == 140.0  # Reverted because broker GTC stop modify RPC failed!
     assert p_rat.breakeven_armed is False
+
+
+def test_shared_pure_risk_kernel_closed_form_sizing_and_zero_divergence_watchlist(tmp_path: Path) -> None:
+    """
+    Regression tests for `G8` Anti-Over-Engineering Refactoring & PR #2 Review Fixes:
+      1. `evaluate_pure_portfolio_risk` + `MandateRiskGate.check_entry` enforce `raw_settled_cash_usd`
+         (including `limit_price` cushion, `0.5 * est_round_trip_fee`, and open `active_buys` without double-subtraction),
+         `max_daily_loss_pct == 0.0` safety, and case-insensitive `open_positions`.
+      2. `SwingWatchlistScorer` enforces calibrated `min_watch_score == 67.5` (`(62 - 18.20) / 0.65`)
+         and produces 100.0% identical scores whether `capital_flows` / `insiders` are populated or empty.
+    """
+    from zy_quant.models import CapitalFlowSnapshot, InsiderActivity
+    from zy_quant.risk.mandate_gate import (
+        evaluate_pure_portfolio_risk,
+        resolve_single_asset_cap_pct,
+    )
+
+    settings = AppSettings.load()
+    tier_10k = settings.tiers_cfg.get_active("tier_10k")
+    tier_1k = settings.tiers_cfg.get_active("tier_1k")
+
+    assert resolve_single_asset_cap_pct(tier_10k, "Semiconductors") == tier_10k.max_single_equity_pct
+    assert resolve_single_asset_cap_pct(tier_10k, "Sector_ETF") == tier_10k.max_sector_etf_pct
+    assert resolve_single_asset_cap_pct(tier_1k, "Semiconductors") == tier_1k.max_position_pct
+
+    # Slot #1 (`XOM` $1,000.50 in `active_buys`) + Slot #2 (`NVDA` 10 sh @ limit $100.10 + $2.05 entry fee = $1,003.05):
+    # Required settled cash = $2,003.55 -> passes at $2,200.00 unreserved `raw_settled_cash_usd`, rejects at $2,002.00!
+    active_slot_1 = [{"symbol": "XOM", "shares": 10.0, "filled_shares": 0.0, "limit_price": 100.05, "plan_json": '{"sector":"Energy","risk_per_share":5.0}'}]
+    plan_slot_2 = PositionPlan(
+        "NVDA", "Semiconductors", 10.0, 100.0, 100.10, 94.0, 6.0, 60.0, 1000.0, 4.10, 2.5, 2.1, SetupType.VCP_PIVOT_BREAKOUT
+    )
+    dec_gfv_tight = evaluate_pure_portfolio_risk(
+        plan=plan_slot_2, tier=tier_10k, account_equity_usd=10000.0, open_positions={},
+        active_buys=active_slot_1, raw_settled_cash_usd=2002.0, enforce_swing_heat=True,
+    )
+    assert dec_gfv_tight.allowed is False and "settled cash" in dec_gfv_tight.reason.lower()
+
+    gate_store = StateStore(tmp_path / "gfv_gate.db")
+    gate_store.record_order_intent("BUY-XOM-1", "XOM", OrderSide.BUY, 10.0, 100.05, "slot1", plan_meta={"sector": "Energy", "risk_per_share": 5.0})
+    gate = MandateRiskGate(gate_store, settings.strategy_cfg.daemon)
+    dec_gate_ok = gate.check_entry(
+        plan=plan_slot_2, tier=tier_10k, account_equity_usd=10000.0, open_positions={},
+        enforce_swing_heat=True, raw_settled_cash_usd=2200.0,
+    )
+    assert dec_gate_ok.allowed is True
+
+    # `max_daily_loss_pct == 0.0` at $0 PnL does NOT trip `0.0 <= 0.0`, and lowercase `open_positions` blocks duplicate!
+    tier_zero_loss = tier_10k.model_copy(update={"max_daily_loss_pct": 0.0})
+    assert evaluate_pure_portfolio_risk(plan_slot_2, tier_zero_loss, 10000.0, {}, daily_pnl_usd=0.0).allowed is True
+    pos_lower = {"nvda": OpenPosition("NVDA", "Semiconductors", 5.0, 5.0, 100.0, datetime.now(timezone.utc), 94.0, 94.0, 101.0, 6.0)}
+    assert evaluate_pure_portfolio_risk(plan_slot_2, tier_10k, 10000.0, pos_lower).allowed is False
+
+    # Zero backtest-vs-live divergence + calibrated `67.5` threshold in `SwingWatchlistScorer`:
+    scorer = SwingWatchlistScorer(settings.watchlist_cfg, settings.strategy_cfg.swing)
+    assert scorer.swing_cfg.min_watch_score == 67.5
+    selected = scorer.select_active_top_n([
+        {"symbol": "WEAK", "sector": "Technology", "total_score": 65.0, "passed_hard_filters": True},
+        {"symbol": "STRONG", "sector": "Technology", "total_score": 78.0, "passed_hard_filters": True},
+    ])
+    assert [r["symbol"] for r in selected] == ["STRONG"]
+
+    as_of = date(2026, 11, 25)
+    qqq_d = _make_daily_series("QQQ", n_days=120, end_d=date(2026, 11, 24), start_px=480.0, daily_drift=0.001)
+    nvda_d = _make_daily_series("NVDA", n_days=120, end_d=date(2026, 11, 24), start_px=130.0, daily_drift=0.0025)
+    d_map = {"NVDA": nvda_d}
+
+    bt_scored = scorer.rank_swing_universe({}, d_map, qqq_d, RegimeLight.GREEN, as_of)
+    live_scored = scorer.rank_swing_universe(
+        {},
+        d_map,
+        qqq_d,
+        RegimeLight.GREEN,
+        as_of,
+        capital_flows={"NVDA": CapitalFlowSnapshot("NVDA", 5e7, 1e7, 3e7, 1e7)},
+        insiders={"NVDA": InsiderActivity("NVDA", open_market_buy_count_14d=4)},
+    )
+    assert [(c.symbol, c.total_score) for c in bt_scored] == [(c.symbol, c.total_score) for c in live_scored]

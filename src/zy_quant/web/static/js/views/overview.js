@@ -77,11 +77,11 @@ export class OverviewView {
         <div class="panel-header">
           <div>
             <div class="panel-title">Conservative Institutional & ETF Watchlist Ranking</div>
-            <div class="panel-subtitle">
-              65% anchored on core S&P/Nasdaq ETF weights, institutional ownership & drawdown stability; 35% real-time block flow & insider filings
+            <div class="panel-subtitle" id="ovWatchlistSubtitle">
+              77% anchored on core S&P/Nasdaq ETF weights &amp; institutional ownership; 23% Stage-2 trend, VCP tightness &amp; 20d/60d RS
             </div>
           </div>
-          <span class="txt-muted" style="font-size:12px;">Entry Threshold: Score ≥ 62.0 & Passed Veto Filters</span>
+          <span class="txt-muted" id="ovWatchlistThreshold" style="font-size:12px;">Entry Threshold: Score ≥ 67.5 &amp; Passed Veto Filters</span>
         </div>
         <div class="table-wrap">
           <table class="pro-table">
@@ -90,10 +90,10 @@ export class OverviewView {
                 <th>Asset</th>
                 <th>Sector</th>
                 <th class="num">Last Price</th>
-                <th>Composite Score ${infoTip('Weighted 0–100 score. Only top-ranked stocks ≥ 62 passing liquidity & price filters are eligible for trade triggers.')}</th>
-                <th class="num">ETF & Inst Core ${infoTip('Presence in flagship index ETFs (SPY/QQQ/SMH) + 13F institutional ownership stability (max 50 pts).')}</th>
-                <th class="num">RS vs QQQ ${infoTip('Relative Strength: Stock daily return minus QQQ return. Positive values during market dips highlight institutional support.')}</th>
-                <th class="num">Block Flow ${infoTip('Institutional Super-Large + Large order net inflow score (10 = neutral, >10 = net accumulation, max 20 pts).')}</th>
+                <th>Composite Score ${infoTip('Weighted 0–100 score. Only top-ranked stocks meeting the threshold and passing liquidity, price & earnings-buffer filters are eligible.')}</th>
+                <th class="num" id="ovWlCoreHeader">ETF &amp; Inst Core ${infoTip('Presence in flagship index ETFs (SPY/QQQ/SMH) + 13F institutional ownership stability.')}</th>
+                <th class="num">RS vs QQQ ${infoTip('Relative Strength: Stock return minus QQQ return. Positive values highlight institutional leadership.')}</th>
+                <th class="num" id="ovWlSignalHeader">Stage-2 &amp; RS ${infoTip('Stage-2 trend alignment (Close ≥ SMA50 ≥ SMA200), VCP contraction & blended 20d/60d RS score (max 23 pts in swing_1d).')}</th>
                 <th>Eligibility</th>
               </tr>
             </thead>
@@ -267,25 +267,40 @@ export class OverviewView {
       : `Live Brokerage Account NAV: ${fmtUsd(conn.linked_broker_equity_usd)}`;
 
     // Watchlist Table
+    const minWatchScore = Number(p.min_watch_score || (isSwingMode ? 67.5 : 62.0));
+    const coreMaxPts = isSwingMode ? 77 : 50;
+    const sigMaxPts = isSwingMode ? 23 : 20;
+    document.getElementById('ovWatchlistSubtitle').textContent = isSwingMode
+      ? '77% anchored on core S&P/Nasdaq ETF weights & institutional ownership; 23% Stage-2 trend, VCP tightness & 20d/60d RS'
+      : '65% anchored on core S&P/Nasdaq ETF weights, institutional ownership & drawdown stability; 35% real-time block flow & insider filings';
+    document.getElementById('ovWatchlistThreshold').textContent =
+      `Entry Threshold: Score ≥ ${minWatchScore.toFixed(1)} & Passed Veto Filters`;
+    document.getElementById('ovWlSignalHeader').innerHTML = isSwingMode
+      ? `Stage-2 &amp; RS ${infoTip('Stage-2 trend alignment (Close ≥ SMA50 ≥ SMA200), VCP contraction & blended 20d/60d RS score (max 23 pts).')}`
+      : `Block Flow ${infoTip('Institutional Super-Large + Large order net inflow score (10 = neutral, >10 = net accumulation, max 20 pts).')}`;
+
     const wl = data.watchlist || [];
     document.getElementById('ovWatchlistBody').innerHTML = wl
       .map((r) => {
         const rs = Number(r.rs_vs_qqq || 0);
         const corePts = Number(r.etf_score || 0) + Number(r.inst_score || 0);
-        const eligible = Boolean(r.passed_hard_filters) && Number(r.total_score) >= 62;
+        const sigPts = isSwingMode
+          ? Number(r.stability_rs_score || 0)
+          : Number(r.big_flow_score || 0);
+        const eligible = Boolean(r.passed_hard_filters) && Number(r.total_score) >= minWatchScore;
         return `
           <tr>
             <td><strong>${esc(r.symbol)}</strong></td>
             <td class="txt-muted">${esc(r.sector)}</td>
             <td class="num">${fmtUsd(r.price)}</td>
             <td>${scoreBar(r.total_score)}</td>
-            <td class="num">${corePts.toFixed(1)} <span class="txt-muted">/ 50</span></td>
+            <td class="num">${corePts.toFixed(1)} <span class="txt-muted">/ ${coreMaxPts}</span></td>
             <td class="num ${rs >= 0 ? 'txt-up' : 'txt-down'}">${fmtPct(rs)}</td>
-            <td class="num">${Number(r.big_flow_score || 0).toFixed(1)} <span class="txt-muted">/ 20</span></td>
+            <td class="num">${sigPts.toFixed(1)} <span class="txt-muted">/ ${sigMaxPts}</span></td>
             <td>${
               eligible
                 ? statusBadge('Eligible Candidate', 'up', false)
-                : statusBadge(r.filter_reason === 'PASS' ? 'Below Score 62' : r.filter_reason, 'neutral', false)
+                : statusBadge(r.filter_reason === 'PASS' ? `Below Score ${minWatchScore.toFixed(1)}` : r.filter_reason, 'neutral', false)
             }</td>
           </tr>
         `;

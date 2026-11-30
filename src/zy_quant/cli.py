@@ -98,9 +98,14 @@ class QuantCLI:
         )
         print("=" * 94)
 
-        print(f"\n[Watchlist Top Candidates]")
+        min_score_th = float(p.get("min_watch_score", 67.5))
+        print(f"\n[Watchlist Top Candidates (Threshold >= {min_score_th:.1f})]")
         for w in snap["watchlist"][:8]:
-            status = "ELIGIBLE" if (w["passed_hard_filters"] and w["total_score"] >= 62) else w["filter_reason"]
+            status = (
+                "ELIGIBLE"
+                if (w["passed_hard_filters"] and w["total_score"] >= min_score_th)
+                else w["filter_reason"]
+            )
             print(
                 f"  {w['symbol']:<6} {w['sector']:<15} ${w['price']:>8.2f}  "
                 f"Score {w['total_score']:>5.1f}  RS {w['rs_vs_qqq']:>+6.2f}%  [{status}]"
