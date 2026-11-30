@@ -138,12 +138,18 @@ def evaluate_pure_portfolio_risk(
             f"Weekly trade frequency cap reached ({buys_7d}/{tier.max_trades_per_week}) to preserve fee budget",
         )
 
-    # 3. Cash-Account T+1 Settled-Cash GFV Guard (when provided by Cash broker / simulator)
-    if settled_cash_usd is not None and plan.notional_usd > settled_cash_usd + 1e-6:
-        return RiskDecision(
-            False,
-            f"Unsettled cash GFV guard: notional ${plan.notional_usd:.2f} > settled cash ${settled_cash_usd:.2f}",
+    # 3. Cash-Account T+1 Settled-Cash GFV Guard (accounts for in-flight / same-batch unfilled BUY orders)
+    if settled_cash_usd is not None:
+        in_flight_buy_notional = sum(
+            max(0.0, float(o.get("shares") or 0.0) - float(o.get("filled_shares") or 0.0))
+            * float(o.get("limit_price") or 0.0)
+            for o in active_buys
         )
+        if (plan.notional_usd + in_flight_buy_notional) > settled_cash_usd + 1e-6:
+            return RiskDecision(
+                False,
+                f"Unsettled cash GFV guard: required ${plan.notional_usd + in_flight_buy_notional:.2f} > settled cash ${settled_cash_usd:.2f}",
+            )
 
     # 4. Position Slot & Duplicate Symbol Check (including in-flight / queued BUY orders)
     pending_buy_symbols = {str(o["symbol"]).upper() for o in active_buys if o.get("symbol")}

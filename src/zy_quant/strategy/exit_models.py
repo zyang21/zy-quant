@@ -327,8 +327,8 @@ class ScientificExitAndSizingEngine:
         Closed-Form Auditable Daily Swing Sizing (`swing_1d`):
           1. `1R` per share: `clamp(initial_atr_1d_multiplier * atr_1d, 2.5% px, swing_max_hard_stop_pct * px)`
           2. Shares: `min(risk_budget_usd / risk_per_share, slot_cap_usd / px)` (`floor` for whole shares)
-          3. Fee realism gate: `target_move_usd * shares >= edge_to_fee_multiple * round_trip_fee_usd`
-             and `round_trip_fee_usd <= 0.35 * total_risk_usd` (zero arbitrary win-rate or magic-floor constants).
+          3. Fee realism & expectancy gate: `target_move_usd * shares >= edge_to_fee_multiple * round_trip_fee_usd`
+             and `p * reward_r - (1 - p) - fee_r >= min_expectancy_r`.
         """
         px = signal.entry_price
         if px <= 0 or signal.atr_14 <= 0:
