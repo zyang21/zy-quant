@@ -106,7 +106,7 @@ def evaluate_pure_portfolio_risk(
     daily_pnl_usd: float = 0.0,
     buys_today: int = 0,
     buys_7d: int = 0,
-    settled_cash_usd: Optional[float] = None,
+    raw_settled_cash_usd: Optional[float] = None,
     daily_bars_map: Optional[Mapping[str, Sequence[Bar]]] = None,
     as_of_date: Optional[date] = None,
     enforce_swing_heat: bool = False,
@@ -115,16 +115,19 @@ def evaluate_pure_portfolio_risk(
     """
     Stateless, zero-I/O portfolio risk kernel shared identically by `MandateRiskGate` (live/paper)
     and `BacktestEngine` (`1d` & `hybrid_1545`), eliminating duplicate hand-copied risk math.
+    `raw_settled_cash_usd` (when passed for Cash accounts) must be unreserved settled cash BEFORE
+    subtracting open `active_buys`, since Step 3 sums `active_buys` limit reservations directly.
     """
     eq = max(1.0, account_equity_usd)
 
     # 1. Daily Realized Loss Circuit Breaker
-    max_loss_usd = -abs(eq * tier.max_daily_loss_pct)
-    if daily_pnl_usd <= max_loss_usd:
-        return RiskDecision(
-            False,
-            f"Daily loss circuit breaker active (${daily_pnl_usd:.2f} <= ${max_loss_usd:.2f})",
-        )
+    if tier.max_daily_loss_pct > 0:
+        max_loss_usd = -abs(eq * tier.max_daily_loss_pct)
+        if daily_pnl_usd <= max_loss_usd:
+            return RiskDecision(
+                False,
+                f"Daily loss circuit breaker active (${daily_pnl_usd:.2f} <= ${max_loss_usd:.2f})",
+            )
 
     # 2. Daily & Weekly Trade Frequency Caps
     if buys_today >= tier.max_trades_per_day:
@@ -138,32 +141,38 @@ def evaluate_pure_portfolio_risk(
             f"Weekly trade frequency cap reached ({buys_7d}/{tier.max_trades_per_week}) to preserve fee budget",
         )
 
-    # 3. Cash-Account T+1 Settled-Cash GFV Guard (accounts for in-flight / same-batch unfilled BUY orders)
-    if settled_cash_usd is not None:
+    # 3. Cash-Account T+1 Settled-Cash GFV Guard (includes limit cushion, est entry fee & open BUY reservations)
+    if raw_settled_cash_usd is not None:
         in_flight_buy_notional = sum(
             max(0.0, float(o.get("shares") or 0.0) - float(o.get("filled_shares") or 0.0))
             * float(o.get("limit_price") or 0.0)
             for o in active_buys
         )
-        if (plan.notional_usd + in_flight_buy_notional) > settled_cash_usd + 1e-6:
+        plan_entry_cost = (
+            plan.shares * plan.limit_price + 0.5 * max(0.0, plan.estimated_round_trip_fee_usd)
+        )
+        required_settled_usd = plan_entry_cost + in_flight_buy_notional
+        if required_settled_usd > raw_settled_cash_usd + 1e-6:
             return RiskDecision(
                 False,
-                f"Unsettled cash GFV guard: required ${plan.notional_usd + in_flight_buy_notional:.2f} > settled cash ${settled_cash_usd:.2f}",
+                f"Unsettled cash GFV guard: required ${required_settled_usd:.2f} > settled cash ${raw_settled_cash_usd:.2f}",
             )
 
     # 4. Position Slot & Duplicate Symbol Check (including in-flight / queued BUY orders)
+    open_upper = {s.upper() for s in open_positions.keys()}
     pending_buy_symbols = {str(o["symbol"]).upper() for o in active_buys if o.get("symbol")}
     if extra_pending_symbols:
         pending_buy_symbols |= {s.upper() for s in extra_pending_symbols}
 
-    if plan.symbol in open_positions:
+    sym_u = plan.symbol.upper()
+    if sym_u in open_upper:
         return RiskDecision(False, f"Position already open in {plan.symbol}")
-    if plan.symbol.upper() in pending_buy_symbols:
+    if sym_u in pending_buy_symbols:
         return RiskDecision(
             False, f"In-flight BUY order already pending/submitted in {plan.symbol}"
         )
 
-    occupied_symbols = {s.upper() for s in open_positions.keys()} | pending_buy_symbols
+    occupied_symbols = open_upper | pending_buy_symbols
     if len(occupied_symbols) >= tier.max_concurrent_positions:
         return RiskDecision(
             False,
@@ -335,6 +344,7 @@ class MandateRiskGate:
         extra_pending_symbols: Optional[Iterable[str]] = None,
         enforce_swing_heat: bool = False,
         corr_lookback_days: int = 60,
+        raw_settled_cash_usd: Optional[float] = None,
     ) -> RiskDecision:
         ref_now = now or datetime.now(timezone.utc)
         if ref_now.tzinfo is None:
@@ -378,6 +388,7 @@ class MandateRiskGate:
             daily_pnl_usd=daily_pnl,
             buys_today=buys_today,
             buys_7d=buys_week,
+            raw_settled_cash_usd=raw_settled_cash_usd,
             daily_bars_map=daily_bars_map,
             as_of_date=as_of_date or et_today,
             enforce_swing_heat=enforce_swing_heat,

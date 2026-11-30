@@ -226,6 +226,7 @@ class SwingPipelineConfig(BaseModel):
     pre_earnings_buffer_calendar_days: int = 14
     correlation_lookback_days: int = 60
     min_daily_history_bars: int = 260
+    min_watch_score: float = 67.5  # Normalized equivalent of 62.0 (`(62.0 - 18.20) / 0.65 = 67.38`)
 
 
 class StrategyConfig(BaseModel):

@@ -12,6 +12,7 @@ swing:
   pre_earnings_buffer_calendar_days: 14
   correlation_lookback_days: 60
   min_daily_history_bars: 260
+  min_watch_score: 67.5                 # Normalized 100-pt threshold (`(62.0 - 18.20) / 0.65 = 67.38`)
 
 # Step 1: Graduated Market Regime Traffic Light (SPY / QQQ + Realized Vol)
 regime:

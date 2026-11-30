@@ -227,6 +227,21 @@ class SwingWatchlistScorer(ConservativeWatchlistScorer):
         super().__init__(cfg)
         self.swing_cfg = swing_cfg or SwingPipelineConfig()
 
+    def select_active_top_n(
+        self,
+        scored_rows: Sequence[Dict[str, Any]],
+        top_n: Optional[int] = None,
+        min_score: Optional[float] = None,
+        max_per_sector: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        eff_min = min_score if min_score is not None else self.swing_cfg.min_watch_score
+        return super().select_active_top_n(
+            scored_rows=scored_rows,
+            top_n=top_n,
+            min_score=eff_min,
+            max_per_sector=max_per_sector,
+        )
+
     def rank_swing_universe(
         self,
         quotes: Mapping[str, QuoteSnapshot],
@@ -242,8 +257,7 @@ class SwingWatchlistScorer(ConservativeWatchlistScorer):
         include_completed_as_of: bool = False,
         universe_override: Optional[Sequence[UniverseSecurity]] = None,
     ) -> List[WatchlistCandidate]:
-        flows = capital_flows or {}
-        ins_map = insiders or {}
+        _ = (capital_flows, insiders)  # Ignored in swing_1d to guarantee 0% backtest-vs-live divergence
         earn_map = earnings_events or {}
         part_map = partial_bars_map or {}
         hf = self.cfg.hard_filters

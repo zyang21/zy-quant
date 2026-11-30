@@ -351,7 +351,7 @@ class ScientificExitAndSizingEngine:
         # are never starved while blocking sub-scale scrap lots!
         eff_min_notional = min(
             tier.min_order_notional_usd * scale,
-            max(100.0 * scale, (max_risk_budget_usd / self.cfg.swing_max_hard_stop_pct) * 0.55),
+            max(100.0 * scale, (max_risk_budget_usd / max(0.01, self.cfg.swing_max_hard_stop_pct)) * 0.55),
         )
         if raw_shares >= 1.0:
             shares = float(math.floor(raw_shares))

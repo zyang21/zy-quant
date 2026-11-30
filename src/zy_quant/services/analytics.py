@@ -171,6 +171,11 @@ class PortfolioAnalyticsService:
             "portfolio": {
                 "profile_label": tier.label,
                 "strategy_mode": self.settings.strategy_cfg.mode,
+                "min_watch_score": (
+                    self.settings.strategy_cfg.swing.min_watch_score
+                    if self.settings.strategy_cfg.mode == "swing_1d"
+                    else self.settings.watchlist_cfg.scoring_thresholds.min_watch_score
+                ),
                 "pipeline_phase": cur_phase,
                 "starting_equity_usd": round(base_eq, 2),
                 "equity_usd": round(equity_usd, 2),

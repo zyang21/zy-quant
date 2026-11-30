@@ -15,10 +15,8 @@ from zy_quant.intel.market_hours import (
 from zy_quant.intel.watchlist_scorer import SwingWatchlistScorer
 from zy_quant.models import (
     Bar,
-    CapitalFlowSnapshot,
     EarningsEvent,
     ExitReason,
-    InsiderActivity,
     OpenPosition,
     OrderSide,
     OrderStatus,
@@ -408,9 +406,6 @@ class DailySwingPipeline:
             earn_events = d.earnings_feed.get_upcoming_events(
                 symbols=pool_syms, ref_day=now_et.date(), allow_network=(d.bar_cache is not None)
             )
-            if check_edgar or d.bar_cache is not None:
-                for u in scan_pool[:16]:
-                    d.edgar_scanner.fetch_insider_activity(u.symbol, u.cik)
             healed = self.heal_overnight_gtc_stops(now, already_reconciled=True)
             in_flight = len(d.store.get_active_orders())
             has_frac = any(p.shares < 1.0 for p in d.store.get_positions().values())
@@ -768,20 +763,13 @@ class DailySwingPipeline:
                 d.commit_ratcheted_position(pos, prev_stop=prev_stop, prev_breakeven=prev_be)
 
         # --- Step (c): 100-Stock Daily RS Ranking & Swing Entry Signals ---
-        insiders: Dict[str, InsiderActivity] = {}
-        flows: Dict[str, CapitalFlowSnapshot] = {}
-        if check_edgar:
-            for u in d._select_quota_safe_universe():
-                insiders[u.symbol] = d.edgar_scanner.fetch_insider_activity(u.symbol, u.cik)
-
+        _ = check_edgar  # Preserved for signature compatibility; swing_1d uses zero-divergence price/vol scoring
         scored_candidates = self.swing_scorer.rank_swing_universe(
             quotes=quotes,
             daily_bars_map=daily_bars_map,
             qqq_daily_bars=daily_bars_map.get("QQQ", []),
             regime_light=regime.light,
             as_of_date=session_date,
-            capital_flows=flows,
-            insiders=insiders,
             earnings_events=earn_events,
             qqq_partial_bar=qqq_partial,
             partial_bars_map=uni_partials,
@@ -964,10 +952,7 @@ class DailySwingPipeline:
         earn_events = d.earnings_feed.get_upcoming_events(
             symbols=pool_syms, ref_day=session_date, allow_network=(d.bar_cache is not None)
         )
-        insiders: Dict[str, InsiderActivity] = {}
-        if check_edgar:
-            for u in scan_pool[:16]:
-                insiders[u.symbol] = d.edgar_scanner.fetch_insider_activity(u.symbol, u.cik)
+        _ = check_edgar
 
         # Include completed `session_date` 1d bars post-close ONLY when today's 1d bars are already settled
         q_bars_ro = daily_bars_map.get("QQQ", [])
@@ -1012,7 +997,6 @@ class DailySwingPipeline:
             qqq_daily_bars=daily_bars_map.get("QQQ", []),
             regime_light=regime.light,
             as_of_date=session_date,
-            insiders=insiders,
             earnings_events=earn_events,
             include_completed_as_of=include_completed,
         )
