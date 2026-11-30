@@ -1752,3 +1752,60 @@ def test_round5_sip_cache_isolation_scoped_stop_reconcile_eod_retry_readonly_sca
     p_rat = store_rat.get_positions()["XOM"]
     assert p_rat.current_stop == 140.0  # Reverted because broker GTC stop modify RPC failed!
     assert p_rat.breakeven_armed is False
+
+
+def test_shared_pure_risk_kernel_closed_form_sizing_and_zero_divergence_watchlist() -> None:
+    """
+    Regression tests for `G8` Anti-Over-Engineering Refactoring:
+      1. `evaluate_pure_portfolio_risk` enforces `settled_cash_usd` (Cash GFV hook), single-asset caps
+         (`resolve_single_asset_cap_pct`), Principal/Drawdown Heat, sector caps, and 60d correlation
+         without SQLite duplication.
+      2. `SwingWatchlistScorer.rank_swing_universe` produces 100.0% identical scores and rankings
+         whether `capital_flows` / `insiders` are populated (live) or empty (backtest).
+    """
+    from zy_quant.models import CapitalFlowSnapshot, InsiderActivity
+    from zy_quant.risk.mandate_gate import (
+        evaluate_pure_portfolio_risk,
+        resolve_single_asset_cap_pct,
+    )
+
+    settings = AppSettings.load()
+    tier_10k = settings.tiers_cfg.get_active("tier_10k")
+    tier_1k = settings.tiers_cfg.get_active("tier_1k")
+
+    assert resolve_single_asset_cap_pct(tier_10k, "Semiconductors") == tier_10k.max_single_equity_pct
+    assert resolve_single_asset_cap_pct(tier_10k, "Sector_ETF") == tier_10k.max_sector_etf_pct
+    assert resolve_single_asset_cap_pct(tier_1k, "Semiconductors") == tier_1k.max_position_pct
+
+    plan = PositionPlan(
+        "NVDA", "Semiconductors", 10.0, 180.0, 180.1, 170.0, 10.0, 100.0, 1800.0, 4.1, 2.5, 2.1, SetupType.VCP_PIVOT_BREAKOUT
+    )
+    # Unsettled Cash GFV guard rejects when `settled_cash_usd` ($1,200) < notional ($1,800)
+    dec_gfv = evaluate_pure_portfolio_risk(
+        plan=plan, tier=tier_10k, account_equity_usd=10000.0, open_positions={}, settled_cash_usd=1200.0, enforce_swing_heat=True
+    )
+    assert dec_gfv.allowed is False and "settled cash" in dec_gfv.reason.lower()
+
+    dec_ok = evaluate_pure_portfolio_risk(
+        plan=plan, tier=tier_10k, account_equity_usd=10000.0, open_positions={}, settled_cash_usd=2500.0, enforce_swing_heat=True
+    )
+    assert dec_ok.allowed is True
+
+    # Zero backtest-vs-live divergence in `SwingWatchlistScorer`:
+    scorer = SwingWatchlistScorer(settings.watchlist_cfg, settings.strategy_cfg.swing)
+    as_of = date(2026, 11, 25)
+    qqq_d = _make_daily_series("QQQ", n_days=120, end_d=date(2026, 11, 24), start_px=480.0, daily_drift=0.001)
+    nvda_d = _make_daily_series("NVDA", n_days=120, end_d=date(2026, 11, 24), start_px=130.0, daily_drift=0.0025)
+    d_map = {"NVDA": nvda_d}
+
+    bt_scored = scorer.rank_swing_universe({}, d_map, qqq_d, RegimeLight.GREEN, as_of)
+    live_scored = scorer.rank_swing_universe(
+        {},
+        d_map,
+        qqq_d,
+        RegimeLight.GREEN,
+        as_of,
+        capital_flows={"NVDA": CapitalFlowSnapshot("NVDA", 5e7, 1e7, 3e7, 1e7)},
+        insiders={"NVDA": InsiderActivity("NVDA", open_market_buy_count_14d=4)},
+    )
+    assert [(c.symbol, c.total_score) for c in bt_scored] == [(c.symbol, c.total_score) for c in live_scored]

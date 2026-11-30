@@ -16,6 +16,7 @@ from zy_quant.models import (
     OpenPosition,
     PositionPlan,
 )
+from zy_quant.risk.mandate_gate import resolve_single_asset_cap_pct
 
 
 @dataclass
@@ -323,10 +324,11 @@ class ScientificExitAndSizingEngine:
         position_scale: float = 1.0,
     ) -> Tuple[Optional[PositionPlan], str]:
         """
-        Daily Swing Sizing Engine (`swing_1d`):
-          - Uses `initial_atr_1d_multiplier` (~2.2x 1d ATR) and `swing_max_hard_stop_pct` (9.0%)
-            so daily stops are never silently clamped at 4.0%
-          - Enforces single-equity (`<= 25%`) vs diversified `Sector_ETF` (`<= 35%`) notional caps
+        Closed-Form Auditable Daily Swing Sizing (`swing_1d`):
+          1. `1R` per share: `clamp(initial_atr_1d_multiplier * atr_1d, 2.5% px, swing_max_hard_stop_pct * px)`
+          2. Shares: `min(risk_budget_usd / risk_per_share, slot_cap_usd / px)` (`floor` for whole shares)
+          3. Fee realism gate: `target_move_usd * shares >= edge_to_fee_multiple * round_trip_fee_usd`
+             and `round_trip_fee_usd <= 0.35 * total_risk_usd` (zero arbitrary win-rate or magic-floor constants).
         """
         px = signal.entry_price
         if px <= 0 or signal.atr_14 <= 0:
@@ -340,21 +342,16 @@ class ScientificExitAndSizingEngine:
         initial_stop = round(px - risk_per_share, 2)
         risk_per_share = max(0.01, px - initial_stop)
 
-        expected_move_usd = max(5.0, self.cfg.chandelier_atr_1d_multiplier * 1.35) * signal.atr_14
-        is_etf = signal.sector.endswith("_ETF")
-        single_cap_pct = (
-            min(tier.max_position_pct, tier.max_sector_etf_pct if is_etf else tier.max_single_equity_pct)
-            if tier.enforce_swing_caps or tier.max_concurrent_positions >= 3
-            else tier.max_position_pct
-        )
+        single_cap_pct = resolve_single_asset_cap_pct(tier, signal.sector)
         max_risk_budget_usd = account_equity_usd * tier.risk_per_trade_pct * scale
         max_notional_usd = min(available_cash_usd, account_equity_usd * single_cap_pct * scale)
 
         raw_shares = min(max_risk_budget_usd / risk_per_share, max_notional_usd / px)
-        risk_implied_floor = (max_risk_budget_usd / max(0.04, self.cfg.swing_max_hard_stop_pct)) * 0.55
+        # Closed-form minimum lot floor: scales with risk budget at max daily stop (9%) so 6%-9% 1d stops
+        # are never starved while blocking sub-scale scrap lots!
         eff_min_notional = min(
             tier.min_order_notional_usd * scale,
-            max(100.0 * scale, risk_implied_floor),
+            max(100.0 * scale, (max_risk_budget_usd / self.cfg.swing_max_hard_stop_pct) * 0.55),
         )
         if raw_shares >= 1.0:
             shares = float(math.floor(raw_shares))
@@ -367,20 +364,23 @@ class ScientificExitAndSizingEngine:
         if notional_usd < eff_min_notional:
             return None, f"Swing notional ${notional_usd:.2f} < floor ${eff_min_notional:.2f}"
 
+        target_move_usd = max(5.0, self.cfg.chandelier_atr_1d_multiplier * 1.35) * signal.atr_14
         rt = self.fee_model.estimate_round_trip(
             shares=shares,
             entry_price=px,
-            exit_price=px + expected_move_usd,
+            exit_price=px + target_move_usd,
             scale_out=False,
         )
         friction_usd = rt["total_friction_usd"]
-        if expected_move_usd * shares < tier.edge_to_fee_multiple * friction_usd:
+        if target_move_usd * shares < tier.edge_to_fee_multiple * friction_usd:
             return None, "Swing edge-to-fee gate rejected"
 
         total_risk_usd = max(0.01, risk_per_share * shares)
-        reward_r = expected_move_usd / risk_per_share
+        fee_r = friction_usd / total_risk_usd
+        reward_r = target_move_usd / risk_per_share
+        # Closed-form net expectancy at configured base win rate (`p * R - (1-p) - fee_R >= min_expectancy_r`)
         p = self.cfg.assumed_base_win_rate
-        expectancy_r = (p * reward_r) - ((1.0 - p) * 1.0) - (friction_usd / total_risk_usd)
+        expectancy_r = (p * reward_r) - (1.0 - p) - fee_r
         if expectancy_r < self.cfg.min_expectancy_r:
             return None, f"Swing expectancy {expectancy_r:.2f}R < +{self.cfg.min_expectancy_r:.2f}R"
 

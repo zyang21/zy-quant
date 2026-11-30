@@ -31,6 +31,23 @@ class PortfolioHeatSnapshot:
     in_flight_risk_usd: float
 
 
+def resolve_single_asset_cap_pct(tier: TierProfile, sector: str) -> float:
+    """
+    Single source of truth for per-position notional concentration cap across
+    Sizing, Live Risk Gate, and Backtest Engine:
+      - Multi-slot / swing-governed tiers (`enforce_swing_caps` or `>= 3` slots):
+        `<= 25%` single equity (`max_single_equity_pct`) or `<= 35%` `Sector_ETF` (`max_sector_etf_pct`).
+      - Single-slot smoke-test tier (`tier_1k`): uses `tier.max_position_pct`.
+    """
+    is_etf = sector.endswith("_ETF")
+    if tier.enforce_swing_caps or tier.max_concurrent_positions >= 3:
+        return min(
+            tier.max_position_pct,
+            tier.max_sector_etf_pct if is_etf else tier.max_single_equity_pct,
+        )
+    return tier.max_position_pct
+
+
 def compute_portfolio_heat(
     open_positions: Dict[str, OpenPosition],
     active_buys: Sequence[Dict[str, Any]],
@@ -77,6 +94,139 @@ def compute_portfolio_heat(
         open_drawdown_heat_pct=round((tot_drawdown / eq) * 100.0, 2),
         in_flight_risk_usd=round(in_flight_risk, 2),
     )
+
+
+def evaluate_pure_portfolio_risk(
+    plan: PositionPlan,
+    tier: TierProfile,
+    account_equity_usd: float,
+    open_positions: Dict[str, OpenPosition],
+    active_buys: Sequence[Dict[str, Any]] = (),
+    extra_pending_symbols: Optional[Iterable[str]] = None,
+    daily_pnl_usd: float = 0.0,
+    buys_today: int = 0,
+    buys_7d: int = 0,
+    settled_cash_usd: Optional[float] = None,
+    daily_bars_map: Optional[Mapping[str, Sequence[Bar]]] = None,
+    as_of_date: Optional[date] = None,
+    enforce_swing_heat: bool = False,
+    corr_lookback_days: int = 60,
+) -> RiskDecision:
+    """
+    Stateless, zero-I/O portfolio risk kernel shared identically by `MandateRiskGate` (live/paper)
+    and `BacktestEngine` (`1d` & `hybrid_1545`), eliminating duplicate hand-copied risk math.
+    """
+    eq = max(1.0, account_equity_usd)
+
+    # 1. Daily Realized Loss Circuit Breaker
+    max_loss_usd = -abs(eq * tier.max_daily_loss_pct)
+    if daily_pnl_usd <= max_loss_usd:
+        return RiskDecision(
+            False,
+            f"Daily loss circuit breaker active (${daily_pnl_usd:.2f} <= ${max_loss_usd:.2f})",
+        )
+
+    # 2. Daily & Weekly Trade Frequency Caps
+    if buys_today >= tier.max_trades_per_day:
+        return RiskDecision(
+            False,
+            f"Daily trade frequency cap reached ({buys_today}/{tier.max_trades_per_day})",
+        )
+    if buys_7d >= tier.max_trades_per_week:
+        return RiskDecision(
+            False,
+            f"Weekly trade frequency cap reached ({buys_7d}/{tier.max_trades_per_week}) to preserve fee budget",
+        )
+
+    # 3. Cash-Account T+1 Settled-Cash GFV Guard (when provided by Cash broker / simulator)
+    if settled_cash_usd is not None and plan.notional_usd > settled_cash_usd + 1e-6:
+        return RiskDecision(
+            False,
+            f"Unsettled cash GFV guard: notional ${plan.notional_usd:.2f} > settled cash ${settled_cash_usd:.2f}",
+        )
+
+    # 4. Position Slot & Duplicate Symbol Check (including in-flight / queued BUY orders)
+    pending_buy_symbols = {str(o["symbol"]).upper() for o in active_buys if o.get("symbol")}
+    if extra_pending_symbols:
+        pending_buy_symbols |= {s.upper() for s in extra_pending_symbols}
+
+    if plan.symbol in open_positions:
+        return RiskDecision(False, f"Position already open in {plan.symbol}")
+    if plan.symbol.upper() in pending_buy_symbols:
+        return RiskDecision(
+            False, f"In-flight BUY order already pending/submitted in {plan.symbol}"
+        )
+
+    occupied_symbols = {s.upper() for s in open_positions.keys()} | pending_buy_symbols
+    if len(occupied_symbols) >= tier.max_concurrent_positions:
+        return RiskDecision(
+            False,
+            f"Max concurrent slots reached ({len(occupied_symbols)}/{tier.max_concurrent_positions} including in-flight orders)",
+        )
+
+    # 5. Single-Asset Cap & Dual Portfolio Heat Gates
+    if enforce_swing_heat or tier.enforce_swing_caps:
+        single_cap = resolve_single_asset_cap_pct(tier, plan.sector)
+        if (plan.notional_usd / eq) > single_cap + 1e-6:
+            return RiskDecision(
+                False,
+                f"Single-asset cap exceeded for {plan.symbol} ({plan.notional_usd/eq*100:.1f}% > {single_cap*100:.0f}%)",
+            )
+
+        heat = compute_portfolio_heat(open_positions, active_buys, eq)
+        proj_principal_pct = (heat.principal_heat_usd + plan.total_risk_usd) / eq
+        if proj_principal_pct > tier.max_portfolio_heat_pct + 1e-6:
+            return RiskDecision(
+                False,
+                f"Portfolio Principal Heat cap exceeded ({proj_principal_pct*100:.2f}% > {tier.max_portfolio_heat_pct*100:.1f}%)",
+            )
+        proj_dd_pct = (heat.open_drawdown_heat_usd + plan.total_risk_usd) / eq
+        if proj_dd_pct > tier.max_drawdown_heat_pct + 1e-6:
+            return RiskDecision(
+                False,
+                f"Portfolio Open-Equity Heat cap exceeded ({proj_dd_pct*100:.2f}% > {tier.max_drawdown_heat_pct*100:.1f}%)",
+            )
+
+    # 6. GICS Sector Concentration Cap
+    sector_notional = sum(
+        p.shares * p.entry_price
+        for p in open_positions.values()
+        if p.sector == plan.sector
+    )
+    for o in active_buys:
+        try:
+            p_meta = json.loads(o.get("plan_json") or "{}")
+        except (TypeError, ValueError):
+            p_meta = {}
+        if p_meta.get("sector") == plan.sector:
+            rem_sh = max(
+                0.0, float(o.get("shares") or 0.0) - float(o.get("filled_shares") or 0.0)
+            )
+            sector_notional += rem_sh * float(o.get("limit_price") or 0.0)
+
+    projected_sector_pct = (sector_notional + plan.notional_usd) / eq
+    if projected_sector_pct > tier.max_sector_weight_pct + 1e-6:
+        return RiskDecision(
+            False,
+            f"Sector '{plan.sector}' cap exceeded ({projected_sector_pct*100:.1f}% > {tier.max_sector_weight_pct*100:.0f}%)",
+        )
+
+    # 7. 60-Day Causal Pairwise Return Correlation Guard against `open | pending_buys`
+    if daily_bars_map and occupied_symbols and as_of_date is not None:
+        max_corr, peer_sym = compute_max_pairwise_correlation(
+            candidate_symbol=plan.symbol,
+            comparison_symbols=occupied_symbols,
+            daily_bars_map=daily_bars_map,
+            as_of_date=as_of_date,
+            lookback_days=corr_lookback_days,
+        )
+        if max_corr is not None and max_corr > tier.max_pair_corr:
+            return RiskDecision(
+                False,
+                f"60d correlation guard rejected {plan.symbol}: corr={max_corr:.2f} with {peer_sym} > {tier.max_pair_corr:.2f}",
+            )
+
+    return RiskDecision(True, "APPROVED")
 
 
 class MandateRiskGate:
@@ -197,125 +347,33 @@ class MandateRiskGate:
             self.store.set_halted(True, msg)
             return RiskDecision(False, msg)
 
-        # 3. Daily Max Drawdown Circuit Breaker (anchored to ET_TZ trading session midnight)
+        # 3. StoplossGuard Whipsaw Cooldown (distinct episodes + watermark)
         et_today = ref_now.astimezone(ET_TZ).date()
-        et_day_start_utc = datetime.combine(et_today, time(0, 0), tzinfo=ET_TZ).astimezone(timezone.utc)
-        day_start = et_day_start_utc.isoformat()
-        daily_pnl = self.store.realized_pnl_since(day_start)
-        max_loss_usd = -abs(account_equity_usd * tier.max_daily_loss_pct)
-        if daily_pnl <= max_loss_usd:
-            return RiskDecision(
-                False,
-                f"Daily loss circuit breaker active (${daily_pnl:.2f} <= ${max_loss_usd:.2f})",
-            )
-
-        # 4. StoplossGuard Whipsaw Cooldown (distinct episodes + watermark)
         sl_ok, sl_reason, _ = self.evaluate_stoploss_guard(ref_now)
         if not sl_ok:
             return RiskDecision(False, sl_reason)
 
-        # 5. Daily & Weekly Trade Frequency Caps (0-fill expired orders do not burn cap)
+        # 4. Delegate all mathematical portfolio checks to the single shared pure kernel!
+        et_day_start_utc = datetime.combine(et_today, time(0, 0), tzinfo=ET_TZ).astimezone(timezone.utc)
+        day_start = et_day_start_utc.isoformat()
+        daily_pnl = self.store.realized_pnl_since(day_start)
         buys_today = self.store.count_trade_budget_orders_since(day_start, side=OrderSide.BUY)
-        if buys_today >= tier.max_trades_per_day:
-            return RiskDecision(
-                False,
-                f"Daily trade frequency cap reached ({buys_today}/{tier.max_trades_per_day})",
-            )
-
         week_start = (ref_now - timedelta(days=7)).isoformat()
         buys_week = self.store.count_trade_budget_orders_since(week_start, side=OrderSide.BUY)
-        if buys_week >= tier.max_trades_per_week:
-            return RiskDecision(
-                False,
-                f"Weekly trade frequency cap reached ({buys_week}/{tier.max_trades_per_week}) to preserve fee budget",
-            )
-
-        # 6. Position Slot & Duplicate Symbol Check (locks in-flight SUBMITTED/PARTIAL_FILLED buy orders!)
         active_buys = self.store.get_active_orders(side=OrderSide.BUY)
-        pending_buy_symbols = {str(o["symbol"]).upper() for o in active_buys}
-        if extra_pending_symbols:
-            pending_buy_symbols |= {s.upper() for s in extra_pending_symbols}
 
-        if plan.symbol in open_positions:
-            return RiskDecision(False, f"Position already open in {plan.symbol}")
-        if plan.symbol.upper() in pending_buy_symbols:
-            return RiskDecision(
-                False, f"In-flight BUY order already pending/submitted in {plan.symbol}"
-            )
-
-        occupied_symbols = {s.upper() for s in open_positions.keys()} | pending_buy_symbols
-        if len(occupied_symbols) >= tier.max_concurrent_positions:
-            return RiskDecision(
-                False,
-                f"Max concurrent slots reached ({len(occupied_symbols)}/{tier.max_concurrent_positions} including in-flight orders)",
-            )
-
-        # 7. Portfolio Heat & Single-Name / Sector Concentration Caps
-        eq = max(1.0, account_equity_usd)
-        if enforce_swing_heat or tier.enforce_swing_caps:
-            is_etf = plan.sector.endswith("_ETF")
-            single_cap = (
-                min(tier.max_position_pct, tier.max_sector_etf_pct if is_etf else tier.max_single_equity_pct)
-                if (tier.enforce_swing_caps or tier.max_concurrent_positions >= 3)
-                else tier.max_position_pct
-            )
-            if (plan.notional_usd / eq) > single_cap + 1e-6:
-                return RiskDecision(
-                    False,
-                    f"Single-asset cap exceeded for {plan.symbol} ({plan.notional_usd/eq*100:.1f}% > {single_cap*100:.0f}%)",
-                )
-
-            heat = compute_portfolio_heat(open_positions, active_buys, eq)
-            proj_principal_pct = (heat.principal_heat_usd + plan.total_risk_usd) / eq
-            if proj_principal_pct > tier.max_portfolio_heat_pct + 1e-6:
-                return RiskDecision(
-                    False,
-                    f"Portfolio Principal Heat cap exceeded ({proj_principal_pct*100:.2f}% > {tier.max_portfolio_heat_pct*100:.1f}%)",
-                )
-            proj_dd_pct = (heat.open_drawdown_heat_usd + plan.total_risk_usd) / eq
-            if proj_dd_pct > tier.max_drawdown_heat_pct + 1e-6:
-                return RiskDecision(
-                    False,
-                    f"Portfolio Open-Equity Heat cap exceeded ({proj_dd_pct*100:.2f}% > {tier.max_drawdown_heat_pct*100:.1f}%)",
-                )
-
-        sector_notional = sum(
-            p.shares * p.entry_price
-            for p in open_positions.values()
-            if p.sector == plan.sector
+        return evaluate_pure_portfolio_risk(
+            plan=plan,
+            tier=tier,
+            account_equity_usd=account_equity_usd,
+            open_positions=open_positions,
+            active_buys=active_buys,
+            extra_pending_symbols=extra_pending_symbols,
+            daily_pnl_usd=daily_pnl,
+            buys_today=buys_today,
+            buys_7d=buys_week,
+            daily_bars_map=daily_bars_map,
+            as_of_date=as_of_date or et_today,
+            enforce_swing_heat=enforce_swing_heat,
+            corr_lookback_days=corr_lookback_days,
         )
-        for o in active_buys:
-            try:
-                p_meta = json.loads(o.get("plan_json") or "{}")
-            except (TypeError, ValueError):
-                p_meta = {}
-            if p_meta.get("sector") == plan.sector:
-                rem_sh = max(
-                    0.0, float(o.get("shares") or 0.0) - float(o.get("filled_shares") or 0.0)
-                )
-                sector_notional += rem_sh * float(o.get("limit_price") or 0.0)
-
-        projected_sector_pct = (sector_notional + plan.notional_usd) / eq
-        if projected_sector_pct > tier.max_sector_weight_pct + 1e-6:
-            return RiskDecision(
-                False,
-                f"Sector '{plan.sector}' cap exceeded ({projected_sector_pct*100:.1f}% > {tier.max_sector_weight_pct*100:.0f}%)",
-            )
-
-        # 8. 60-Day Pairwise Return Correlation Guard against `open_positions | pending_buy_symbols`
-        if daily_bars_map and occupied_symbols:
-            eval_d = as_of_date or et_today
-            max_corr, peer_sym = compute_max_pairwise_correlation(
-                candidate_symbol=plan.symbol,
-                comparison_symbols=occupied_symbols,
-                daily_bars_map=daily_bars_map,
-                as_of_date=eval_d,
-                lookback_days=corr_lookback_days,
-            )
-            if max_corr is not None and max_corr > tier.max_pair_corr:
-                return RiskDecision(
-                    False,
-                    f"60d correlation guard rejected {plan.symbol}: corr={max_corr:.2f} with {peer_sym} > {tier.max_pair_corr:.2f}",
-                )
-
-        return RiskDecision(True, "APPROVED")

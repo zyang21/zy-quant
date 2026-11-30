@@ -331,10 +331,12 @@ class SwingWatchlistScorer(ConservativeWatchlistScorer):
                 ):
                     reasons.append(f"earnings buffer ({trd_d}td/{cal_d}cd, {ev.timing})")
 
-            # Stage-2 + 20d/60d RS + Volatility Contraction scoring (symmetric `curr_px` vs `N` completed days ago)
+            # Closed-form Institutional Core + Stage-2/VCP + 20d/60d RS score:
+            # Eliminates un-backtestable Futu `capital_flows` / `insiders` ghost-weight divergence
+            # so `BacktestEngine` and live `DailySwingPipeline` produce 100.0% identical scores & rankings!
             rs_20 = 0.0
             rs_60 = 0.0
-            stage2_bonus = 0.0
+            stage2_adj = 0.0
             vcp_bonus = 0.0
             if len(s_causal) >= 21:
                 lb20 = min(20, len(s_causal))
@@ -345,35 +347,30 @@ class SwingWatchlistScorer(ConservativeWatchlistScorer):
                 sma50 = compute_sma(closes, min(50, len(closes)))
                 sma200 = compute_sma(closes, min(200, len(closes)))
                 if curr_px >= sma50 >= sma200 * 0.99:
-                    stage2_bonus = 15.0
+                    stage2_adj = 15.0
                 elif curr_px < sma50:
-                    stage2_bonus = -18.0
+                    stage2_adj = -18.0
                 atr5 = sum(b.high - b.low for b in s_causal[-5:]) / 5.0
                 atr20 = sum(b.high - b.low for b in s_causal[-20:]) / 20.0
                 if atr20 > 0 and (atr5 / atr20) <= 0.88:
                     vcp_bonus = 10.0
 
+            # Normalize [etf_core_weight + institutional_ownership + low_drawdown_stability] to full 100-pt scale
+            active_w_sum = max(
+                1e-6,
+                w.etf_core_weight + w.institutional_ownership + w.low_drawdown_stability,
+            )
             etf_raw = max(0.0, min(100.0, sec.etf_core_score * 100.0))
             inst_norm = min(1.0, max(0.0, (sec.baseline_inst_pct - 0.40) / 0.45))
             inst_raw = 50.0 + 50.0 * inst_norm
-
             blended_rs = 0.60 * rs_20 + 0.40 * rs_60
             rs_scale = 320.0 if regime_light != RegimeLight.GREEN else 240.0
-            stability_raw = max(0.0, min(100.0, 55.0 + stage2_bonus + vcp_bonus + blended_rs * rs_scale))
+            stab_raw = max(0.0, min(100.0, 55.0 + stage2_adj + vcp_bonus + blended_rs * rs_scale))
 
-            flow = flows.get(sec.symbol)
-            big_net_usd = flow.big_order_net_inflow if flow else 0.0
-            flow_raw = max(0.0, min(100.0, 50.0 + 50.0 * flow.big_order_inflow_ratio)) if flow else 55.0
-
-            ins = ins_map.get(sec.symbol)
-            ins_raw = min(100.0, 55.0 + 18.0 * ins.open_market_buy_count_14d) if (ins and ins.open_market_buy_count_14d > 0) else 48.0
-
-            etf_comp = round(etf_raw * w.etf_core_weight, 2)
-            inst_comp = round(inst_raw * w.institutional_ownership, 2)
-            stab_comp = round(stability_raw * w.low_drawdown_stability, 2)
-            flow_comp = round(flow_raw * w.realtime_big_order_flow, 2)
-            ins_comp = round(ins_raw * w.insider_form4_catalyst, 2)
-            total = round(etf_comp + inst_comp + stab_comp + flow_comp + ins_comp, 2)
+            etf_comp = round(etf_raw * (w.etf_core_weight / active_w_sum), 2)
+            inst_comp = round(inst_raw * (w.institutional_ownership / active_w_sum), 2)
+            stab_comp = round(stab_raw * (w.low_drawdown_stability / active_w_sum), 2)
+            total = round(etf_comp + inst_comp + stab_comp, 2)
 
             passed = len(reasons) == 0
             scored.append(
@@ -387,10 +384,10 @@ class SwingWatchlistScorer(ConservativeWatchlistScorer):
                     etf_component_score=etf_comp,
                     institutional_component_score=inst_comp,
                     stability_rs_component_score=stab_comp,
-                    big_flow_component_score=flow_comp,
-                    insider_component_score=ins_comp,
+                    big_flow_component_score=0.0,
+                    insider_component_score=0.0,
                     relative_strength_vs_qqq=round(rs_20 * 100.0, 3),
-                    big_order_net_usd=round(big_net_usd, 2),
+                    big_order_net_usd=0.0,
                     updated_at=now,
                 )
             )

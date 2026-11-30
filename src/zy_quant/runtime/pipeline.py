@@ -740,89 +740,32 @@ class DailySwingPipeline:
                 ):
                     if has_acc:
                         has_unsettled_exits = True
-                        prior_stop_oid = pos.broker_stop_order_id
-                        # Never latch `earnings_cushion_applied_date` before the async SELL order actually fills!
-                        pos.earnings_cushion_applied_date = prev_earn_date
-                        if is_partial_exit:
-                            pos.scaled_out = prev_scaled
-                            pos.current_stop = prev_stop
-                            pos.breakeven_armed = prev_be
-                            if prior_stop_oid and d.settings.strategy_cfg.daemon.place_server_side_stop:
-                                rem_sh = round(pos.shares - action.shares_to_sell, 6)
-                                reduced_oid = d._place_stop_order(
-                                    sym, rem_sh, prev_stop, prior_stop_oid
-                                )
-                                if not reduced_oid or not getattr(d.gateway, "last_stop_sync_ok", True):
-                                    d.store.update_order_status(
-                                        cid,
-                                        status=OrderStatus.FAILED,
-                                        reason=f"{action.note} | Aborted partial SELL: could not reduce GTC stop qty",
-                                    )
-                                    continue
-                                pos.broker_stop_order_id = reduced_oid
-                        elif prior_stop_oid:
-                            if not d._cancel_or_verify_dead_stop(sym, prior_stop_oid, pos.shares):
-                                # Short-flip guard: abort duplicate full SELL while live GTC STOP could not be cancelled!
-                                d.store.update_order_status(
-                                    cid,
-                                    status=OrderStatus.FAILED,
-                                    reason=f"{action.note} | Aborted SELL: existing GTC stop {prior_stop_oid} cancel failed",
-                                )
-                                continue
-                            pos.broker_stop_order_id = None
-                        with d._order_lock:
-                            live_p = d.store.get_positions().get(sym)
-                            if live_p is None or abs(live_p.shares - pos.shares) > 1e-5:
-                                d.store.update_order_status(
-                                    cid,
-                                    status=OrderStatus.CANCELLED,
-                                    reason=f"{action.note} | Position changed concurrently before SELL submit",
-                                )
-                                continue
-                            d.store.upsert_position(pos)
-                        # Marketable sell limit anchored to live price so stop exits never hang above market!
                         q_live = quotes.get(sym)
                         live_ref = q_live.bid if (q_live and q_live.bid > 0) else today_bar.close
                         sell_lim_px = round(
                             min(live_ref, action.exit_price) * (1.0 - max(4.0, tier.order_protection_bps) / 10000.0),
                             2,
                         )
-                        b_oid = d.gateway.place_limit_order(
-                            sym, OrderSide.SELL, action.shares_to_sell, sell_lim_px, remark=cid
-                        )
-                        if d._mark_order_submitted_safely(cid, b_oid, f"{action.note} | Broker rejected SELL"):
+                        if d.submit_broker_exit_order(
+                            cid=cid,
+                            pos=pos,
+                            shares_to_sell=action.shares_to_sell,
+                            limit_price=sell_lim_px,
+                            note=action.note,
+                            is_partial_exit=is_partial_exit,
+                            prev_stop=prev_stop,
+                            prev_scaled_out=prev_scaled,
+                            prev_breakeven=prev_be,
+                            prev_earnings_date=prev_earn_date,
+                        ):
                             exits_triggered.append(f"{sym} SUBMITTED ({action.note})")
-                        elif d.settings.strategy_cfg.daemon.place_server_side_stop:
-                            # Naked-position / scale-out restore guard: restore full GTC stop qty if SELL rejected!
-                            with d._order_lock:
-                                rem_p = d.store.get_positions().get(sym)
-                                if rem_p is not None and rem_p.shares > 1e-5:
-                                    restored_oid = d._place_stop_order(
-                                        sym, rem_p.shares, rem_p.current_stop, rem_p.broker_stop_order_id
-                                    )
-                                    if restored_oid and getattr(d.gateway, "last_stop_sync_ok", True):
-                                        rem_p.broker_stop_order_id = restored_oid
-                                        d.store.upsert_position(rem_p)
                     else:
                         d._settle_paper_local_sell(
                             cid, sym, pos, action.shares_to_sell, action.exit_price, action.reason.value if action.reason else "EXIT", tier_key, tier
                         )
                         exits_triggered.append(f"{sym} ({action.note})")
             else:
-                with d._order_lock:
-                    live_p = d.store.get_positions().get(sym)
-                    if live_p is not None and abs(live_p.shares - pos.shares) <= 1e-5:
-                        if pos.current_stop > prev_stop and d.settings.strategy_cfg.daemon.place_server_side_stop:
-                            new_st_oid = d._place_stop_order(
-                                sym, pos.shares, pos.current_stop, live_p.broker_stop_order_id
-                            )
-                            if new_st_oid and getattr(d.gateway, "last_stop_sync_ok", True):
-                                pos.broker_stop_order_id = new_st_oid
-                            else:
-                                pos.current_stop = prev_stop
-                                pos.breakeven_armed = prev_be
-                                pos.broker_stop_order_id = live_p.broker_stop_order_id
-                        d.store.upsert_position(pos)
+                d.commit_ratcheted_position(pos, prev_stop=prev_stop, prev_breakeven=prev_be)
 
         # --- Step (c): 100-Stock Daily RS Ranking & Swing Entry Signals ---
         insiders: Dict[str, InsiderActivity] = {}
@@ -883,7 +826,6 @@ class DailySwingPipeline:
                 if sym in open_positions or sym in pending_buy_syms:
                     continue
                 p_bar = _make_partial_bar(sym)
-                flow = d.gateway.get_capital_flow(sym) if d.gateway.is_connected() else None
                 sig = self.swing_engine.evaluate_entry(
                     symbol=sym,
                     sector=str(item["sector"]),
@@ -894,7 +836,6 @@ class DailySwingPipeline:
                     as_of_date=session_date,
                     partial_today_bar=p_bar,
                     qqq_partial_bar=qqq_partial,
-                    capital_flow=flow,
                     recent_earnings=earn_events.get(sym),
                 )
                 if sig is None:
