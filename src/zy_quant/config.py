@@ -342,6 +342,8 @@ class AppSettings(BaseModel):
         return self.root_dir / "data" / filename
 
     def resolve_schwab_token_path(self) -> Path:
+        if bool(os.getenv("PYTEST_CURRENT_TEST")) and self.root_dir == default_project_root():
+            return self.root_dir / "data" / ".pytest_isolated_nonexistent_tokens.json"
         raw_p = Path(self.runtime_cfg.schwab.token_path or "data/.schwab_tokens.json")
         return raw_p if raw_p.is_absolute() else (self.root_dir / raw_p)
 
@@ -350,6 +352,7 @@ class AppSettings(BaseModel):
 
     @classmethod
     def load(cls, root_dir: Optional[Path] = None) -> "AppSettings":
+        is_default_root_under_pytest = root_dir is None and bool(os.getenv("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
         root = root_dir or default_project_root()
         cfg_dir = root / "config"
 
@@ -375,7 +378,7 @@ class AppSettings(BaseModel):
                 )
         local_raw: Dict[str, Any] = {}
         local_json = cfg_dir / "settings.local.json"
-        if local_json.exists():
+        if local_json.exists() and not is_default_root_under_pytest:
             local_raw = json.loads(local_json.read_text(encoding="utf-8"))
             runtime_raw = _deep_merge(runtime_raw, local_raw)
 

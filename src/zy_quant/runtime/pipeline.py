@@ -516,8 +516,8 @@ class DailySwingPipeline:
             open_pos = d.store.get_positions()
             if has_acc and trd_env_name == "REAL":
                 acct = d.gateway.get_account_summary()
-                equity_usd = acct["equity_usd"] if acct["equity_usd"] > 0 else tier.reference_equity_usd
-                cash_usd = acct["cash_usd"]
+                equity_usd = float(acct.get("equity_usd", 0.0))
+                cash_usd = float(acct.get("cash_usd", 0.0))
                 ledger_check = {
                     "ok": True,
                     "mode": "REAL_CASH_PLUS",
@@ -824,9 +824,9 @@ class DailySwingPipeline:
             batch_filled_cost_usd = 0.0
             if has_acc and trd_env_name == "REAL":
                 acct = d.gateway.get_account_summary()
-                equity = acct["equity_usd"] if acct["equity_usd"] > 0 else tier.reference_equity_usd
+                equity = float(acct.get("equity_usd", 0.0))
                 # Schwab `cashAvailableForTrading` (`cash_usd`) already deducts working open BUY reserves!
-                cash = max(0.0, acct["cash_usd"])
+                cash = max(0.0, float(acct.get("cash_usd", 0.0)))
                 if acct_mode == "CASH":
                     remote_raw_settled = float(acct.get("settled_cash_usd", acct["cash_usd"]))
             else:

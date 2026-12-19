@@ -434,7 +434,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
         headers = self._auth_headers()
         acc_h = self._ensure_account_hash()
         if not headers or not acc_h:
-            return {"equity_usd": 0.0, "cash_usd": 0.0, "settled_cash_usd": 0.0, "fund_assets_usd": 0.0}
+            return {"equity_usd": 0.0, "cash_usd": 0.0, "settled_cash_usd": 0.0, "fund_assets_usd": 0.0, "sync_ok": 0.0}
         try:
             resp = self._get_http_client().get(
                 f"{self.base_url}/trader/v1/accounts/{acc_h}",
@@ -472,10 +472,11 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                 "settled_cash_usd": round(raw_settled, 2),
                 "unsettled_cash_usd": round(unsettled, 2),
                 "fund_assets_usd": 0.0,
+                "sync_ok": 1.0,
             }
         except Exception as exc:
             logger.error("Schwab get_account_summary failed: %s", self._sanitize_err(exc))
-            return {"equity_usd": 0.0, "cash_usd": 0.0, "settled_cash_usd": 0.0, "fund_assets_usd": 0.0}
+            return {"equity_usd": 0.0, "cash_usd": 0.0, "settled_cash_usd": 0.0, "fund_assets_usd": 0.0, "sync_ok": 0.0}
 
     def get_open_positions(self) -> Dict[str, Dict[str, float]]:
         headers = self._auth_headers()

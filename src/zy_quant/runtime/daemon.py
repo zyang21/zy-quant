@@ -1241,7 +1241,7 @@ class TradingDaemon:
         trd_env_cycle = getattr(self.gateway, "trd_env_name", "SIMULATE")
         if has_target_acc and trd_env_cycle == "REAL":
             acct_pre = self.gateway.get_account_summary()
-            live_cycle_equity = acct_pre["equity_usd"] if acct_pre["equity_usd"] > 0 else tier.reference_equity_usd
+            live_cycle_equity = float(acct_pre.get("equity_usd", 0.0))
         else:
             live_cycle_equity = tier.reference_equity_usd + self.store.realized_pnl_since("2000-01-01T00:00:00")
         for sym, pos in list(open_positions.items()):
@@ -1371,8 +1371,8 @@ class TradingDaemon:
 
             if has_target_acc and trd_env_name == "REAL":
                 acct = self.gateway.get_account_summary()
-                equity = acct["equity_usd"] if acct["equity_usd"] > 0 else tier.reference_equity_usd
-                cash = max(0.0, acct["cash_usd"])
+                equity = float(acct.get("equity_usd", 0.0))
+                cash = max(0.0, float(acct.get("cash_usd", 0.0)))
             else:
                 # Paper Simulation Mode: size strictly from virtual Tier capital + realized paper PnL
                 realized_all = self.store.realized_pnl_since("2000-01-01T00:00:00")

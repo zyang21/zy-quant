@@ -705,9 +705,17 @@ def test_review_round1_all_findings_regression_suite(tmp_path: Path) -> None:
     # `cancel_order` returns False when order remains `WORKING`!
     assert sch2.cancel_order("555") is False
 
-    # #5: `PortfolioAnalyticsService` reads live Schwab REAL equity ($28,450.00) & `refresh_watchlist` works without Futu
+    # #5: `PortfolioAnalyticsService` reads live Schwab REAL equity ($28,450.00 AND $0.00 unfunded, never $25k fallback!)
     pa_svc = PortfolioAnalyticsService(real_settings, st_rep)
-    snap_real = pa_svc.build_live_portfolio_snapshot(broker_summary={"equity_usd": 28450.0, "cash_usd": 19450.0})
+    snap_zero = pa_svc.build_live_portfolio_snapshot(
+        broker_summary={"equity_usd": 0.0, "cash_usd": 0.0, "sync_ok": 1.0}
+    )
+    assert snap_zero["portfolio"]["equity_usd"] == 0.0
+    assert snap_zero["portfolio"]["cash_usd"] == 0.0
+    assert snap_zero["portfolio"]["max_drawdown_pct"] == 0.0
+    snap_real = pa_svc.build_live_portfolio_snapshot(
+        broker_summary={"equity_usd": 28450.0, "cash_usd": 19450.0, "sync_ok": 1.0}
+    )
     assert snap_real["portfolio"]["equity_usd"] == 28450.0
 
     # #7: Empty QQQ bars during intraday RTH (`14:00 ET`) falls back to `T-1` (`2026-12-17`), never leaking `2026-12-18`!

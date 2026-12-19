@@ -130,7 +130,15 @@ class PortfolioAnalyticsService:
             if o.get("status") in ("FILLED", "PARTIAL_FILLED") or float(o.get("filled_shares") or 0.0) > 0.0
         )
 
-        if is_real and broker_summary and float(broker_summary.get("equity_usd", 0.0)) > 0:
+        has_live_broker_acct = bool(
+            is_real
+            and not is_manual_broker
+            and broker_summary is not None
+            and "equity_usd" in broker_summary
+            and float(broker_summary.get("sync_ok", 1.0)) > 0.0
+        )
+        if has_live_broker_acct:
+            assert broker_summary is not None
             equity_usd = float(broker_summary["equity_usd"])
             cash_usd = float(broker_summary.get("cash_usd", 0.0))
             base_eq = equity_usd - realized_total - unrealized_total
@@ -142,14 +150,15 @@ class PortfolioAnalyticsService:
             equity_usd = cash_usd + mark_val_total
 
         net_pnl_usd = equity_usd - base_eq
-        net_ret_pct = (net_pnl_usd / max(1.0, base_eq)) * 100.0
+        net_ret_pct = (net_pnl_usd / base_eq * 100.0) if base_eq > 0 else 0.0
         wins = sum(1 for t in closed_all if float(t.get("net_pnl_usd", 0.0)) > 0)
         win_rate = (wins / len(closed_all) * 100.0) if closed_all else 0.0
 
-        hist_key = f"live_eq_{tier_key}"
+        default_peak = 0.0 if has_live_broker_acct else tier.reference_equity_usd
+        hist_key = f"live_eq_{'real' if has_live_broker_acct else tier_key}"
         hist_flag = self.store.get_flag(hist_key) or {
             "points": [],
-            "peak": tier.reference_equity_usd,
+            "peak": default_peak,
             "max_dd_pct": 0.0,
         }
         pts = list(hist_flag.get("points", []))
@@ -161,7 +170,7 @@ class PortfolioAnalyticsService:
         ):
             pts.append({"t": now_stamp, "equity_usd": round(equity_usd, 2)})
             pts = pts[-240:]
-        peak_eq = max(float(hist_flag.get("peak", tier.reference_equity_usd)), equity_usd)
+        peak_eq = max(float(hist_flag.get("peak", default_peak)), equity_usd)
         dd_now = ((peak_eq - equity_usd) / peak_eq * 100.0) if peak_eq > 0 else 0.0
         max_dd = max(float(hist_flag.get("max_dd_pct", 0.0)), dd_now)
         self.store.set_flag(
