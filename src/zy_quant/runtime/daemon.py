@@ -503,11 +503,21 @@ class TradingDaemon:
                             float(pos.metadata.get("buy_fee_usd") or 0.0) + delta_fee, 4
                         )
 
-                    if self.settings.strategy_cfg.daemon.place_server_side_stop:
-                        pos.broker_stop_order_id = self._place_stop_order(
-                            sym, pos.shares, pos.current_stop, pos.broker_stop_order_id
-                        )
                     self.store.upsert_position(pos)
+                    if self.settings.strategy_cfg.daemon.place_server_side_stop:
+                        prev_st_buy = pos.broker_stop_order_id
+                        new_buy_st = self._place_stop_order(
+                            sym, pos.shares, pos.current_stop, prev_st_buy
+                        )
+                        after_buy_p = self.store.get_positions().get(sym)
+                        if after_buy_p is not None and abs(after_buy_p.shares - pos.shares) < 1e-5:
+                            if new_buy_st and getattr(self.gateway, "last_stop_sync_ok", True):
+                                self._record_replaced_stop_oid(after_buy_p, prev_st_buy, new_buy_st)
+                                after_buy_p.broker_stop_order_id = new_buy_st
+                            else:
+                                after_buy_p.broker_stop_order_id = new_buy_st
+                            self.store.upsert_position(after_buy_p)
+                            pos = after_buy_p
                     self._sync_sim_virtual_cash(-(delta_notional + delta_fee), tier_hint)
                     event_summary = (
                         f"BUY {sym} filled +{delta_shares} sh (total {pos.shares} sh) "
@@ -582,6 +592,7 @@ class TradingDaemon:
                                 self.gateway.cancel_order(pos.broker_stop_order_id)
                             self.store.remove_position(sym)
                         else:
+                            self.store.upsert_position(pos)
                             if self.settings.strategy_cfg.daemon.place_server_side_stop:
                                 prev_st_id = pos.broker_stop_order_id
                                 new_st_oid = self._place_stop_order(
@@ -590,10 +601,16 @@ class TradingDaemon:
                                     pos.current_stop,
                                     prev_st_id,
                                 )
-                                if new_st_oid and getattr(self.gateway, "last_stop_sync_ok", True):
-                                    self._record_replaced_stop_oid(pos, prev_st_id, new_st_oid)
-                                    pos.broker_stop_order_id = new_st_oid
-                            self.store.upsert_position(pos)
+                                after_sell_p = self.store.get_positions().get(sym)
+                                if (
+                                    after_sell_p is not None
+                                    and abs(after_sell_p.shares - pos.shares) < 1e-5
+                                    and new_st_oid
+                                    and getattr(self.gateway, "last_stop_sync_ok", True)
+                                ):
+                                    self._record_replaced_stop_oid(after_sell_p, prev_st_id, new_st_oid)
+                                    after_sell_p.broker_stop_order_id = new_st_oid
+                                    self.store.upsert_position(after_sell_p)
 
                     self._sync_sim_virtual_cash(delta_notional - delta_fee, tier_hint)
 
@@ -751,6 +768,10 @@ class TradingDaemon:
                 new_st_oid = self._place_stop_order(
                     sym, pos.shares, pos.current_stop, live_p.broker_stop_order_id
                 )
+                # Re-read SQLite: if `_place_stop_order` synchronously settled a stop fill, NEVER resurrect `pos`!
+                after_p = self.store.get_positions().get(sym)
+                if after_p is None or abs(after_p.shares - pos.shares) > 1e-5:
+                    return
                 if new_st_oid and getattr(self.gateway, "last_stop_sync_ok", True):
                     self._record_replaced_stop_oid(pos, live_p.broker_stop_order_id, new_st_oid)
                     pos.broker_stop_order_id = new_st_oid
@@ -882,21 +903,36 @@ class TradingDaemon:
                 self.gateway.cancel_order(pos.broker_stop_order_id)
             self.store.remove_position(pos.symbol)
         else:
+            self.store.upsert_position(pos)
             if not is_current_stop and pos.broker_stop_order_id and self.settings.strategy_cfg.daemon.place_server_side_stop:
                 # A replaced parent stop settled a partial fill -> sync active child stop qty down to remaining shares!
                 prev_child = pos.broker_stop_order_id
                 synced_child = self._place_stop_order(pos.symbol, pos.shares, pos.current_stop, prev_child)
-                if synced_child and getattr(self.gateway, "last_stop_sync_ok", True):
-                    self._record_replaced_stop_oid(pos, prev_child, synced_child)
-                    pos.broker_stop_order_id = synced_child
+                after_child_p = self.store.get_positions().get(pos.symbol)
+                if (
+                    after_child_p is not None
+                    and abs(after_child_p.shares - pos.shares) < 1e-5
+                    and synced_child
+                    and getattr(self.gateway, "last_stop_sync_ok", True)
+                ):
+                    self._record_replaced_stop_oid(after_child_p, prev_child, synced_child)
+                    after_child_p.broker_stop_order_id = synced_child
+                    self.store.upsert_position(after_child_p)
             elif update.status.is_terminal and is_current_stop:
                 # Terminal partial stop (`CANCELLED_PART` / `EXPIRED`): clear dead stop ID and re-arm remaining shares!
                 pos.broker_stop_order_id = None
+                self.store.upsert_position(pos)
                 if self.settings.strategy_cfg.daemon.place_server_side_stop:
                     rearmed_oid = self._place_stop_order(pos.symbol, pos.shares, pos.current_stop, None)
-                    if rearmed_oid and getattr(self.gateway, "last_stop_sync_ok", True):
-                        pos.broker_stop_order_id = rearmed_oid
-            self.store.upsert_position(pos)
+                    after_rearm_p = self.store.get_positions().get(pos.symbol)
+                    if (
+                        after_rearm_p is not None
+                        and abs(after_rearm_p.shares - pos.shares) < 1e-5
+                        and rearmed_oid
+                        and getattr(self.gateway, "last_stop_sync_ok", True)
+                    ):
+                        after_rearm_p.broker_stop_order_id = rearmed_oid
+                        self.store.upsert_position(after_rearm_p)
         self._sync_sim_virtual_cash(delta_notional - delta_fee, tier_hint)
 
         msg = f"{pos.symbol}: server-side stop filled {delta} sh @ ${slice_px:.2f} ({reason.value})"
@@ -971,13 +1007,23 @@ class TradingDaemon:
                     if side_str == "SELL" and self.settings.strategy_cfg.daemon.place_server_side_stop:
                         rem_pos = self.store.get_positions().get(str(fresh["symbol"]))
                         if rem_pos is not None and rem_pos.shares > 1e-5:
-                            rem_pos.broker_stop_order_id = self._place_stop_order(
+                            prev_ttl_stop = rem_pos.broker_stop_order_id
+                            rearmed_ttl = self._place_stop_order(
                                 rem_pos.symbol,
                                 rem_pos.shares,
                                 rem_pos.current_stop,
-                                rem_pos.broker_stop_order_id,
+                                prev_ttl_stop,
                             )
-                            self.store.upsert_position(rem_pos)
+                            after_ttl_p = self.store.get_positions().get(rem_pos.symbol)
+                            if (
+                                after_ttl_p is not None
+                                and abs(after_ttl_p.shares - rem_pos.shares) < 1e-5
+                                and rearmed_ttl
+                                and getattr(self.gateway, "last_stop_sync_ok", True)
+                            ):
+                                self._record_replaced_stop_oid(after_ttl_p, prev_ttl_stop, rearmed_ttl)
+                                after_ttl_p.broker_stop_order_id = rearmed_ttl
+                                self.store.upsert_position(after_ttl_p)
                     events.append(
                         f"TTL timeout ({int(elapsed_sec)}s >= {ttl_sec}s): {cid} -> {term_status.value} (filled={filled_sh})"
                     )

@@ -82,6 +82,8 @@ class ControlCenterApplication:
         log_dir.mkdir(parents=True, exist_ok=True)
         root_logger = logging.getLogger()
         root_logger.setLevel(logging.INFO)
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
 
         if not any(isinstance(h, RingBufferLogHandler) for h in root_logger.handlers):
             root_logger.addHandler(self.log_buffer)

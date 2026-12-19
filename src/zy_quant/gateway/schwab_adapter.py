@@ -151,6 +151,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
         self._owned_client: Optional[httpx.Client] = None
         self._token_lock = threading.RLock()
         self._tokens: Dict[str, Any] = {}
+        self._tokens_mtime_ns: int = 0
         self._order_callback: Optional[Callable[[BrokerOrderUpdate], Any]] = None
         self._order_remarks: Dict[str, str] = {}
 
@@ -183,25 +184,61 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
             if not self.token_path.exists():
                 return
             try:
+                st = self.token_path.stat()
                 data = json.loads(self.token_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     self._tokens = data
+                    self._tokens_mtime_ns = st.st_mtime_ns
                     if not self.account_hash and data.get("account_hash"):
                         self.account_hash = str(data["account_hash"]).strip()
                     saved_remarks = data.get("order_remarks")
                     if isinstance(saved_remarks, dict):
-                        self._order_remarks.update({str(k): str(v) for k, v in saved_remarks.items()})
+                        merged_rem = {str(k): str(v) for k, v in saved_remarks.items()}
+                        merged_rem.update(self._order_remarks)
+                        self._order_remarks = dict(list(merged_rem.items())[-500:])
             except Exception as exc:
                 logger.warning("Failed to read Schwab token file %s: %s", self.token_path, exc)
+
+    def _sync_tokens_if_disk_newer(self) -> None:
+        """Hot-reloads `data/.schwab_tokens.json` when an external `zy-quant auth schwab` CLI process renews tokens."""
+        with self._token_lock:
+            if not self.token_path.exists():
+                return
+            try:
+                disk_mtime = self.token_path.stat().st_mtime_ns
+            except OSError:
+                return
+            if disk_mtime != self._tokens_mtime_ns:
+                self._load_tokens_from_disk()
 
     def _save_tokens_to_disk(self) -> None:
         with self._token_lock:
             self.token_path.parent.mkdir(parents=True, exist_ok=True)
+            # If an external CLI process wrote a newer 7-day refresh_token to disk, preserve it before saving!
+            if self.token_path.exists():
+                try:
+                    st = self.token_path.stat()
+                    if st.st_mtime_ns != self._tokens_mtime_ns:
+                        disk_data = json.loads(self.token_path.read_text(encoding="utf-8"))
+                        if isinstance(disk_data, dict):
+                            disk_ref_exp = float(disk_data.get("refresh_expires_at") or 0.0)
+                            mem_ref_exp = float(self._tokens.get("refresh_expires_at") or 0.0)
+                            if disk_ref_exp > mem_ref_exp:
+                                for k in ("access_token", "refresh_token", "access_expires_at", "refresh_issued_at", "refresh_expires_at", "account_hash"):
+                                    if disk_data.get(k) is not None:
+                                        self._tokens[k] = disk_data[k]
+                except Exception:
+                    pass
+            self._tokens["order_remarks"] = dict(list(self._order_remarks.items())[-500:])
             tmp_path = self.token_path.with_suffix(".tmp")
             tmp_path.write_text(json.dumps(self._tokens, indent=2) + "\n", encoding="utf-8")
             os.chmod(tmp_path, 0o600)
             tmp_path.replace(self.token_path)
             os.chmod(self.token_path, 0o600)
+            try:
+                self._tokens_mtime_ns = self.token_path.stat().st_mtime_ns
+            except OSError:
+                pass
 
     def _basic_auth_header(self) -> str:
         raw = f"{self.app_key}:{self.app_secret}".encode("utf-8")
@@ -225,6 +262,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
 
     def refresh_token_hours_remaining(self, now_ts: Optional[float] = None) -> Optional[float]:
         with self._token_lock:
+            self._sync_tokens_if_disk_newer()
             exp = float(self._tokens.get("refresh_expires_at") or 0.0)
             if exp <= 0:
                 return None
@@ -282,8 +320,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
 
     def _ensure_valid_access_token(self, now_ts: Optional[float] = None) -> Optional[str]:
         with self._token_lock:
-            if not self._tokens.get("refresh_token") and not self._tokens.get("access_token"):
-                self._load_tokens_from_disk()
+            self._sync_tokens_if_disk_newer()
             access_tok = str(self._tokens.get("access_token") or "")
             refresh_tok = str(self._tokens.get("refresh_token") or "")
             access_exp = float(self._tokens.get("access_expires_at") or 0.0)
@@ -375,6 +412,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
     def is_connected(self) -> bool:
         if not self.app_key or not self.app_secret:
             return False
+        self._sync_tokens_if_disk_newer()
         rem_h = self.refresh_token_hours_remaining()
         if rem_h is not None and rem_h <= 0:
             return False
@@ -539,7 +577,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                 json=payload,
             )
             if resp.status_code not in (200, 201):
-                logger.error("Schwab place_limit_order rejected (%s): %s", resp.status_code, resp.text[:200])
+                logger.error("Schwab place_limit_order rejected (%s): %s", resp.status_code, self._sanitize_err(resp.text[:200]))
                 return None
             oid = extract_order_id_from_location(resp.headers.get("Location", ""))
             if oid and remark:
@@ -659,7 +697,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                                 "Schwab PUT replace stop failed (%s -> %s): %s",
                                 existing_order_id,
                                 put_resp.status_code,
-                                put_resp.text[:200],
+                                self._sanitize_err(put_resp.text[:200]),
                             )
                             self.last_stop_sync_ok = False
                             return None
@@ -690,7 +728,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                 json=payload,
             )
             if post_resp.status_code not in (200, 201):
-                logger.error("Schwab POST GTC STOP failed (%s): %s", post_resp.status_code, post_resp.text[:200])
+                logger.error("Schwab POST GTC STOP failed (%s): %s", post_resp.status_code, self._sanitize_err(post_resp.text[:200]))
                 self.last_stop_sync_ok = False
                 return None
             oid = extract_order_id_from_location(post_resp.headers.get("Location", ""))

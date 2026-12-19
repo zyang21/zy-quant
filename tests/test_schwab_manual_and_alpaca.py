@@ -951,5 +951,92 @@ def test_review_round3_stop_crash_filter_patch_fill_race_readonly_sheet_and_sett
     assert gate_scale.count_rolling_5td_day_trades(datetime(2026, 12, 22, 15, 30, tzinfo=ET_TZ).astimezone(timezone.utc)) == 1
 
 
+def test_review_round5_sync_stop_fill_no_resurrect_and_external_schwab_token_reload(
+    tmp_path: Path,
+) -> None:
+    """
+    Regression suite locking Review Agent Round 5 Findings (#1 & #2):
+      - #1: When `commit_ratcheted_position` calls `_place_stop_order` and the stop synchronously fills all shares,
+            the closed position is NEVER resurrected back into SQLite `positions`!
+      - #2: When an external `zy-quant auth schwab` CLI process renews `data/.schwab_tokens.json` on disk while a
+            long-lived `SchwabGatewayAdapter` is running in memory, the running adapter immediately detects the newer
+            `st_mtime_ns` and NEVER overwrites the renewed 7-day `refresh_token`!
+    """
+    settings = AppSettings.load()
+    now_r5 = datetime.now(timezone.utc)
+
+    # #1: Synchronous full stop fill during `commit_ratcheted_position` MUST leave `"NVDA"` removed from SQLite!
+    def ap_ratchet_fill_mock(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v2/positions":
+            return httpx.Response(200, json=[{"symbol": "NVDA", "qty": "5", "side": "long", "avg_entry_price": "150.0", "current_price": "162.0"}])
+        if req.url.path == "/v2/orders/AP-RATCH-1" and req.method == "GET":
+            return httpx.Response(200, json={"id": "AP-RATCH-1", "symbol": "NVDA", "side": "sell", "type": "stop", "qty": "5", "filled_qty": "0", "status": "accepted", "stop_price": "142.0"})
+        if req.url.path == "/v2/orders/AP-RATCH-1" and req.method == "PATCH":
+            return httpx.Response(200, json={"id": "AP-RATCH-2", "symbol": "NVDA", "side": "sell", "type": "stop", "qty": "5", "filled_qty": "0", "status": "pending_new", "stop_price": "158.0"})
+        if req.url.path == "/v2/orders/AP-RATCH-2" and req.method == "GET":
+            return httpx.Response(200, json={"id": "AP-RATCH-2", "symbol": "NVDA", "side": "sell", "type": "stop", "qty": "5", "filled_qty": "5", "filled_avg_price": "157.90", "status": "filled", "stop_price": "158.0"})
+        return httpx.Response(404)
+
+    ap_r5 = AlpacaPaperExecutionAdapter(
+        AlpacaDataConfig(api_key="PK", secret_key="SK"),
+        AlpacaTradingConfig(),
+        http_client=httpx.Client(transport=httpx.MockTransport(ap_ratchet_fill_mock)),
+    )
+    st_r5 = StateStore(tmp_path / "r5_ratchet.db")
+    d_r5 = TradingDaemon(settings, store=st_r5, gateway=ap_r5, market_data=_StaticDailyAdapter(_make_uptrend_universe_1d(now_r5)))
+    pos_r5 = OpenPosition("NVDA", "Semiconductors", 5.0, 5.0, 150.0, now_r5 - timedelta(days=3), 142.0, 142.0, 165.0, 8.0, broker_stop_order_id="AP-RATCH-1")
+    st_r5.upsert_position(pos_r5)
+
+    pos_r5.current_stop = 158.0
+    d_r5.commit_ratcheted_position(pos_r5, prev_stop=142.0, prev_breakeven=False)
+    assert "NVDA" not in st_r5.get_positions()  # NOT resurrected!
+    assert len(st_r5.query_closed_trades(symbol="NVDA")) == 1
+
+    # #2: External CLI process renews `.schwab_tokens.json` while daemon `sch_daemon` is running in memory!
+    tok_shared = tmp_path / ".schwab_shared_tokens.json"
+
+    def sch_r5_mock(req: httpx.Request) -> httpx.Response:
+        body = req.content.decode("utf-8") if req.content else ""
+        if req.url.path == "/v1/oauth/token":
+            if "CODE_NEW_WEEK" in body:
+                return httpx.Response(200, json={"access_token": "AT_WEEK2", "refresh_token": "RT_WEEK2_FRESH", "expires_in": 1800})
+            return httpx.Response(200, json={"access_token": "AT_WEEK1", "refresh_token": "RT_WEEK1_OLD", "expires_in": 1800})
+        if req.url.path == "/trader/v1/accounts/accountNumbers":
+            return httpx.Response(200, json=[{"accountNumber": "111", "hashValue": "H_SHARED"}])
+        if req.url.path == "/trader/v1/accounts/H_SHARED/orders" and req.method == "POST":
+            return httpx.Response(201, headers={"Location": "https://api.schwabapi.com/trader/v1/accounts/H_SHARED/orders/7771"})
+        return httpx.Response(200, json={})
+
+    t_week1 = now_r5.timestamp() - 6 * 86400  # 1 day left (`24h`)
+    sch_daemon = SchwabGatewayAdapter(
+        SchwabConnectionConfig(app_key="K", app_secret="S"),
+        trd_env="REAL",
+        token_file=tok_shared,
+        http_client=httpx.Client(transport=httpx.MockTransport(sch_r5_mock)),
+    )
+    sch_daemon.exchange_authorization_code("CODE_WEEK1", now_ts=t_week1)
+    assert sch_daemon.refresh_token_hours_remaining(now_ts=now_r5.timestamp()) == 24.0
+
+    # Separate CLI process (`zy-quant auth schwab`) writes fresh 7-day (`168h`) tokens to `tok_shared`:
+    import time as _time
+
+    _time.sleep(0.01)
+    sch_cli = SchwabGatewayAdapter(
+        SchwabConnectionConfig(app_key="K", app_secret="S"),
+        trd_env="REAL",
+        token_file=tok_shared,
+        http_client=httpx.Client(transport=httpx.MockTransport(sch_r5_mock)),
+    )
+    sch_cli.exchange_authorization_code("CODE_NEW_WEEK", now_ts=now_r5.timestamp())
+
+    # Long-lived `sch_daemon` immediately picks up the 168h renewal and preserves `RT_WEEK2_FRESH` when saving remarks!
+    assert sch_daemon.refresh_token_hours_remaining(now_ts=now_r5.timestamp()) == 168.0
+    assert sch_daemon.place_limit_order("NVDA", OrderSide.BUY, 2.0, 160.0, remark="CID-KEEP-WEEK2") == "7771"
+    saved_disk = json.loads(tok_shared.read_text(encoding="utf-8"))
+    assert saved_disk["refresh_token"] == "RT_WEEK2_FRESH"
+    assert saved_disk["order_remarks"]["7771"] == "CID-KEEP-WEEK2"
+
+
+
 
 
