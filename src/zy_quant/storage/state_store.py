@@ -890,7 +890,7 @@ class StateStore:
         init_cash = round(starting_equity_usd + realized - open_cost, 4)
         self.set_flag(
             flag_key,
-            {"cash_usd": init_cash, "starting_equity_usd": starting_equity_usd, "unsettled_by_date": {}},
+            {"cash_usd": init_cash, "starting_equity_usd": starting_equity_usd, "unsettled_by_settle_date": {}},
         )
         return init_cash
 

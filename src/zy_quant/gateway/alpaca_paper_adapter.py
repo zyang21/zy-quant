@@ -258,20 +258,31 @@ class AlpacaPaperExecutionAdapter(BrokerExecutionAdapter):
 
     def _wait_order_ready(self, order_id: str, target_states: set[str], max_wait_s: float = 2.0) -> bool:
         deadline = time.monotonic() + max_wait_s
+        last_status = ""
         while time.monotonic() < deadline:
             chk = self._get_http_client().get(f"{self.base_url}/v2/orders/{order_id}", headers=self._headers())
             if chk.status_code == 404 and "canceled" in target_states:
                 return True
             if chk.status_code == 200:
-                st = str((chk.json() or {}).get("status") or "").lower()
+                row = chk.json() or {}
+                st = str(row.get("status") or "").lower()
+                last_status = st
                 if st in target_states:
                     return True
-                if st in ("rejected", "suspended", "stopped") and st not in target_states:
-                    return False
-                if st == "filled" and "canceled" in target_states:
+                if st == "filled":
+                    upd = parse_alpaca_order_dict(row)
+                    if upd is not None and self._order_callback is not None:
+                        self._order_callback(upd)
+                    # On cancel_order, filled means cancellation failed; on PATCH replacement, order executed cleanly!
+                    return "canceled" not in target_states
+                if st in ("rejected", "suspended", "stopped", "canceled", "cancelled", "expired") and st not in target_states:
                     return False
             time.sleep(0.15)
-        return False
+        # On cancel_order (`"canceled"` in target_states), fail closed on timeout;
+        # on PATCH replacement where HTTP 200/201 already created `new_oid`, never orphan a non-rejected order!
+        if "canceled" in target_states:
+            return False
+        return last_status in ("new", "accepted", "held", "pending_new", "accepted_for_bidding", "pending_replace", "partially_filled")
 
     def place_or_update_protective_stop(
         self,
@@ -345,7 +356,11 @@ class AlpacaPaperExecutionAdapter(BrokerExecutionAdapter):
                             self.last_stop_sync_ok = False
                             return None
                         new_oid = str((patch_resp.json() or {}).get("id") or "").strip()
-                        if not new_oid or not self._wait_order_ready(new_oid, {"new", "accepted", "held"}, max_wait_s=2.0):
+                        if not new_oid or not self._wait_order_ready(
+                            new_oid,
+                            {"new", "accepted", "held", "pending_new", "accepted_for_bidding"},
+                            max_wait_s=2.0,
+                        ):
                             self.last_stop_sync_ok = False
                             return None
                         self.last_stop_sync_ok = True

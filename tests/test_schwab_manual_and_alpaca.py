@@ -716,3 +716,104 @@ def test_review_round1_all_findings_regression_suite(tmp_path: Path) -> None:
     sh_no_q = build_next_open_action_sheet(d_no_q, now_utc=rth_now)
     assert sh_no_q["completed_session_date_et"] == "2026-12-17"
 
+
+def test_review_round2_manual_isolation_pending_new_patch_and_scale_out_state(tmp_path: Path) -> None:
+    """
+    Regression suite locking Review Agent Round 2 Findings (#1..#5):
+      - #1: `ManualZinvestAdapter` (`is_manual_execution_only=True`) NEVER auto-settles phantom `PAPER-LOCAL`
+            buys/sells during US RTH `step_scheduled()` or `run_phase()`, while `PaperLocalExecutionAdapter` DOES!
+      - #2: `AlpacaPaperExecutionAdapter` `PATCH` returning `"pending_new"` (or `"filled"` triggering callback)
+            preserves `new_oid` and never orphans the live replacement stop.
+      - #3: `record_manual_execution_fill` auto-resolves GICS sector from `universe_100.yaml` (`XOM -> Energy`),
+            persists `scaled_out` / `earnings_cushion_applied_date` on partial SELL (no duplicate pre-earnings ticket),
+            and preserves `$0.0000` ledger identity on add-on BUY after partial scale-out!
+      - #4: Empty QQQ bars on Saturday/Sunday (`18:00 ET`) resolves `completed_as_of` to Friday (`T-1`), not Saturday!
+    """
+    from zy_quant.models import EarningsEvent, PipelinePhase
+
+    root_settings = AppSettings.load()
+    cfg_dir = tmp_path / "config"
+    shutil.copytree(root_settings.root_dir / "config", cfg_dir)
+    (cfg_dir / "settings.local.json").write_text(
+        json.dumps({"trd_env": "REAL", "broker_provider": "manual_zinvest", "account_tier": "tier_3k"}),
+        encoding="utf-8",
+    )
+    man_real_settings = AppSettings.load(tmp_path)
+
+    eod_rth_utc = datetime(2026, 12, 18, 15, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
+    bars_map = _make_uptrend_universe_1d(eod_rth_utc)
+    d_man = TradingDaemon(
+        man_real_settings,
+        store=StateStore(tmp_path / "man_real.db"),
+        market_data=_StaticDailyAdapter(bars_map),
+    )
+
+    # #3a: Manual BUY on XOM without explicit sector auto-resolves `"Energy"` from `universe_100.yaml`!
+    fill_xom = record_manual_execution_fill(
+        d_man, "XOM", OrderSide.BUY, shares=8.0, fill_price=110.0, stop_price=103.0, now_utc=eod_rth_utc - timedelta(days=3)
+    )
+    assert fill_xom["status"] == "RECORDED_BUY"
+    assert d_man.store.get_positions()["XOM"].sector == "Energy"
+
+    # #1: Running `step_scheduled()` AND `run_phase(EOD_DECISION_WINDOW)` during live US RTH in `manual_zinvest` mode
+    #     executes `run_readonly_scan()` ONLY — zero phantom `PAPER-LOCAL` buys or sells touch `man_real.db`!
+    sched_out = d_man.step_scheduled(now_override=eod_rth_utc)
+    phase_out = d_man.swing_pipeline.run_phase(PipelinePhase.EOD_DECISION_WINDOW, now_utc=eod_rth_utc)
+    assert sched_out.get("readonly_scan") is True and phase_out.get("readonly_scan") is True
+    assert list(d_man.store.get_positions().keys()) == ["XOM"]
+    assert d_man.store.get_positions()["XOM"].shares == 8.0
+
+    # #3b & #3c: Partial `PRE_EARNINGS_CUSHION` manual SELL sets `scaled_out` + `earnings_cushion_applied_date`,
+    #            and subsequent add-on manual BUY preserves `$0.0000` `reconcile_stateful_ledger` identity!
+    d_man.earnings_feed.get_upcoming_events = lambda **kw: {"XOM": EarningsEvent("XOM", datetime(2026, 12, 21).date(), "BMO")}  # type: ignore[method-assign]
+    record_manual_execution_fill(
+        d_man,
+        "XOM",
+        OrderSide.SELL,
+        shares=4.0,
+        fill_price=122.0,
+        stop_price=111.0,
+        exit_reason="PRE_EARNINGS_CUSHION",
+        now_utc=eod_rth_utc,
+    )
+    xom_after_scale = d_man.store.get_positions()["XOM"]
+    assert xom_after_scale.scaled_out is True and xom_after_scale.earnings_cushion_applied_date == "2026-12-21"
+
+    # Add-on BUY of 2.0 sh @ $124.0 after partial scale-out -> then full SELL of all 6.0 sh:
+    record_manual_execution_fill(
+        d_man, "XOM", OrderSide.BUY, shares=2.0, fill_price=124.0, stop_price=114.0, now_utc=eod_rth_utc + timedelta(days=4)
+    )
+    assert d_man.store.get_positions()["XOM"].broker_stop_order_id == "MANUAL-GTC-STOP-XOM-6"
+    assert d_man.store.reconcile_stateful_ledger("tier_3k", 3000.0)["ok"] is True
+    record_manual_execution_fill(
+        d_man, "XOM", OrderSide.SELL, shares=6.0, fill_price=128.0, now_utc=eod_rth_utc + timedelta(days=6)
+    )
+    assert abs(d_man.store.reconcile_stateful_ledger("tier_3k", 3000.0)["drift_usd"]) < 1e-3
+
+    # #2: AlpacaPaper PATCH staying in `"pending_new"` returns `new_oid` without orphaning!
+    def ap_pending_mock(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v2/positions":
+            return httpx.Response(200, json=[{"symbol": "NVDA", "qty": "5", "side": "long", "avg_entry_price": "150.0", "current_price": "165.0"}])
+        if req.url.path == "/v2/orders/OLD-1" and req.method == "GET":
+            return httpx.Response(200, json={"id": "OLD-1", "symbol": "NVDA", "side": "sell", "qty": "5", "filled_qty": "0", "status": "accepted", "stop_price": "142.0"})
+        if req.url.path == "/v2/orders/OLD-1" and req.method == "PATCH":
+            return httpx.Response(200, json={"id": "NEW-PENDING-2", "symbol": "NVDA", "side": "sell", "qty": "5", "filled_qty": "0", "status": "pending_new", "stop_price": "152.0"})
+        if req.url.path == "/v2/orders/NEW-PENDING-2" and req.method == "GET":
+            return httpx.Response(200, json={"id": "NEW-PENDING-2", "symbol": "NVDA", "side": "sell", "qty": "5", "filled_qty": "0", "status": "pending_new", "stop_price": "152.0"})
+        return httpx.Response(404)
+
+    ap_pend = AlpacaPaperExecutionAdapter(
+        AlpacaDataConfig(api_key="PK", secret_key="SK"),
+        AlpacaTradingConfig(),
+        http_client=httpx.Client(transport=httpx.MockTransport(ap_pending_mock)),
+    )
+    assert ap_pend.place_or_update_protective_stop("NVDA", 5.0, 152.0, existing_order_id="OLD-1") == "NEW-PENDING-2"
+    assert ap_pend.last_stop_sync_ok is True
+
+    # #4: Empty QQQ bars on Saturday (`2026-12-19 18:00 ET`) resolves `completed_as_of` to Friday `2026-12-18`!
+    sat_utc = datetime(2026, 12, 19, 18, 0, tzinfo=ET_TZ).astimezone(timezone.utc)
+    d_sat = TradingDaemon(root_settings, store=StateStore(tmp_path / "sat.db"), market_data=_StaticDailyAdapter({"NVDA": bars_map["NVDA"]}))
+    sh_sat = build_next_open_action_sheet(d_sat, now_utc=sat_utc)
+    assert sh_sat["completed_session_date_et"] == "2026-12-18"
+
+

@@ -1104,6 +1104,8 @@ class TradingDaemon:
     ) -> Dict[str, Any]:
         """Executes a single deterministic daemon tick safely."""
         now = now_override or datetime.now(timezone.utc)
+        if bool(getattr(self.gateway, "is_manual_execution_only", False)):
+            return self.swing_pipeline.run_readonly_scan(now_utc=now, check_edgar=check_edgar)
         session = get_us_market_session(now)
 
         # Automatic background loop pauses all scans while US Regular Trading Hours are closed
@@ -1514,6 +1516,8 @@ class TradingDaemon:
         Dispatches to the 4-Phase Daily Swing Pipeline when `strategy.mode == 'swing_1d'`,
         or the legacy 15m intraday loop when `strategy.mode == 'intraday_15m'`.
         """
+        if bool(getattr(self.gateway, "is_manual_execution_only", False)):
+            return self.swing_pipeline.run_readonly_scan(now_utc=now_override, check_edgar=check_edgar)
         if self.settings.strategy_cfg.mode == "swing_1d":
             return self.swing_pipeline.run_due_phase(
                 now_utc=now_override,

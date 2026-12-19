@@ -211,6 +211,9 @@ export class OverviewView {
             document.getElementById('mfShares').value = isBuy ? t.shares : t.shares_to_sell;
             document.getElementById('mfPrice').value = t.ref_close_price;
             document.getElementById('mfStop').value = isBuy ? t.gtc_stop_price : (t.new_gtc_stop_for_remaining || '');
+            this._pendingTicketMeta = isBuy
+              ? { sector: t.sector, setup: t.setup }
+              : { exit_reason: t.reason, earnings_cushion_date: t.earnings_cushion_date || null };
             submitBtn.click();
           });
         });
@@ -228,13 +231,15 @@ export class OverviewView {
       const shares = Number(document.getElementById('mfShares').value);
       const fill_price = Number(document.getElementById('mfPrice').value);
       const stopVal = document.getElementById('mfStop').value.trim();
+      const meta = this._pendingTicketMeta || {};
+      this._pendingTicketMeta = null;
       if (!symbol || !(shares > 0) || !(fill_price > 0)) {
         statusEl.textContent = 'Enter valid symbol, shares & price';
         return;
       }
       submitBtn.disabled = true;
       try {
-        const payload = { symbol, side, shares, fill_price };
+        const payload = { symbol, side, shares, fill_price, ...meta };
         if (stopVal && Number(stopVal) > 0) payload.stop_price = Number(stopVal);
         const out = await this.api.submitManualFill(payload);
         statusEl.textContent = `${out.status}: ${out.symbol} Cash=${fmtUsd(out.cash_usd)}`;
@@ -381,7 +386,9 @@ export class OverviewView {
     document.getElementById('ovSessionSummary').textContent = ms.message || '';
     document.getElementById('ovLinkedAcct').textContent = isSim
       ? 'Execution Mode: Paper Simulation (Real Brokerage Funds Isolated)'
-      : `Live Brokerage Account NAV: ${fmtUsd(conn.linked_broker_equity_usd)}`;
+      : (conn.broker_provider === 'manual_zinvest'
+          ? `Live Manual Ledger (${conn.broker_label || 'Zinvest'}): ${fmtUsd(p.equity_usd)}`
+          : `Live Brokerage Account NAV: ${fmtUsd(conn.linked_broker_equity_usd)}`);
 
     // Watchlist Table
     const minWatchScore = Number(p.min_watch_score || (isSwingMode ? 67.5 : 62.0));

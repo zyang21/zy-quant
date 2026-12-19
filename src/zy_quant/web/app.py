@@ -384,9 +384,10 @@ class ManualFillRequest(BaseModel):
     shares: float
     fill_price: float
     stop_price: Optional[float] = None
-    sector: str = "Technology"
+    sector: Optional[str] = None
     setup: str = "MANUAL_SWING"
     exit_reason: str = "MANUAL_EXIT"
+    earnings_cushion_date: Optional[str] = None
     fee_usd: Optional[float] = None
     tier_key: Optional[str] = None
 
@@ -602,6 +603,7 @@ def submit_manual_fill(req: ManualFillRequest) -> Dict[str, Any]:
             sector=req.sector,
             setup=req.setup,
             exit_reason=req.exit_reason,
+            earnings_cushion_date=req.earnings_cushion_date,
             fee_usd=req.fee_usd,
             tier_key=req.tier_key,
         )

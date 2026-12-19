@@ -15,6 +15,7 @@ class PaperLocalExecutionAdapter(ManualZinvestAdapter):
 
     def __init__(self, account_mode: str = "CASH") -> None:
         super().__init__(trd_env="SIMULATE", account_mode=account_mode)
+        self.is_manual_execution_only = False
 
     def get_broker_status(self) -> Dict[str, Any]:
         return {

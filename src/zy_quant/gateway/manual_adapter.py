@@ -13,6 +13,7 @@ from zy_quant.intel.market_hours import (
     add_trading_days,
     count_trading_days_between,
     daily_bar_session_date,
+    is_trading_day,
     session_close_time,
 )
 from zy_quant.models import (
@@ -43,6 +44,7 @@ class ManualZinvestAdapter(BrokerExecutionAdapter):
     def __init__(self, trd_env: str = "SIMULATE", account_mode: str = "CASH") -> None:
         self.trd_env_name = (trd_env or "SIMULATE").strip().upper()
         self.account_mode = (account_mode or "CASH").strip().upper()
+        self.is_manual_execution_only: bool = True
         self._order_callback: Optional[Callable[[BrokerOrderUpdate], Any]] = None
         self.last_order_sync_ok: bool = True
         self.last_position_sync_ok: bool = True
@@ -138,9 +140,12 @@ def build_next_open_action_sheet(
     all_target = list(dict.fromkeys([*pool_syms, *open_positions.keys()]))
     daily_bars_map = pipe._fetch_260d_universe(all_target)
 
-    # Determine latest strictly completed US daily session date (`< today` if market has not closed yet)
+    # Determine latest strictly completed US daily session date (`< today` if market has not closed yet or weekend/holiday)
     close_t = session_close_time(now_et.date())
-    market_already_closed_today = (now_et.hour, now_et.minute) >= (close_t.hour, close_t.minute)
+    market_already_closed_today = (
+        is_trading_day(now_et.date())
+        and (now_et.hour, now_et.minute) >= (close_t.hour, close_t.minute)
+    )
     fallback_completed_d = now_et.date() if market_already_closed_today else add_trading_days(now_et.date(), -1)
     qqq_bars = daily_bars_map.get("QQQ", [])
     completed_dates = [
@@ -234,6 +239,7 @@ def build_next_open_action_sheet(
                     "r_multiple": curr_r,
                     "earnings_countdown_td": earn_td,
                     "new_gtc_stop_for_remaining": round(pos_copy.current_stop, 2) if rem_sh >= 1.0 else None,
+                    "earnings_cushion_date": pos_copy.earnings_cushion_applied_date,
                     "reason": act.reason.value if act.reason else "EXIT",
                     "note": act.note,
                 }
@@ -420,9 +426,10 @@ def record_manual_execution_fill(
     shares: float,
     fill_price: float,
     stop_price: Optional[float] = None,
-    sector: str = "Technology",
+    sector: Optional[str] = None,
     setup: str = "MANUAL_SWING",
     exit_reason: str = "MANUAL_EXIT",
+    earnings_cushion_date: Optional[str] = None,
     fee_usd: Optional[float] = None,
     tier_key: Optional[str] = None,
     now_utc: Optional[datetime] = None,
@@ -438,6 +445,12 @@ def record_manual_execution_fill(
     if ref_now.tzinfo is None:
         ref_now = ref_now.replace(tzinfo=timezone.utc)
     sym = symbol.strip().upper()
+    uni_sector_map = {u.symbol.upper(): u.sector for u in daemon.settings.watchlist_cfg.universe}
+    resolved_sector = (
+        sector.strip()
+        if (sector and sector.strip() and sector.strip() != "Technology")
+        else uni_sector_map.get(sym, sector.strip() if (sector and sector.strip()) else "Technology")
+    )
     t_key = tier_key or daemon.settings.active_tier_key
     t_prof = daemon.settings.tiers_cfg.get_active(t_key)
 
@@ -462,7 +475,7 @@ def record_manual_execution_fill(
             rps = max(0.01, round(fill_price - init_stop, 4))
             meta = {
                 "symbol": sym,
-                "sector": sector,
+                "sector": resolved_sector,
                 "initial_stop": init_stop,
                 "risk_per_share": rps,
                 "setup": setup,
@@ -483,7 +496,7 @@ def record_manual_execution_fill(
             if existing is None:
                 pos = OpenPosition(
                     symbol=sym,
-                    sector=sector,
+                    sector=resolved_sector,
                     shares=shares,
                     initial_shares=shares,
                     entry_price=fill_price,
@@ -498,15 +511,25 @@ def record_manual_execution_fill(
                     metadata={"buy_fee_usd": eff_fee, "last_mark_price": fill_price, "tier_key": t_key},
                 )
             else:
+                rem_unamortized_fee = float(existing.metadata.get("buy_fee_usd") or 0.0) * (
+                    existing.shares / max(1e-6, existing.initial_shares)
+                )
                 tot_sh = round(existing.shares + shares, 6)
                 w_avg = round((existing.shares * existing.entry_price + shares * fill_price) / tot_sh, 4)
                 existing.shares = tot_sh
-                existing.initial_shares = round(existing.initial_shares + shares, 6)
+                existing.initial_shares = tot_sh
                 existing.entry_price = w_avg
                 existing.current_stop = max(existing.current_stop, init_stop)
                 existing.highest_price = max(existing.highest_price, fill_price)
                 existing.risk_per_share = max(0.01, round(existing.entry_price - existing.initial_stop, 4))
-                existing.metadata["buy_fee_usd"] = round(float(existing.metadata.get("buy_fee_usd") or 0.0) + eff_fee, 4)
+                existing.stop_order_type = "CLIENT_FRAC_RTH" if tot_sh < 1.0 else "GTC_STOP"
+                existing.broker_stop_order_id = (
+                    f"MANUAL-GTC-STOP-{sym}-{int(math.floor(tot_sh))}"
+                    if tot_sh >= 1.0
+                    else f"SIM-CLIENT-FRAC-STOP-{sym}"
+                )
+                existing.metadata["buy_fee_usd"] = round(rem_unamortized_fee + eff_fee, 4)
+                existing.metadata["last_mark_price"] = fill_price
                 pos = existing
             daemon.store.upsert_position(pos)
             daemon.store.adjust_virtual_cash(t_key, -(shares * fill_price + eff_fee), t_prof.reference_equity_usd)
@@ -556,6 +579,18 @@ def record_manual_execution_fill(
         if pos.shares <= 1e-5:
             daemon.store.remove_position(sym)
         else:
+            pos.scaled_out = True
+            pos.breakeven_armed = True
+            if earnings_cushion_date:
+                pos.earnings_cushion_applied_date = str(earnings_cushion_date)
+            elif exit_reason == "PRE_EARNINGS_CUSHION":
+                ev_map = daemon.earnings_feed.get_upcoming_events(
+                    symbols=[sym], ref_day=ref_now.astimezone(ET_TZ).date(), allow_network=False
+                )
+                if ev_map.get(sym):
+                    pos.earnings_cushion_applied_date = ev_map[sym].report_date.isoformat()
+                else:
+                    pos.earnings_cushion_applied_date = ref_now.astimezone(ET_TZ).date().isoformat()
             pos.broker_stop_order_id = (
                 f"MANUAL-GTC-STOP-{sym}-{int(math.floor(pos.shares))}"
                 if pos.shares >= 1.0

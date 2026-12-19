@@ -350,6 +350,8 @@ class DailySwingPipeline:
         now = now_utc or datetime.now(timezone.utc)
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
+        if bool(getattr(d.gateway, "is_manual_execution_only", False)):
+            return self.run_readonly_scan(now_utc=now, check_edgar=check_edgar)
         now_et = now.astimezone(ET_TZ)
         trading_date_iso = now_et.date().isoformat()
         tier_key = tier_override or d.settings.active_tier_key
@@ -951,7 +953,7 @@ class DailySwingPipeline:
         eod_all_exits_settled = (not has_unsettled_exits) and (len(active_sells_after) == 0)
         in_flight = len(d.store.get_active_orders())
         needs_watch = any(
-            self._needs_client_stop_watch(p, has_acc, trd_env_now)
+            self._needs_client_stop_watch(p, has_acc, trd_env_now, self._server_paper_gtc_supported())
             for p in d.store.get_positions().values()
         )
         return {
