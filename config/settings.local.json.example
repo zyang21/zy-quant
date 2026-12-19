@@ -1,16 +1,11 @@
 {
   "trd_env": "SIMULATE",
-  "broker_provider": "schwab",
   "schwab": {
     "app_key": "",
-    "app_secret": "",
-    "account_hash": "",
-    "account_mode": "CASH",
-    "proxy_url": ""
+    "app_secret": ""
   },
   "alpaca": {
     "api_key": "",
-    "secret_key": "",
-    "proxy_url": ""
+    "secret_key": ""
   }
 }

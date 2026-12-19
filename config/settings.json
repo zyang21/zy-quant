@@ -5,19 +5,11 @@
   "account_mode": "CASH",
   "allow_synthetic_fallback": false,
   "schwab": {
-    "callback_url": "https://127.0.0.1:8182",
-    "account_mode": "CASH",
-    "token_path": "data/.schwab_tokens.json",
-    "base_url": "https://api.schwabapi.com"
-  },
-  "alpaca_trading": {
-    "paper_base_url": "https://paper-api.alpaca.markets",
-    "account_mode": "MARGIN"
+    "callback_url": "https://127.0.0.1:8182"
   },
   "alpaca": {
     "enabled": true,
-    "feed": "iex",
-    "base_url": "https://data.alpaca.markets"
+    "feed": "iex"
   },
   "web": {
     "host": "127.0.0.1",

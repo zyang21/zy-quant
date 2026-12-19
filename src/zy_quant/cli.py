@@ -322,12 +322,14 @@ class QuantCLI:
                     "secret_key": alpaca_cfg.secret_key,
                 }
             if schwab_cfg.app_key or schwab_cfg.app_secret or schwab_cfg.account_hash or "schwab" in existing_local:
-                existing_local["schwab"] = {
+                schwab_block = {
                     **dict(existing_local.get("schwab") or {}),
                     "app_key": schwab_cfg.app_key,
                     "app_secret": schwab_cfg.app_secret,
-                    "account_hash": schwab_cfg.account_hash,
                 }
+                if schwab_cfg.account_hash:
+                    schwab_block["account_hash"] = schwab_cfg.account_hash
+                existing_local["schwab"] = schwab_block
             local_path.write_text(
                 json.dumps(existing_local, indent=2) + "\n", encoding="utf-8"
             )
