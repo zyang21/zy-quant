@@ -102,6 +102,7 @@ class AlpacaPaperExecutionAdapter(BrokerExecutionAdapter):
         self._client = http_client
         self._owned_client: Optional[httpx.Client] = None
         self._order_callback: Optional[Callable[[BrokerOrderUpdate], Any]] = None
+        self._pending_stop_fill: Optional[BrokerOrderUpdate] = None
         self._connected: bool = False
         self.last_order_sync_ok: bool = True
         self.last_position_sync_ok: bool = True
@@ -270,16 +271,14 @@ class AlpacaPaperExecutionAdapter(BrokerExecutionAdapter):
                 if st in target_states:
                     return True
                 if st == "filled":
-                    upd = parse_alpaca_order_dict(row)
-                    if upd is not None and self._order_callback is not None:
-                        self._order_callback(upd)
-                    # On cancel_order, filled means cancellation failed; on PATCH replacement, order executed cleanly!
-                    return "canceled" not in target_states
+                    if "canceled" not in target_states:
+                        # Replacement stop triggered immediately during PATCH! Defer settlement to `_place_stop_order`
+                        # AFTER binding `pos.broker_stop_order_id = new_oid`, and return False so callers abort SELL!
+                        self._pending_stop_fill = parse_alpaca_order_dict(row)
+                    return False
                 if st in ("rejected", "suspended", "stopped", "canceled", "cancelled", "expired") and st not in target_states:
                     return False
             time.sleep(0.15)
-        # On cancel_order (`"canceled"` in target_states), fail closed on timeout;
-        # on PATCH replacement where HTTP 200/201 already created `new_oid`, never orphan a non-rejected order!
         if "canceled" in target_states:
             return False
         return last_status in ("new", "accepted", "held", "pending_new", "accepted_for_bidding", "pending_replace", "partially_filled")

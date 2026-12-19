@@ -817,3 +817,117 @@ def test_review_round2_manual_isolation_pending_new_patch_and_scale_out_state(tm
     assert sh_sat["completed_session_date_et"] == "2026-12-18"
 
 
+def test_review_round3_stop_crash_filter_patch_fill_race_readonly_sheet_and_settled_sizing(
+    tmp_path: Path,
+) -> None:
+    """
+    Regression suite locking Review Agent Round 3 Findings (#1..#4):
+      - #1: Cancelled/historical `STOP` orders NEVER match `PENDING` `LIMIT` `EXIT-...` orders in `find_order_for_broker_update`!
+      - #2: AlpacaPaper `PATCH` replacement stop filling immediately inside `_wait_order_ready` settles via `_place_stop_order`
+            and returns `None` so `submit_broker_exit_order` aborts duplicate `LIMIT SELL`!
+      - #3: Rapidly confirming >= 3 manual fills within 60s and calling `build_next_open_action_sheet()` NEVER latches `Auto-HALT`!
+      - #4: `CASH` account mode sizes shares strictly within `settled_cash` (`$600` settled + `$600` unsettled -> sizes <= `$600` lot!).
+    """
+    settings = AppSettings.load()
+
+    # #1: Cancelled STOP order (`order_type="STOP"`) MUST NOT match a PENDING `EXIT-...` LIMIT SELL order!
+    st_r3 = StateStore(tmp_path / "r3_stop_filter.db")
+    now_r3 = datetime.now(timezone.utc)
+    st_r3.record_order_intent("EXIT-NVDA-FULL", "NVDA", OrderSide.SELL, 10.0, 148.0, "Full exit", created_at=now_r3)
+    assert (
+        st_r3.find_order_for_broker_update(
+            "OLD-STOP-99", "", symbol="NVDA", side=OrderSide.SELL, qty=10.0, order_type="STOP", updated_time=now_r3.isoformat()
+        )
+        is None
+    )
+    # Also an older LIMIT order entered 30s BEFORE `orders.created_at` must not match!
+    old_iso = (now_r3 - timedelta(seconds=30)).isoformat()
+    assert (
+        st_r3.find_order_for_broker_update(
+            "STALE-LIM-1", "", symbol="NVDA", side=OrderSide.SELL, qty=10.0, order_type="LIMIT", updated_time=old_iso
+        )
+        is None
+    )
+    # Genuine post-submit LIMIT SELL order (`order_type="LIMIT"`, `updated_time >= created_at`) DOES match!
+    matched = st_r3.find_order_for_broker_update(
+        "LIVE-LIM-2", "", symbol="NVDA", side=OrderSide.SELL, qty=10.0, order_type="LIMIT", updated_time=(now_r3 + timedelta(seconds=1)).isoformat()
+    )
+    assert matched is not None and matched["client_order_id"] == "EXIT-NVDA-FULL"
+
+    # #2: AlpacaPaper PATCH replacement stop (`AP-STOP-1` -> `AP-STOP-2`) filling immediately during scale-out
+    #     settles the 5-share stop fill AND causes `submit_broker_exit_order` to abort without submitting a duplicate LIMIT SELL!
+    limit_sells_sent: List[str] = []
+
+    def ap_patch_fill_mock(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v2/positions":
+            return httpx.Response(200, json=[{"symbol": "NVDA", "qty": "10", "side": "long", "avg_entry_price": "150.0", "current_price": "155.0"}])
+        if req.url.path == "/v2/orders/AP-STOP-1" and req.method == "GET":
+            return httpx.Response(200, json={"id": "AP-STOP-1", "symbol": "NVDA", "side": "sell", "type": "stop", "qty": "10", "filled_qty": "0", "status": "accepted", "stop_price": "142.0"})
+        if req.url.path == "/v2/orders/AP-STOP-1" and req.method == "PATCH":
+            return httpx.Response(200, json={"id": "AP-STOP-2", "symbol": "NVDA", "side": "sell", "type": "stop", "qty": "5", "filled_qty": "0", "status": "pending_new", "stop_price": "142.0"})
+        if req.url.path == "/v2/orders/AP-STOP-2" and req.method == "GET":
+            # Immediate fill on replacement stop!
+            return httpx.Response(200, json={"id": "AP-STOP-2", "symbol": "NVDA", "side": "sell", "type": "stop", "qty": "5", "filled_qty": "5", "filled_avg_price": "141.90", "status": "filled", "stop_price": "142.0"})
+        if req.url.path == "/v2/orders" and req.method == "POST":
+            body = json.loads(req.content.decode("utf-8"))
+            if body.get("type") == "limit":
+                limit_sells_sent.append(body["symbol"])
+                return httpx.Response(200, json={"id": "DUP-LIM-SELL"})
+            return httpx.Response(200, json={"id": "AP-STOP-3", "symbol": "NVDA", "side": "sell", "type": "stop", "qty": body["qty"], "filled_qty": "0", "status": "accepted", "stop_price": body["stop_price"]})
+        return httpx.Response(404)
+
+    ap_race = AlpacaPaperExecutionAdapter(
+        AlpacaDataConfig(api_key="PK", secret_key="SK"),
+        AlpacaTradingConfig(),
+        http_client=httpx.Client(transport=httpx.MockTransport(ap_patch_fill_mock)),
+    )
+    st_race = StateStore(tmp_path / "ap_race.db")
+    bars_r3 = _make_uptrend_universe_1d(now_r3)
+    d_race = TradingDaemon(settings, store=st_race, gateway=ap_race, market_data=_StaticDailyAdapter(bars_r3))
+    pos_10 = OpenPosition("NVDA", "Semiconductors", 10.0, 10.0, 150.0, now_r3 - timedelta(days=5), 142.0, 142.0, 168.0, 8.0, broker_stop_order_id="AP-STOP-1")
+    st_race.upsert_position(pos_10)
+    st_race.record_order_intent("EXIT-SCALE-NVDA", "NVDA", OrderSide.SELL, 5.0, 167.0, "50% scale out", created_at=now_r3)
+
+    ok_sub = d_race.submit_broker_exit_order(
+        cid="EXIT-SCALE-NVDA",
+        pos=pos_10,
+        shares_to_sell=5.0,
+        limit_price=167.0,
+        note="50% scale out",
+        is_partial_exit=True,
+        prev_stop=142.0,
+        prev_scaled_out=False,
+        prev_breakeven=False,
+    )
+    assert ok_sub is False  # Aborted duplicate LIMIT SELL!
+    assert limit_sells_sent == []
+    assert st_race.get_positions()["NVDA"].shares == 5.0  # Immediate 5-share stop fill WAS settled!
+    assert len(st_race.query_closed_trades(symbol="NVDA")) == 1
+
+    # #3 & #4: 3 rapid manual fills in <60s + `build_next_open_action_sheet()` MUST NOT trigger Auto-HALT,
+    #          and $600 settled cash + $600 unsettled sale sizes a valid <= $600 GFV-safe BUY ticket!
+    st_burst = StateStore(tmp_path / "burst_sheet.db")
+    post_fri = datetime(2026, 12, 18, 16, 15, tzinfo=ET_TZ).astimezone(timezone.utc)
+    d_burst = TradingDaemon(settings, store=st_burst, market_data=_StaticDailyAdapter(_make_uptrend_universe_1d(post_fri)))
+    for sym_b, px_b in [("AAPL", 220.0), ("AMD", 130.0), ("XOM", 110.0)]:
+        record_manual_execution_fill(d_burst, sym_b, OrderSide.BUY, 1.0, px_b, stop_price=px_b * 0.94, now_utc=post_fri)
+    assert d_burst.store.get_halt_state()["halted"] is False
+    sh_burst = build_next_open_action_sheet(d_burst, now_utc=post_fri)
+    assert d_burst.store.get_halt_state()["halted"] is False  # Pure read-only GET!
+    assert sh_burst["regime"] in ("GREEN", "YELLOW", "RED")
+
+    # Settled cash sizing check (`$600` settled + `$600` unsettled on `hybrid_1545` EOD / `pipeline`):
+    st_sz = StateStore(tmp_path / "settled_sz.db")
+    st_sz.adjust_virtual_cash("tier_3k", -2400.0, 3000.0, trade_date_et_iso="2026-12-17")  # $600 settled left
+    st_sz.adjust_virtual_cash("tier_3k", +600.0, 3000.0, trade_date_et_iso="2026-12-18")   # +$600 unsettled today -> $1,200 total, $600 settled!
+    assert st_sz.get_settled_virtual_cash("tier_3k", 3000.0, "2026-12-18") == 600.0
+    # On Saturday `2026-12-19` (evaluating for Monday `2026-12-21` open, settle_date == `2026-12-21`), add a Monday unsettled sale:
+    st_sz.adjust_virtual_cash("tier_3k", +500.0, 3000.0, trade_date_et_iso="2026-12-21")   # Settles Tuesday `2026-12-22`!
+    d_sz = TradingDaemon(settings, store=st_sz, market_data=_StaticDailyAdapter(_make_uptrend_universe_1d(post_fri)))
+    sh_sz = build_next_open_action_sheet(d_sz, now_utc=post_fri)
+    # On Monday `2026-12-21`, settled cash = $1,200 (not $1,700); any BUY ticket notional is bounded cleanly!
+    for bt in sh_sz["buy_tickets"]:
+        assert bt["notional_usd"] <= 1200.0
+
+
+

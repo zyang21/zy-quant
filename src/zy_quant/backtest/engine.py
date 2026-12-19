@@ -1141,10 +1141,21 @@ class BacktestEngine:
                 if sig is None:
                     continue
 
+                acct_mode = self.settings.effective_account_mode
+                # In `1d` mode, entries execute on `T+1` open (when `cur_d` sales have already settled T+1);
+                # in `hybrid_1545` mode, entries execute at `15:45 ET` on `cur_d` (same-day `cur_d` sales unsettled!).
+                raw_settled: Optional[float] = None
+                sizing_avail_cash = max(0.0, avail_cash)
+                if acct_mode == "CASH":
+                    unsettled_now = 0.0 if clock_mode == "1d" else unsettled_sell_proceeds_by_date.get(cur_d, 0.0)
+                    raw_settled = max(0.0, cash - unsettled_now)
+                    queued_cost = sum(float(o["shares"]) * float(o["limit_price"]) for o in queued_active_buys)
+                    sizing_avail_cash = min(sizing_avail_cash, max(0.0, raw_settled - queued_cost))
+
                 plan, st = self.exit_engine.build_swing_position_plan(
                     signal=sig,
                     account_equity_usd=curr_eq,
-                    available_cash_usd=max(0.0, avail_cash) * 0.992,
+                    available_cash_usd=sizing_avail_cash * 0.992,
                     tier=tier,
                     position_scale=pos_scale,
                 )
@@ -1153,13 +1164,6 @@ class BacktestEngine:
 
                 # Delegate all portfolio risk & correlation checks to the single shared pure kernel!
                 corr_ref_d = add_trading_days(cur_d, 1) if include_today_1d else cur_d
-                acct_mode = self.settings.effective_account_mode
-                # In `1d` mode, entries execute on `T+1` open (when `cur_d` sales have already settled T+1);
-                # in `hybrid_1545` mode, entries execute at `15:45 ET` on `cur_d` (same-day `cur_d` sales unsettled!).
-                raw_settled: Optional[float] = None
-                if acct_mode == "CASH":
-                    unsettled_now = 0.0 if clock_mode == "1d" else unsettled_sell_proceeds_by_date.get(cur_d, 0.0)
-                    raw_settled = max(0.0, cash - unsettled_now)
                 win_5d_start = add_trading_days(cur_d, -4)
                 dt_5d = sum(1 for d_dt in day_trade_dates if win_5d_start <= d_dt <= cur_d) if acct_mode == "MARGIN" else 0
                 risk_dec = evaluate_pure_portfolio_risk(

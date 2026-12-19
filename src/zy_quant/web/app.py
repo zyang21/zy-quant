@@ -201,9 +201,11 @@ class ControlCenterApplication:
                 rec.get("broker_connected"),
             )
 
-    def get_sanitized_connection_status(self) -> Dict[str, Any]:
+    def get_sanitized_connection_status(
+        self, raw_broker: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         """Returns broker connection health & data integrity alerts without exposing secrets."""
-        raw = self.daemon.gateway.get_broker_status()
+        raw = raw_broker if raw_broker is not None else self.daemon.gateway.get_broker_status()
         connected = bool(raw.get("connected"))
         prov = str(raw.get("broker_provider") or self.settings.runtime_cfg.broker_provider or "schwab")
         prov_label = {
@@ -463,7 +465,7 @@ def get_dashboard() -> Dict[str, Any]:
         broker_summary=raw_broker.get("account_summary")
     )
     session_status = asdict(get_us_market_session())
-    conn_status = ctx.get_sanitized_connection_status()
+    conn_status = ctx.get_sanitized_connection_status(raw_broker=raw_broker)
 
     return {
         "server_time_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),

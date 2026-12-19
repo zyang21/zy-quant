@@ -269,7 +269,9 @@ class MandateRiskGate:
         self.store = store
         self.daemon_cfg = daemon_cfg
 
-    def evaluate_stoploss_guard(self, ref_now: datetime) -> tuple[bool, str, Dict[str, Any]]:
+    def evaluate_stoploss_guard(
+        self, ref_now: datetime, persist: bool = True
+    ) -> tuple[bool, str, Dict[str, Any]]:
         cfg = self.daemon_cfg.stoploss_guard
         if not cfg.enabled:
             return True, "DISABLED", {"active": False}
@@ -313,7 +315,8 @@ class MandateRiskGate:
                 "cooldown_triggered_at": new_watermark,
                 "triggered_episodes": len(recent_eps),
             }
-            self.store.set_flag("stoploss_guard_state", new_state)
+            if persist:
+                self.store.set_flag("stoploss_guard_state", new_state)
             return (
                 False,
                 f"StoplossGuard triggered ({len(recent_eps)} distinct stops in {cfg.lookback_trading_days}td) "

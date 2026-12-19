@@ -321,14 +321,16 @@ class StateStore:
         symbol: str = "",
         side: Optional[OrderSide] = None,
         qty: float = 0.0,
+        order_type: str = "",
+        updated_time: str = "",
     ) -> Optional[Dict[str, Any]]:
         """
         Matches an incoming push or poll record against local SQLite orders:
         1. Primary match by `broker_order_id`
         2. Secondary match by `remark == client_order_id`
-        3. Crash-recovery fallback (for brokers like Schwab whose API does not echo client remarks):
+        3. Crash-recovery fallback (strictly `LIMIT` entry/exit orders only — NEVER protective `STOP` orders!):
            matches a unique `PENDING` order (`broker_order_id IS NULL`) of identical `(symbol, side, shares)`
-           created within the last 10 minutes so mid-POST crashes never orphan live orders!
+           created within the last 10 minutes where `updated_time` is not older than `orders.created_at - 5s`.
         """
         with self._connect() as conn:
             if broker_order_id:
@@ -343,7 +345,8 @@ class StateStore:
                 ).fetchone()
                 if row:
                     return dict(row)
-            if symbol and side is not None and qty > 0:
+            ot_norm = (order_type or "").strip().upper()
+            if symbol and side is not None and qty > 0 and ot_norm in ("LIMIT", "NORMAL", "ABSOLUTE_LIMIT"):
                 cutoff = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
                 rows = conn.execute(
                     """
@@ -359,7 +362,25 @@ class StateStore:
                     (symbol.upper(), side.value, qty, cutoff),
                 ).fetchall()
                 if len(rows) == 1:
-                    return dict(rows[0])
+                    cand = dict(rows[0])
+                    if updated_time:
+                        try:
+                            u_str = updated_time.strip()
+                            if u_str.endswith("Z"):
+                                u_str = u_str[:-1] + "+00:00"
+                            elif "+0000" in u_str:
+                                u_str = u_str.replace("+0000", "+00:00")
+                            u_dt = datetime.fromisoformat(u_str)
+                            if u_dt.tzinfo is None:
+                                u_dt = u_dt.replace(tzinfo=timezone.utc)
+                            c_dt = datetime.fromisoformat(str(cand["created_at"]))
+                            if c_dt.tzinfo is None:
+                                c_dt = c_dt.replace(tzinfo=timezone.utc)
+                            if u_dt < (c_dt - timedelta(seconds=5)):
+                                return None
+                        except Exception:
+                            pass
+                    return cand
         return None
 
     def get_active_orders(

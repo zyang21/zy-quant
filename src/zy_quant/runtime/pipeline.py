@@ -819,7 +819,10 @@ class DailySwingPipeline:
             if has_acc and trd_env_name == "REAL":
                 acct = d.gateway.get_account_summary()
                 equity = acct["equity_usd"] if acct["equity_usd"] > 0 else tier.reference_equity_usd
-                cash = max(0.0, acct["cash_usd"] - in_flight_cash)
+                # Schwab `cashAvailableForTrading` (`cash_usd`) already deducts working open BUY reserves;
+                # only legacy Futu `us_cash + fund_assets` requires subtracting `in_flight_cash`!
+                broker_pre_deducts = d.settings.runtime_cfg.broker_provider == "schwab"
+                cash = max(0.0, acct["cash_usd"] if broker_pre_deducts else (acct["cash_usd"] - in_flight_cash))
                 if acct_mode == "CASH":
                     remote_raw_settled = float(acct.get("settled_cash_usd", acct["cash_usd"]))
             else:
@@ -858,17 +861,8 @@ class DailySwingPipeline:
                 if sig is None:
                     continue
 
-                plan, plan_status = d.exit_engine.build_swing_position_plan(
-                    signal=sig,
-                    account_equity_usd=equity,
-                    available_cash_usd=max(0.0, cash),
-                    tier=tier,
-                    position_scale=pos_scale,
-                )
-                if plan is None or plan_status != "APPROVED":
-                    continue
-
                 raw_settled_for_gate: Optional[float] = None
+                sizing_cash = max(0.0, cash)
                 if acct_mode == "CASH":
                     raw_settled_for_gate = (
                         max(0.0, remote_raw_settled - batch_filled_cost_usd)
@@ -877,6 +871,22 @@ class DailySwingPipeline:
                             tier_key, tier.reference_equity_usd, session_date.isoformat()
                         )
                     )
+                    cur_in_flight = sum(
+                        max(0.0, float(o.get("shares") or 0.0) - float(o.get("filled_shares") or 0.0))
+                        * float(o.get("limit_price") or 0.0)
+                        for o in d.store.get_active_orders(side=OrderSide.BUY)
+                    )
+                    sizing_cash = min(sizing_cash, max(0.0, raw_settled_for_gate - cur_in_flight))
+
+                plan, plan_status = d.exit_engine.build_swing_position_plan(
+                    signal=sig,
+                    account_equity_usd=equity,
+                    available_cash_usd=sizing_cash,
+                    tier=tier,
+                    position_scale=pos_scale,
+                )
+                if plan is None or plan_status != "APPROVED":
+                    continue
 
                 gate = d.risk_gate.check_entry(
                     plan=plan,

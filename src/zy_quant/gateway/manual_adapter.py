@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
@@ -23,6 +23,7 @@ from zy_quant.models import (
     OrderStatus,
     RegimeLight,
 )
+from zy_quant.risk.mandate_gate import evaluate_pure_portfolio_risk
 from zy_quant.strategy.indicators import compute_wilder_atr_series
 
 if TYPE_CHECKING:
@@ -305,9 +306,21 @@ def build_next_open_action_sheet(
 
     buy_tickets: List[Dict[str, Any]] = []
     sim_open_positions: Dict[str, OpenPosition] = dict(open_positions)
+    # Pure read-only risk checks for `GET /api/action-sheet`: NEVER mutate SQLite (`set_halted` / `stoploss_guard_state`)!
+    halt_state = daemon.store.get_halt_state()
+    next_open_ref_utc = datetime(next_open_exec_d.year, next_open_exec_d.month, next_open_exec_d.day, 14, 30, tzinfo=timezone.utc)
+    sl_ok, _, _ = daemon.risk_gate.evaluate_stoploss_guard(next_open_ref_utc, persist=False)
+    week_start_iso = (next_open_ref_utc - timedelta(days=7)).isoformat()
+    base_buys_7d = daemon.store.count_trade_budget_orders_since(week_start_iso, side=OrderSide.BUY)
+    pdt_5d = (
+        daemon.risk_gate.count_rolling_5td_day_trades(next_open_ref_utc)
+        if acct_mode == "MARGIN" and equity < 25_000.0
+        else 0
+    )
+    sim_buys_next_open = 0
     # Advance `as_of_date` by +1 trading day so `compute_max_pairwise_correlation` (`< as_of_date`) includes `completed_as_of`!
     corr_ref_d = add_trading_days(completed_as_of, 1)
-    if regime.light != RegimeLight.RED:
+    if regime.light != RegimeLight.RED and not halt_state.get("halted") and sl_ok:
         for item in top_candidates:
             sym = str(item["symbol"]).upper()
             if sym in sim_open_positions:
@@ -325,29 +338,39 @@ def build_next_open_action_sheet(
             )
             if sig is None:
                 continue
+            sizing_cash = (
+                min(avail_cash, sim_raw_settled)
+                if sim_raw_settled is not None
+                else avail_cash
+            )
             plan, st = daemon.exit_engine.build_swing_position_plan(
                 signal=sig,
                 account_equity_usd=equity,
-                available_cash_usd=max(0.0, avail_cash),
+                available_cash_usd=max(0.0, sizing_cash),
                 tier=tier,
                 position_scale=pos_scale,
             )
             if plan is None or st != "APPROVED":
                 continue
-            gate = daemon.risk_gate.check_entry(
+            gate = evaluate_pure_portfolio_risk(
                 plan=plan,
                 tier=tier,
                 account_equity_usd=equity,
                 open_positions=sim_open_positions,
-                now=ref_now,
+                daily_pnl_usd=0.0,
+                buys_today=sim_buys_next_open,
+                buys_7d=base_buys_7d + sim_buys_next_open,
+                raw_settled_cash_usd=sim_raw_settled,
+                account_mode=acct_mode,
+                rolling_5d_day_trades=pdt_5d,
                 daily_bars_map=sliced_map,
                 as_of_date=corr_ref_d,
                 enforce_swing_heat=True,
-                raw_settled_cash_usd=sim_raw_settled,
-                account_mode=acct_mode,
+                corr_lookback_days=daemon.settings.strategy_cfg.swing.correlation_lookback_days,
             )
             if not gate.allowed:
                 continue
+            sim_buys_next_open += 1
             est_fee = daemon.fee_model.estimate_leg(plan.shares, plan.entry_price, OrderSide.BUY).total_friction_usd
             buy_tickets.append(
                 {

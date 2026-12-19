@@ -133,14 +133,26 @@ class TradingDaemon:
     ) -> Optional[str]:
         mode = self.settings.strategy_cfg.daemon.server_stop_order_type
         try:
-            return self.gateway.place_or_update_protective_stop(
+            res_oid = self.gateway.place_or_update_protective_stop(
                 symbol, shares, stop_price, existing_order_id, order_mode=mode
             )
         except TypeError:
             # Backward compatibility for lightweight test mocks with 4-arg signature
-            return self.gateway.place_or_update_protective_stop(
+            res_oid = self.gateway.place_or_update_protective_stop(
                 symbol, shares, stop_price, existing_order_id
             )
+        pending_fill = getattr(self.gateway, "_pending_stop_fill", None)
+        if pending_fill is not None:
+            setattr(self.gateway, "_pending_stop_fill", None)
+            with self._order_lock:
+                live_p = self.store.get_positions().get(symbol.upper())
+                if live_p is not None:
+                    self._record_replaced_stop_oid(live_p, existing_order_id, pending_fill.broker_order_id)
+                    live_p.broker_stop_order_id = pending_fill.broker_order_id
+                    self.store.upsert_position(live_p)
+                    self._handle_protective_stop_update(live_p, pending_fill)
+            return None
+        return res_oid
 
     def _sync_sim_virtual_cash(
         self,
@@ -390,13 +402,15 @@ class TradingDaemon:
                 ):
                     return self._handle_protective_stop_update(pos, update)
 
-            # 2. Match against tracked entry/exit order in SQLite (with crash-recovery PENDING fallback)
+            # 2. Match against tracked entry/exit order in SQLite (with LIMIT-only crash-recovery PENDING fallback)
             order_row = self.store.find_order_for_broker_update(
                 update.broker_order_id,
                 update.remark,
                 symbol=update.symbol,
                 side=update.side,
                 qty=update.qty,
+                order_type=update.order_type,
+                updated_time=update.updated_time,
             )
             if order_row is None:
                 return None
@@ -1302,7 +1316,8 @@ class TradingDaemon:
             if has_target_acc and trd_env_name == "REAL":
                 acct = self.gateway.get_account_summary()
                 equity = acct["equity_usd"] if acct["equity_usd"] > 0 else tier.reference_equity_usd
-                cash = max(0.0, acct["cash_usd"] - in_flight_reserved_cash)
+                broker_pre_deducts = self.settings.runtime_cfg.broker_provider == "schwab"
+                cash = max(0.0, acct["cash_usd"] if broker_pre_deducts else (acct["cash_usd"] - in_flight_reserved_cash))
             else:
                 # Paper Simulation Mode: size strictly from virtual Tier capital + realized paper PnL
                 realized_all = self.store.realized_pnl_since("2000-01-01T00:00:00")
@@ -1360,23 +1375,31 @@ class TradingDaemon:
                 if sig is None:
                     continue
 
-                plan, plan_status = self.exit_engine.build_position_plan(
-                    signal=sig,
-                    account_equity_usd=equity,
-                    available_cash_usd=max(0.0, cash),
-                    tier=tier,
-                    position_scale=pos_scale,
-                )
-                if plan is None or plan_status != "APPROVED":
-                    continue
-
                 raw_settled_cycle: Optional[float] = None
+                sizing_cash_cycle = max(0.0, cash)
                 if acct_mode == "CASH":
                     if has_target_acc and trd_env_name == "REAL":
                         raw_settled_cycle = float(acct.get("settled_cash_usd", acct["cash_usd"]))
                     else:
                         today_iso = (now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now).astimezone(ET_TZ).date().isoformat()
                         raw_settled_cycle = self.store.get_settled_virtual_cash(eff_tier_key, tier.reference_equity_usd, today_iso)
+                    cur_in_flight_c = sum(
+                        max(0.0, float(o.get("shares") or 0.0) - float(o.get("filled_shares") or 0.0))
+                        * float(o.get("limit_price") or 0.0)
+                        for o in self.store.get_active_orders(side=OrderSide.BUY)
+                    )
+                    sizing_cash_cycle = min(sizing_cash_cycle, max(0.0, raw_settled_cycle - cur_in_flight_c))
+
+                plan, plan_status = self.exit_engine.build_position_plan(
+                    signal=sig,
+                    account_equity_usd=equity,
+                    available_cash_usd=sizing_cash_cycle,
+                    tier=tier,
+                    position_scale=pos_scale,
+                )
+                if plan is None or plan_status != "APPROVED":
+                    continue
+
                 gate = self.risk_gate.check_entry(
                     plan,
                     tier,

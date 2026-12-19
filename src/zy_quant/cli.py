@@ -15,6 +15,7 @@ from zy_quant.backtest.engine import BacktestEngine
 from zy_quant.config import VALID_BROKER_PROVIDERS, AppSettings
 from zy_quant.fees import build_fee_model_for_provider
 from zy_quant.gateway.alpaca_adapter import AlpacaMarketDataAdapter
+from zy_quant.gateway.factory import create_broker_gateway
 from zy_quant.gateway.futu_adapter import FutuGatewayAdapter
 from zy_quant.gateway.manual_adapter import (
     build_next_open_action_sheet,
@@ -65,7 +66,17 @@ class QuantCLI:
     def run_status(self, trd_env: Optional[str] = None, as_json: bool = False) -> None:
         store = self._store_for_env(trd_env)
         portfolio_svc = PortfolioAnalyticsService(self.settings, store)
-        snap = portfolio_svc.build_live_portfolio_snapshot()
+        broker_sum = None
+        eff_env = (trd_env or self.settings.effective_trd_env).strip().upper()
+        if eff_env == "REAL" and self.settings.runtime_cfg.broker_provider == "schwab":
+            gw = create_broker_gateway(self.settings)
+            try:
+                if gw.is_connected() or (hasattr(gw, "connect") and gw.connect()):
+                    broker_sum = gw.get_account_summary()
+            finally:
+                if hasattr(gw, "close"):
+                    gw.close()
+        snap = portfolio_svc.build_live_portfolio_snapshot(broker_summary=broker_sum)
         session = get_us_market_session()
         regime = store.get_flag("latest_regime") or {}
         halt = store.get_halt_state()
