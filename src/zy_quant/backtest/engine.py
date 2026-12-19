@@ -53,7 +53,7 @@ class BacktestResult:
     period_start: str = ""
     period_end: str = ""
     clock_mode: str = "intraday_15m"
-    data_source: str = "FUTU_REALTIME"
+    data_source: str = "ALPACA_MARKET_DATA"
     is_synthetic_data: bool = False
     data_warnings: List[str] = field(default_factory=list)
     equity_curve: List[Dict[str, Any]] = field(default_factory=list)
@@ -62,8 +62,8 @@ class BacktestResult:
 
 class BacktestEngine:
     """
-    Event-driven 15-minute multi-symbol US Equities Backtester:
-    Uses the EXACT same Regime Filter + 15m Signal Engine + Scientific Exit Models + 2026 Futu HK Fee Schedule
+    Event-driven Dual-Clock (`1d` / `hybrid_1545` / `15m`) US Equities Backtester:
+    Uses the EXACT same Regime Filter + Swing/Intraday Signal Engines + Scientific Exit Models + Broker Fee Schedule
     as live/paper execution — zero look-ahead bias and full transaction-cost accounting.
     """
 
@@ -269,7 +269,6 @@ class BacktestEngine:
         used_alpaca = bool(getattr(self.data, "used_alpaca", False))
         used_synth = bool(getattr(sub_fb, "used_synthetic", False))
         used_yahoo = bool(getattr(sub_fb, "used_yahoo_fallback", False))
-        is_futu_live = bool(getattr(fb, "is_connected", lambda: False)())
         data_source = (
             "SYNTHETIC_FAKE"
             if used_synth
@@ -279,7 +278,7 @@ class BacktestEngine:
                 else (
                     "LOCAL_BAR_CACHE"
                     if wide_cached and qqq_15m
-                    else ("FUTU_REALTIME" if is_futu_live else ("YAHOO_FALLBACK" if used_yahoo else "MISSING_DATA"))
+                    else ("YAHOO_FALLBACK" if used_yahoo else "MISSING_DATA")
                 )
             )
         )
@@ -309,7 +308,7 @@ class BacktestEngine:
                 rest_bars=0,
                 data_source=data_source,
                 is_synthetic_data=used_synth,
-                data_warnings=warnings_list or ["No real market data available — connect FutuOpenD / 富途牛牛."],
+                data_warnings=warnings_list or ["No real market data available — configure Alpaca Market Data API keys."],
             )
 
         # Index bars by timestamp + pre-index daily dates for O(log N) multi-year simulation
@@ -743,7 +742,6 @@ class BacktestEngine:
         used_alpaca = bool(getattr(self.data, "used_alpaca", False))
         used_synth = bool(getattr(sub_fb, "used_synthetic", False))
         used_yahoo = bool(getattr(sub_fb, "used_yahoo_fallback", False))
-        is_futu_live = bool(getattr(fb, "is_connected", lambda: False)())
         has_cache_bars = bar_cache_obj is not None and bar_cache_obj.stats().get("total_bars", 0) > 0
         data_source = (
             "SYNTHETIC_FAKE"
@@ -754,7 +752,7 @@ class BacktestEngine:
                 else (
                     "LOCAL_BAR_CACHE"
                     if has_cache_bars and qqq_1d
-                    else ("FUTU_REALTIME" if is_futu_live else ("YAHOO_FALLBACK" if used_yahoo else "MISSING_DATA"))
+                    else ("YAHOO_FALLBACK" if used_yahoo else "MISSING_DATA")
                 )
             )
         )

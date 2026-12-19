@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from zy_quant.config import AppSettings
-from zy_quant.fees import FeeModelProtocol, FutuUSFeeModel, build_fee_model_for_provider
+from zy_quant.fees import FeeModelProtocol, build_fee_model_for_provider
 from zy_quant.gateway.alpaca_adapter import AlpacaMarketDataAdapter
 from zy_quant.gateway.base import BrokerExecutionAdapter, MarketDataAdapter
 from zy_quant.gateway.factory import create_broker_gateway
@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 class TradingDaemon:
     """
     Resilient Two-Speed Background Trading Daemon:
-    1. Startup Crash-Recovery Reconciliation with FutuOpenD holdings
+    1. Startup Crash-Recovery Reconciliation with live broker holdings
     2. Step 1 Market Regime Traffic Light (QQQ/SPY/VIX):
        - GREEN: 15m active trading & watchlist cycle
        - YELLOW / RED: Locks all new buys (0 trades, $0 churn fees); if flat, runs a low-frequency
@@ -89,11 +89,9 @@ class TradingDaemon:
             )
 
         self.notifier = notifier or AlertNotifier()
-        if gateway is not None and isinstance(gateway, MarketDataAdapter):
-            # Legacy Futu / test-double MarketData+Execution gateway expects FutuUSFeeModel
-            self.fee_model: FeeModelProtocol = FutuUSFeeModel()
-        else:
-            self.fee_model = build_fee_model_for_provider(settings.runtime_cfg.broker_provider)
+        self.fee_model: FeeModelProtocol = build_fee_model_for_provider(
+            settings.runtime_cfg.broker_provider
+        )
 
         self.regime_detector = MarketRegimeDetector(settings.strategy_cfg.regime)
         self.watchlist_scorer = ConservativeWatchlistScorer(settings.watchlist_cfg)
@@ -328,12 +326,11 @@ class TradingDaemon:
         summary: Dict[str, Any] = {
             "broker_provider": prov,
             "broker_connected": connected,
-            "futu_connected": connected,
             "reconciliation": {},
             "order_events": [],
         }
         # Only overwrite SQLite positions from broker when the target trading environment
-        # (e.g. REAL, or an activated Futu SIMULATE sub-account) actually exists on the broker.
+        # (e.g. Schwab REAL or Alpaca Paper) actually exists on the broker.
         # In local paper-simulation mode (`PAPER-LOCAL`), SQLite is the source of truth for virtual holdings.
         if connected and self.gateway.has_target_account():
             summary["order_events"] = self.reconcile_open_orders()
@@ -352,7 +349,6 @@ class TradingDaemon:
                 "alive": True,
                 "broker_provider": prov,
                 "broker_connected": connected,
-                "futu_connected": connected,
                 "trd_env": getattr(self.gateway, "trd_env_name", "SIMULATE"),
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             },
@@ -1072,9 +1068,9 @@ class TradingDaemon:
     def _select_quota_safe_universe(self) -> List[Any]:
         """
         When Alpaca Market Data API is configured, unlocks the full 100-stock + sector ETF pool
-        in a single batch request (<1.5s, 0 Futu quota).
+        in a single batch request (<1.5s).
         When running without Alpaca credentials, caps scan to top 16 cross-sector leaders so
-        Futu's 60 req/30s & 30-day K-line subscription quotas are never exhausted.
+        fallback rate limits are never exhausted.
         """
         non_broad = [
             s for s in self.settings.watchlist_cfg.universe if s.sector != "Broad_ETF"
@@ -1189,7 +1185,7 @@ class TradingDaemon:
                 "daemon_heartbeat",
                 {
                     "alive": True,
-                    "futu_connected": self.gateway.is_connected(),
+                    "broker_connected": self.gateway.is_connected(),
                     "trd_env": getattr(self.gateway, "trd_env_name", "SIMULATE"),
                     "market_open": False,
                     "market_phase": session.phase,
@@ -1214,7 +1210,7 @@ class TradingDaemon:
 
         tier = self.settings.tiers_cfg.get_active(tier_override)
 
-        # Watchdog check: reconnect FutuOpenD if dropped
+        # Watchdog check: reconnect broker gateway if disconnected
         if not self.gateway.is_connected() and hasattr(self.gateway, "connect"):
             self.gateway.connect()
 
@@ -1376,8 +1372,7 @@ class TradingDaemon:
             if has_target_acc and trd_env_name == "REAL":
                 acct = self.gateway.get_account_summary()
                 equity = acct["equity_usd"] if acct["equity_usd"] > 0 else tier.reference_equity_usd
-                broker_pre_deducts = self.settings.runtime_cfg.broker_provider == "schwab"
-                cash = max(0.0, acct["cash_usd"] if broker_pre_deducts else (acct["cash_usd"] - in_flight_reserved_cash))
+                cash = max(0.0, acct["cash_usd"])
             else:
                 # Paper Simulation Mode: size strictly from virtual Tier capital + realized paper PnL
                 realized_all = self.store.realized_pnl_since("2000-01-01T00:00:00")
@@ -1556,7 +1551,7 @@ class TradingDaemon:
             "daemon_heartbeat",
             {
                 "alive": True,
-                "futu_connected": self.gateway.is_connected(),
+                "broker_connected": self.gateway.is_connected(),
                 "trd_env": getattr(self.gateway, "trd_env_name", "SIMULATE"),
                 "market_open": session.is_open,
                 "market_phase": session.phase,

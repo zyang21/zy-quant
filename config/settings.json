@@ -14,11 +14,6 @@
     "paper_base_url": "https://paper-api.alpaca.markets",
     "account_mode": "MARGIN"
   },
-  "futu": {
-    "host": "127.0.0.1",
-    "port": 11111,
-    "trd_env": "SIMULATE"
-  },
   "alpaca": {
     "enabled": true,
     "feed": "iex",

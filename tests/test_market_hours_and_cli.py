@@ -111,8 +111,9 @@ def test_security_guard_rejects_secrets_in_tracked_settings_json(tmp_path: Path)
     cfg_dir = tmp_path / "config"
     shutil.copytree(AppSettings.load().root_dir / "config", cfg_dir)
     leaked = {
-        "account_tier": "tier_1k",
-        "futu": {"host": "127.0.0.1", "port": 11111, "api_token": "SECRET_LEAK"},
+        "account_tier": "tier_3k",
+        "broker_provider": "schwab",
+        "schwab": {"app_key": "SCHWAB_KEY", "app_secret": "SECRET_LEAK"},
     }
     (cfg_dir / "settings.json").write_text(json.dumps(leaked), encoding="utf-8")
     with pytest.raises(ValueError, match="SECURITY BLOCK"):

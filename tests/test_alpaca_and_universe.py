@@ -60,8 +60,8 @@ def test_alpaca_secret_leak_in_tracked_settings_json_is_blocked(tmp_path: Path) 
     cfg_dir = tmp_path / "config"
     shutil.copytree(AppSettings.load().root_dir / "config", cfg_dir)
     leaked = {
-        "account_tier": "tier_1k",
-        "futu": {"host": "127.0.0.1", "port": 11111},
+        "account_tier": "tier_3k",
+        "broker_provider": "schwab",
         "alpaca": {"enabled": True, "api_key": "PK_LEAKED_SECRET"},
     }
     (cfg_dir / "settings.json").write_text(json.dumps(leaked), encoding="utf-8")

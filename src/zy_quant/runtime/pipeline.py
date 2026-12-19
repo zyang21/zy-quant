@@ -132,7 +132,7 @@ class DailySwingPipeline:
         GTC Stop-Audit Healer (`PRE_OPEN_SYNC` & `POST_CLOSE_SETTLEMENT`):
           - Distinguishes `FILLED` stops (`dealt_qty > 0`, already settled by `reconcile_open_orders`)
             from exchange ex-dividend / 90-day `CANCELLED / EXPIRED / FAILED` `0`-fill GTC stops!
-          - Guards against transient Futu `order_list_query` rate-limit/RPC failures (`last_order_sync_ok`)
+          - Guards against transient broker `sync_open_orders` rate-limit/RPC failures (`last_order_sync_ok`)
             so an existing live `GTC STOP` is NEVER duplicated or wiped to `None`!
         """
         healed: List[str] = []
@@ -581,7 +581,7 @@ class DailySwingPipeline:
             "daemon_heartbeat",
             {
                 "alive": True,
-                "futu_connected": d.gateway.is_connected(),
+                "broker_connected": d.gateway.is_connected(),
                 "trd_env": getattr(d.gateway, "trd_env_name", "SIMULATE"),
                 "strategy_mode": "swing_1d",
                 "pipeline_phase": phase.value,
@@ -825,10 +825,8 @@ class DailySwingPipeline:
             if has_acc and trd_env_name == "REAL":
                 acct = d.gateway.get_account_summary()
                 equity = acct["equity_usd"] if acct["equity_usd"] > 0 else tier.reference_equity_usd
-                # Schwab `cashAvailableForTrading` (`cash_usd`) already deducts working open BUY reserves;
-                # only legacy Futu `us_cash + fund_assets` requires subtracting `in_flight_cash`!
-                broker_pre_deducts = d.settings.runtime_cfg.broker_provider == "schwab"
-                cash = max(0.0, acct["cash_usd"] if broker_pre_deducts else (acct["cash_usd"] - in_flight_cash))
+                # Schwab `cashAvailableForTrading` (`cash_usd`) already deducts working open BUY reserves!
+                cash = max(0.0, acct["cash_usd"])
                 if acct_mode == "CASH":
                     remote_raw_settled = float(acct.get("settled_cash_usd", acct["cash_usd"]))
             else:

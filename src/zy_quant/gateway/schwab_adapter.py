@@ -742,8 +742,10 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
     def cancel_order(self, order_id: str) -> bool:
         if not order_id or order_id.startswith("SIM-"):
             return True
-        if not self.has_target_account():
+        if self.trd_env_name != "REAL":
             return True
+        if not self.has_target_account():
+            return False
         headers = self._auth_headers()
         acc_h = self._ensure_account_hash()
         if not headers or not acc_h:

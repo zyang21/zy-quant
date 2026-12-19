@@ -61,9 +61,7 @@ class ControlCenterApplication:
         )
         gw = self.daemon.gateway
         should_probe = bool(
-            getattr(gw, "api_token", "")
-            or (hasattr(gw, "_tcp_reachable") and gw._tcp_reachable(timeout=0.4))
-            or (
+            (
                 getattr(gw, "app_key", "")
                 and getattr(gw, "trd_env_name", "SIMULATE") == "REAL"
                 and getattr(gw, "token_path", Path("/nonexistent")).exists()
@@ -190,7 +188,6 @@ class ControlCenterApplication:
             or new_cfg.schwab.model_dump() != old_cfg.schwab.model_dump()
             or new_cfg.alpaca.model_dump() != old_cfg.alpaca.model_dump()
             or new_cfg.alpaca_trading.model_dump() != old_cfg.alpaca_trading.model_dump()
-            or new_cfg.futu.model_dump() != old_cfg.futu.model_dump()
         )
         if broker_changed:
             if hasattr(self.daemon.gateway, "close"):
@@ -217,7 +214,6 @@ class ControlCenterApplication:
             "manual_zinvest": "Manual Zinvest Bridge",
             "alpaca_paper": "Alpaca Cloud Paper",
             "paper_local": "Local Paper Ledger",
-            "futu": "Futu OpenAPI (Legacy)",
         }.get(prov.lower(), prov)
         env_mode = str(raw.get("trd_env") or self.settings.effective_trd_env)
         is_simulated = env_mode != "REAL"

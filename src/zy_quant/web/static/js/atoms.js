@@ -54,7 +54,7 @@ export function humanizeExitReason(code) {
     BREAKEVEN_STOP: 'Breakeven Capital Guard',
     CHANDELIER_TRAIL: 'Chandelier Trailing Profit Lock',
     TIME_BARRIER: 'Stagnation Time Exit',
-    EOD_T0_FLATTEN: 'Futu HK T+0 EOD Shield',
+    EOD_T0_FLATTEN: 'T+0 Closing Window Shield',
     PRE_EARNINGS_CUSHION: 'Pre-Earnings Cushion Rule',
     SCALE_OUT_2R: 'Partial Profit Scale-Out',
     KILL_SWITCH: 'Emergency Kill-Switch',

@@ -75,7 +75,7 @@ class YahooMarketDataAdapter(MarketDataAdapter):
                         )
                 if bars:
                     self.used_yahoo_fallback = True
-                    msg = f"[LOCAL/YAHOO FALLBACK] Loaded {len(bars)} {timeframe} bars for {symbol} via Yahoo Finance (Futu OpenAPI offline)"
+                    msg = f"[LOCAL/YAHOO FALLBACK] Loaded {len(bars)} {timeframe} bars for {symbol} via Yahoo Finance (Alpaca Market Data unconfigured/offline)"
                     logger.warning(msg)
                     if msg not in self.fallback_warnings:
                         self.fallback_warnings.append(msg)
@@ -92,7 +92,7 @@ class YahooMarketDataAdapter(MarketDataAdapter):
                     self.fallback_warnings.append(msg)
                 bars = self.generate_synthetic_bars(symbol, timeframe=timeframe, days=days)
             else:
-                msg = f"[NO REAL MARKET DATA] Both Futu OpenAPI and Yahoo Finance unavailable for {symbol} ({timeframe}); synthetic fake data is disabled."
+                msg = f"[NO REAL MARKET DATA] Both Alpaca Market Data and Yahoo Finance unavailable for {symbol} ({timeframe}); synthetic fake data is disabled."
                 logger.error(msg)
                 if msg not in self.fallback_warnings:
                     self.fallback_warnings.append(msg)
@@ -117,7 +117,7 @@ class YahooMarketDataAdapter(MarketDataAdapter):
         )
 
     def get_capital_flow(self, symbol: str) -> Optional[CapitalFlowSnapshot]:
-        """Approximates block flow from recent 15m up-volume vs down-volume when FutuOpenD is offline."""
+        """Approximates block flow from recent 15m up-volume vs down-volume."""
         bars = self.get_bars(symbol, timeframe="15m", days=5)
         if not bars:
             return None

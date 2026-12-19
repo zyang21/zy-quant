@@ -5,7 +5,6 @@ from typing import Any, Dict
 from zy_quant.config import VALID_BROKER_PROVIDERS, AppSettings, normalize_broker_provider
 from zy_quant.gateway.alpaca_paper_adapter import AlpacaPaperExecutionAdapter
 from zy_quant.gateway.base import BrokerExecutionAdapter
-from zy_quant.gateway.futu_adapter import FutuGatewayAdapter
 from zy_quant.gateway.manual_adapter import ManualZinvestAdapter
 from zy_quant.gateway.schwab_adapter import SchwabGatewayAdapter
 
@@ -49,10 +48,6 @@ def create_broker_gateway(settings: AppSettings) -> BrokerExecutionAdapter:
         )
     if prov == "paper_local":
         return PaperLocalExecutionAdapter(account_mode=acct_mode)
-    if prov == "futu":
-        futu_cfg = settings.runtime_cfg.futu.model_copy(update={"trd_env": trd_env})
-        return FutuGatewayAdapter(
-            futu_cfg=futu_cfg,
-            allow_synthetic_fallback=settings.runtime_cfg.allow_synthetic_fallback,
-        )
-    raise ValueError(f"Unsupported broker_provider '{prov}'. Expected one of: {', '.join(VALID_BROKER_PROVIDERS)}.")
+    raise ValueError(
+        f"Unsupported broker_provider '{prov}'. Expected one of: {', '.join(VALID_BROKER_PROVIDERS)}."
+    )

@@ -166,7 +166,6 @@ export class BacktestLabView {
       const sourceNames = {
         ALPACA_MARKET_DATA: 'Verified Alpaca Historical Bars (Split-Adjusted)',
         LOCAL_BAR_CACHE: 'Verified Local SQLite Bar Cache',
-        FUTU_REALTIME: 'Verified Futu Real Historical Bars',
       };
       const isVerifiedSource = Boolean(sourceNames[bt.data_source]);
       const srcLabel = `${sourceNames[bt.data_source] || bt.data_source} [${bt.clock_mode || clockMode}]`;
@@ -195,7 +194,7 @@ export class BacktestLabView {
           value: fmtPct(bt.net_return_pct),
           valueClass: bt.net_return_pct >= 0 ? 'txt-up' : 'txt-down',
           hint: `${fmtUsd(bt.initial_equity_usd)} → ${fmtUsd(bt.final_equity_usd)}`,
-          tooltip: 'Total percentage return after subtracting realistic Futu fees and spread slippage.',
+          tooltip: 'Total percentage return after subtracting realistic broker fees and spread slippage.',
         }),
         metricTile({
           label: 'Net Profit / Loss',

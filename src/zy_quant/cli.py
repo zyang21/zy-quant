@@ -16,7 +16,6 @@ from zy_quant.config import VALID_BROKER_PROVIDERS, AppSettings
 from zy_quant.fees import build_fee_model_for_provider
 from zy_quant.gateway.alpaca_adapter import AlpacaMarketDataAdapter
 from zy_quant.gateway.factory import create_broker_gateway
-from zy_quant.gateway.futu_adapter import FutuGatewayAdapter
 from zy_quant.gateway.manual_adapter import (
     build_next_open_action_sheet,
     record_manual_execution_fill,
@@ -245,19 +244,7 @@ class QuantCLI:
     ) -> None:
         bar_cache = HistoricalBarCache(self.settings.resolve_bar_cache_path())
         alpaca_cfg = self.settings.runtime_cfg.alpaca
-        gw: Optional[FutuGatewayAdapter] = None
-
-        if (
-            not (alpaca_cfg.enabled and alpaca_cfg.api_key and alpaca_cfg.secret_key)
-            and self.settings.runtime_cfg.broker_provider.strip().lower() == "futu"
-        ):
-            gw = FutuGatewayAdapter(
-                futu_cfg=self.settings.runtime_cfg.futu,
-                allow_synthetic_fallback=self.settings.runtime_cfg.allow_synthetic_fallback,
-            )
-            gw.connect()
-
-        fb_adapter = gw or YahooMarketDataAdapter(
+        fb_adapter = YahooMarketDataAdapter(
             allow_synthetic_fallback=self.settings.runtime_cfg.allow_synthetic_fallback
         )
         data_adapter = AlpacaMarketDataAdapter(
@@ -269,26 +256,22 @@ class QuantCLI:
         fee_provider = broker_fees or self.settings.runtime_cfg.broker_provider
         fee_model = build_fee_model_for_provider(fee_provider)
 
-        try:
-            symbols = (
-                [s.strip().upper() for s in symbols_csv.split(",") if s.strip()]
-                if symbols_csv
-                else None
-            )
-            engine = BacktestEngine(self.settings, data_adapter, fee_model=fee_model)
-            res = engine.run(
-                tier_key=tier or self.settings.active_tier_key,
-                symbols=symbols,
-                days=days,
-                start_date=start_date,
-                end_date=end_date,
-                pit_filter=pit_filter,
-                mode=mode,
-                clock_mode=clock_mode,
-            )
-        finally:
-            if gw is not None:
-                gw.close()
+        symbols = (
+            [s.strip().upper() for s in symbols_csv.split(",") if s.strip()]
+            if symbols_csv
+            else None
+        )
+        engine = BacktestEngine(self.settings, data_adapter, fee_model=fee_model)
+        res = engine.run(
+            tier_key=tier or self.settings.active_tier_key,
+            symbols=symbols,
+            days=days,
+            start_date=start_date,
+            end_date=end_date,
+            pit_filter=pit_filter,
+            mode=mode,
+            clock_mode=clock_mode,
+        )
 
         if as_json:
             print(json.dumps(asdict(res), indent=2, ensure_ascii=False))
@@ -321,7 +304,6 @@ class QuantCLI:
         local_path = self.settings.root_dir / "config" / "settings.local.json"
         env_path = self.settings.root_dir / ".env"
         if consolidate_local:
-            futu_cfg = self.settings.runtime_cfg.futu
             alpaca_cfg = self.settings.runtime_cfg.alpaca
             schwab_cfg = self.settings.runtime_cfg.schwab
             existing_local: dict = {}
@@ -330,12 +312,9 @@ class QuantCLI:
                     existing_local = json.loads(local_path.read_text(encoding="utf-8"))
                 except Exception:
                     existing_local = {}
-            existing_local["futu"] = {
-                **dict(existing_local.get("futu") or {}),
-                "trd_env": futu_cfg.trd_env,
-                "api_token": futu_cfg.api_token,
-                "trade_pwd_md5": futu_cfg.trade_pwd_md5,
-            }
+            existing_local.pop("futu", None)
+            existing_local["trd_env"] = self.settings.effective_trd_env
+            existing_local["broker_provider"] = self.settings.runtime_cfg.broker_provider
             if alpaca_cfg.api_key or alpaca_cfg.secret_key or "alpaca" in existing_local:
                 existing_local["alpaca"] = {
                     **dict(existing_local.get("alpaca") or {}),
@@ -358,11 +337,6 @@ class QuantCLI:
             self.settings = AppSettings.load(self.settings.root_dir)
 
         cfg = self.settings.runtime_cfg.model_dump()
-        if cfg["futu"].get("api_token"):
-            tok = cfg["futu"]["api_token"]
-            cfg["futu"]["api_token"] = f"{tok[:3]}***{tok[-2:]}" if len(tok) > 5 else "***"
-        if cfg["futu"].get("trade_pwd_md5"):
-            cfg["futu"]["trade_pwd_md5"] = "***"
         if cfg.get("alpaca", {}).get("api_key"):
             ak = cfg["alpaca"]["api_key"]
             cfg["alpaca"]["api_key"] = f"{ak[:4]}***{ak[-2:]}" if len(ak) > 6 else "***"

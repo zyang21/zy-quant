@@ -199,81 +199,6 @@ class ZinvestUSFeeModel:
         )
 
 
-class FutuUSFeeModel:
-    """
-    Exact 2026 Futu HK US Equities & ETFs Fee Schedule:
-    - Standard (>= 1 share, Fixed Package recommended below 274k shares/month):
-        * Commission: $0.0049/share, min $0.99/order, max 0.5% of trade value (floor $0.99)
-        * Platform Fee (Fixed): $0.0050/share, min $1.00/order, max 0.5% of trade value (floor $1.00)
-        * Settlement Fee: $0.0030/share
-        * Consolidated Audit Trail (CAT): $0.000003/share
-        * SEC Regulatory Fee (SELL only): 0.0000206 * notional, min $0.01
-    - Fractional (< 1 share, Futu HK rule 2.1):
-        * Commission: $0.00
-        * Platform Fee: 0.99% * notional, max $0.99/order (rounded up to nearest $0.01)
-        * Third-party Settlement / SEC / CAT: $0.00
-    """
-
-    def __init__(self, default_slippage_bps: float = 1.5) -> None:
-        self.default_slippage_bps = default_slippage_bps
-
-    def estimate_leg(
-        self,
-        shares: float,
-        price: float,
-        side: OrderSide,
-        slippage_bps: float | None = None,
-    ) -> FeeBreakdown:
-        if shares <= 0 or price <= 0:
-            return FeeBreakdown(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-
-        notional = shares * price
-        bps = self.default_slippage_bps if slippage_bps is None else slippage_bps
-        slippage = notional * (bps / 10000.0)
-
-        # Fractional share rule (< 1.0 share)
-        if shares < 1.0:
-            raw_plat = math.ceil((0.0099 * notional) * 100.0) / 100.0
-            platform_fee = min(0.99, max(0.01, raw_plat))
-            return FeeBreakdown(
-                commission_usd=0.0,
-                platform_fee_usd=platform_fee,
-                settlement_fee_usd=0.0,
-                regulatory_sec_fee_usd=0.0,
-                cat_fee_usd=0.0,
-                slippage_usd=slippage,
-            )
-
-        # Standard whole/mixed share order (>= 1.0 share)
-        half_pct_cap = 0.005 * notional
-        commission = max(0.99, min(0.0049 * shares, max(0.99, half_pct_cap)))
-        platform_fee = max(1.00, min(0.0050 * shares, max(1.00, half_pct_cap)))
-        settlement = 0.0030 * shares
-        cat_fee = 0.000003 * shares
-        sec_fee = max(0.01, 0.0000206 * notional) if side == OrderSide.SELL else 0.0
-
-        return FeeBreakdown(
-            commission_usd=commission,
-            platform_fee_usd=platform_fee,
-            settlement_fee_usd=settlement,
-            regulatory_sec_fee_usd=sec_fee,
-            cat_fee_usd=cat_fee,
-            slippage_usd=slippage,
-        )
-
-    def estimate_round_trip(
-        self,
-        shares: float,
-        entry_price: float,
-        exit_price: float | None = None,
-        slippage_bps: float | None = None,
-        scale_out: bool = False,
-    ) -> dict[str, float]:
-        return _estimate_round_trip_common(
-            self, shares, entry_price, exit_price, slippage_bps, scale_out
-        )
-
-
 def build_fee_model_for_provider(
     broker_provider: str, default_slippage_bps: float = 1.5
 ) -> FeeModelProtocol:
@@ -282,8 +207,6 @@ def build_fee_model_for_provider(
         return SchwabZeroFeeModel(default_slippage_bps=default_slippage_bps)
     if provider == "manual_zinvest":
         return ZinvestUSFeeModel(default_slippage_bps=default_slippage_bps)
-    if provider == "futu":
-        return FutuUSFeeModel(default_slippage_bps=default_slippage_bps)
     raise ValueError(
         f"Unsupported broker_provider '{broker_provider}' for fee model. "
         f"Expected one of: {', '.join(VALID_BROKER_PROVIDERS)}."

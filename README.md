@@ -1,105 +1,46 @@
 # zy-quant
 
-Resilient US Equities Intraday & Short-Swing Quantitative Trading System built for **Futu OpenAPI (`FutuOpenD`)** with automatic offline `yfinance` fallback, exact 2026 Futu HK fee accounting, and multi-tier capital scaling (`$1,000` -> `$10,000` -> `$100,000`).
+Resilient US Equities Daily Swing Quantitative Trading System built for **Charles Schwab Trader API v1** (`$0` commission, pure HTTPS REST + OAuth2) and **Alpaca Market Data v2**, with zero local desktop gateway binaries, SQLite WAL crash-recovery, Cash `T+1` `GFV` & `< $25k` Margin `PDT` risk governance, and multi-tier capital profiles (`$3,000` -> `$25,000` -> `$100,000`).
 
-## Core 4-Step Pipeline
+## Core 4-Phase Daily Swing Pipeline (`src/zy_quant/runtime/pipeline.py`)
 
-1. **Market Regime Traffic Light (`src/zy_quant/intel/regime.py`)**
-   - **`GREEN`:** `QQQ >= Session VWAP`, `QQQ >= 20d SMA`, `VIX < 24` -> Unlocks **15-minute** trade & watchlist scan.
-   - **`YELLOW` / `RED`:** Locks all new buy orders (`0` entries, `$0` churn fees). When flat, throttles background scans to **every 2 hours (`120m`)** to rank **Relative Strength (`RS vs QQQ`)** leaders for the next market turn.
-2. **Conservative Institutional & ETF Watchlist Scorer (`config/watchlist_scoring.yaml`)**
-   - Hard Veto Filters: `Price >= $50` (avoids per-share settlement fee explosion), `ADV >= $500M`, `Institutional Ownership >= 55%`, `+-2d Earnings Blackout`, `Spread <= 8 bps`.
-   - Weighted Ranking: ETF Core Weight (`30%`) + Institutional Ownership (`20%`) + Stability & Red-Day RS (`15%`) + Futu Real-Time Big-Order Inflow (`20%`) + SEC EDGAR Form 4 Catalyst (`15%`).
-3. **15-Minute Trigger Setups (`src/zy_quant/strategy/signals.py`)**
-   - **Setup A (`VWAP_PULLBACK`):** Morning impulse (`RVOL >= 1.5x`) -> contracted-volume test of session `VWAP` -> bullish reclaim above `VWAP` & `EMA21`.
-   - **Setup B (`ORB_30M`):** 30-minute Opening Range Breakout on `RVOL >= 1.8x` with positive institutional block flow.
-4. **Scientific Exit & Sizing Engine (`src/zy_quant/strategy/exit_models.py`)**
-   - **Wilder ATR Initial Stop:** `S_init = P_entry - 1.8 * ATR_14`
-   - **Breakeven + Chandelier Ratchet:** Lifts stop above round-trip fees at `+1.5R`, then trails `H_max - 2.8 * ATR_14` monotonically upward.
-   - **Triple-Barrier Time Stop:** Exits dead-money trades after `16` bars (`4h`) if unrealized `< +0.30R`.
-   - **Positive Expectancy & Edge-to-Fee Gate:** Rejects any order where expected swing `< 8x` Futu round-trip friction or `E < +0.25R`.
+1. **`PRE_OPEN_SYNC` (`09:15–09:30 ET`):** Reconciles broker holdings & open orders, backfills `T-1` `1d` bars into `HistoricalBarCache`, refreshes Nasdaq `BMO`/`AMC` earnings (`+14d` window), checks Schwab 7-day OAuth token expiry (`<= 48h` alert), and heals missing whole-share `GTC STOP` orders.
+2. **`OPEN_GAP_GUARD` (`09:30–09:50 ET`):** Reconciles opening-auction `STOP` fills and monitors `< 1.0 sh` fractional client-side stops before entering low-power `IDLE_GTC_ARMED` watch.
+3. **`EOD_DECISION_WINDOW` (`15:35–16:00 ET` normal / `12:35–13:00 ET` early-close):** Builds zero-lookahead causal `partial_1d_bar`s -> evaluates `QQQ`/`SPY` `SMA50`/`SMA200` + 100-stock breadth regime -> steps 3-tier `BMO`/`AMC` Pre-Earnings Cushion & Chandelier `4.0x 1d ATR` ratchets -> ranks top RS swing setups under Portfolio Heat (`<= 6%`), 60d Correlation (`<= 0.75`), and `T+1` `settledCash` `GFV` gates.
+4. **`POST_CLOSE_SETTLEMENT` (`16:02–16:20 ET`):** Cancels dangling `DAY` orders, verifies `100%` overnight `GTC STOP` coverage and stateful ledger arithmetic, records daily NAV snapshots, and releases `caffeinate -is`.
 
 ## Account Tiers (`config/tiers.yaml`)
 
-| Tier | Capital | Max Positions | Style | Exit Mode |
+| Tier | Capital | Max Slots | Target Broker / Style | Protective Exit Mode |
 | :--- | :--- | :--- | :--- | :--- |
-| `tier_1k` | `$1,000` | `1` (`<= 3/wk`) | 1-5d Swing + `<1 sh` Fractional Optimization | Full Chandelier Trail |
-| `tier_10k` | `$10,000` | `3` (`<= 3/day`) | 15m Intraday + Overnight Continuation | Full Chandelier Trail |
-| `tier_100k` | `$100,000` | `6` (`<= 8/day`, `<= 40%/sector`) | Multi-Position Intraday + Swing | **50% Scale-Out @ `+2R`** + 50% Chandelier |
-
-## Reliability & Fail-Safe Design
-
-- **Server-Side Protective Stop Orders:** Submits native `STOP_LIMIT` protective orders directly to Futu servers upon entry and ratchets them upward.
-- **SQLite WAL Idempotent Ledger & Startup Reconciliation:** Prevents duplicate orders across restarts and reconciles live `FutuOpenD` positions automatically on boot.
-- **Hard Mandate Circuit Breakers:** Persistent global Kill-Switch (`HALT`), daily max loss lock, and 60-second runaway burst breaker.
+| `tier_3k` | `$3,000` | `3` (`<= 36%/slot`) | Starter Cash Swing / Manual Zinvest Bridge | Whole-Share Server `GTC STOP` + Chandelier |
+| `tier_10k` | `$10,000` | `3` | Multi-Slot Swing + `50%` Scale-Out | `50%` Scale-Out + `50%` Chandelier |
+| `tier_25k` | `$25,000` | `4` (`<= 25%/slot`) | Charles Schwab International Standard (`$0` comm) | Server `GTC STOP` + `BMO`/`AMC` House Money |
+| `tier_100k` | `$100,000` | `6` (`<= 40%/sector`) | Institutional Multi-Position Swing | Server `GTC STOP` + Progressive Chandelier |
 
 ## Configuration (`config/settings.json` + `config/settings.local.json`)
 
-Non-secret runtime settings live in tracked `config/settings.json`. Credentials (`api_token` and `trade_pwd_md5`) live **exclusively** in gitignored `config/settings.local.json` (`chmod 600`) — `AppSettings.load()` enforces a hard security block if secrets are ever placed in `config/settings.json`:
-
-```json
-{
-  "account_tier": "tier_1k",
-  "allow_synthetic_fallback": false,
-  "futu": {
-    "host": "127.0.0.1",
-    "port": 11111,
-    "trd_env": "SIMULATE"
-  },
-  "web": {
-    "host": "127.0.0.1",
-    "port": 8088,
-    "auto_start_daemon": true
-  }
-}
-```
+Non-secret runtime settings live in tracked `config/settings.json`. Credentials (`schwab.app_key`, `schwab.app_secret`, `alpaca.api_key`, `alpaca.secret_key`) live **exclusively** in gitignored `config/settings.local.json` (`chmod 600`), and Schwab OAuth tokens live in gitignored `data/.schwab_tokens.json` (`chmod 600`).
 
 ## CLI & Web Terminal Quickstart
 
 ```bash
-# Run unit tests
-.venv/bin/pytest
+# Run offline unit & regression suite
+.venv/bin/pytest -v
+
+# Authenticate Charles Schwab OAuth2 (7-day refresh token stored chmod 600 in data/.schwab_tokens.json)
+.venv/bin/zy-quant auth schwab
 
 # Inspect live market regime, portfolio NAV, watchlist & open positions
 .venv/bin/zy-quant status
 
-# Query trade history & order journal across custom date windows
-.venv/bin/zy-quant history --preset 30D --orders
-.venv/bin/zy-quant history --from 2026-11-01 --to 2026-11-24 --symbol NVDA
+# Generate UTC+8-friendly completed-1d -> T+1 Open manual action sheet & record manual fills
+.venv/bin/zy-quant action-sheet
+.venv/bin/zy-quant manual-fill --symbol NVDA --side BUY --shares 5 --price 168.50 --stop 157.20
 
-# Run 15m fee-accurate backtest over a historical date range
-.venv/bin/zy-quant backtest --days 30
-.venv/bin/zy-quant backtest --from 2026-10-15 --to 2026-11-23 --symbols NVDA,MSFT,META
+# Run Dual-Clock (`1d` / `hybrid_1545`) fee-accurate backtest
+.venv/bin/zy-quant backtest --tier tier_25k --days 365
 
-# Inspect merged runtime configuration (secrets masked)
-.venv/bin/zy-quant config
-
-# Launch 3-Page Web Trading Terminal + Docked Log Console (http://127.0.0.1:8088)
+# Launch 3-Page Web Trading Terminal (http://127.0.0.1:8088)
 .venv/bin/zy-quant dashboard
-```
-
-## macOS Background Service & Power Management (`deploy/`)
-
-`deploy/com.zyquant.daemon.plist` and `deploy/run_daemon.sh` run the Web Terminal + trading scheduler in the background via `launchd` without keeping the Mac awake 24/7 during off-hours:
-
-- **Active Session Sleep Protection:** Uses `caffeinate -is` while running so system/network stay awake while allowing the display to sleep normally.
-- **Pre-Market Auto-Start Safety Net (`StartCalendarInterval`):** Armed for Monday–Friday `21:20` & `22:20` (`UTC+8`, covering both EDT & EST `09:20 ET`). `deploy/run_daemon.sh` checks `get_us_market_session()` so US market holidays and weekend wake coalescing are automatically skipped.
-
-```bash
-# Start full background service immediately (works anytime, including off-hours)
-./deploy/start.sh
-
-# Start with closed-lid (clamshell) mode enabled (sets pmset disablesleep=1)
-./deploy/start.sh --clamshell
-
-# Stop zy-quant & caffeinate cleanly, restore macOS sleep (disablesleep=0),
-# while keeping the launchd pre-market StartCalendarInterval armed
-./deploy/stop.sh
-
-# Completely uninstall launchd plist, kill all processes, restore sleep, and cancel pmset wake timers
-./deploy/stop.sh --superkill
-
-# Optional: wake Mac hardware from deep sleep on AC power 1m before pre-market check
-sudo pmset repeat wakeorpoweron MTWRF 21:19:00   # Summer (EDT)
-sudo pmset repeat wakeorpoweron MTWRF 22:19:00   # Winter (EST)
 ```

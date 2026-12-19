@@ -21,9 +21,9 @@ Authoritative operating manual for AI agents working in `/Users/yangzhang/Dev/zy
      git config --local --get commit.gpgsign   # must be: false
      ```
 2. **Zero-Tolerance Secret & State Isolation:**
-   - **NEVER** write `api_token`, `trade_pwd_md5`, `alpaca.api_key`, `alpaca.secret_key`, `schwab.app_key`, `schwab.app_secret`, `schwab.account_hash`, webhook URLs, or private LAN/Tailscale host IPs into tracked `config/settings.json` or any tracked source/test file.
+   - **NEVER** write `alpaca.api_key`, `alpaca.secret_key`, `schwab.app_key`, `schwab.app_secret`, `schwab.account_hash`, webhook URLs, or private LAN/Tailscale host IPs into tracked `config/settings.json` or any tracked source/test file.
    - Secrets belong **exclusively** in gitignored `config/settings.local.json` (`chmod 600`), and OAuth2 tokens belong **exclusively** in gitignored `data/.schwab_tokens.json` (`chmod 600`). `AppSettings.load()` enforces a hard `SECURITY BLOCK` exception if secret keys appear in `config/settings.json`, and blocks `trd_env == "REAL"` whenever a paper-only `broker_provider` (`alpaca_paper`, `paper_local`) is active.
-   - Never stage or commit `data/*.db*`, `data/.schwab_tokens*.json`, `data/cache/`, `data/.manual_start`, `logs/`, or `.env`.
+   - Never stage or commit `data/*.db*`, `data/.schwab_tokens*`, `data/cache/`, `data/.manual_start`, `logs/`, or `.env`.
 3. **Physical Environment Separation:**
    - Paper simulation (`SIMULATE`) writes strictly to `data/zy_quant_sim.db`.
    - Live brokerage (`REAL`) writes strictly to `data/zy_quant_real.db`.
@@ -44,7 +44,7 @@ Every strategy, adapter, risk-gate, or backtest change **must** respect these do
    - For near-close swing decisions (`15:35–15:55 ET`), construct a causal **`partial_1d_bar`** purely from `[09:30 ET .. decision_ts]` session bars appended to `<= T-1` completed `1d` bars.
    - **Mandatory Regression Test:** Any new signal, regime, or ranking feature must pass a **poison-bar test** (mutating `session_day`'s `16:00 ET` `1d` close to `$0.01` must produce 100% identical intraday/near-close signals, rankings, and PnL).
 2. **Brokerage Mechanics, Server-Side `GTC` Stops & Fee Realism (`Schwab`, `Zinvest`, `Alpaca Paper`):**
-   - Primary automated broker is **Charles Schwab International (`SchwabGatewayAdapter` -> `api.schwabapi.com/trader/v1`)** (`SchwabZeroFeeModel`: `$0.00` commission + `SELL`-side `SEC`/`FINRA TAF` regulatory pass-throughs), paired with **`AlpacaPaperExecutionAdapter`** (`paper-api.alpaca.markets/v2`) for zero-daemon cloud `SIMULATE` and **`ManualZinvestAdapter`** (`ZinvestUSFeeModel`: `$0.00` comm + `$1.00/order` flat platform fee, HK SFC-regulated / PDT-exempt) for manual live sync; `FutuGatewayAdapter` / `FutuUSFeeModel` remain legacy benchmark-only.
+   - Primary automated broker is **Charles Schwab International (`SchwabGatewayAdapter` -> `api.schwabapi.com/trader/v1`)** (`SchwabZeroFeeModel`: `$0.00` commission + `SELL`-side `SEC`/`FINRA TAF` regulatory pass-throughs), paired with **`AlpacaPaperExecutionAdapter`** (`paper-api.alpaca.markets/v2`) for zero-daemon cloud `SIMULATE` and **`ManualZinvestAdapter`** (`ZinvestUSFeeModel`: `$0.00` comm + `$1.00/order` flat platform fee, HK SFC-regulated / PDT-exempt) for manual live sync.
    - **US `Cash` (`T+1` `GFV`) vs. `< $25k` `Margin` (`PDT`) Governance:**
      - `CASH` accounts are **100% exempt from FINRA `$25k` PDT**, allowing unrestricted same-day protective stop exits on settled shares, but new entries **must** pass `evaluate_pure_portfolio_risk()`'s `raw_settled_cash_usd` check (using **unreserved** settled cash before open `DAY` `BUY` deductions so `active_buys` are never double-subtracted) to prevent Good Faith Violations (`GFV`).
      - `MARGIN` accounts below `$25,000` must cap discretionary rolling 5-`ET_TZ`-trading-day round trips (`entry_date == exit_date`) at `< 3` (`PDT` guard), while never blocking protective stops.
@@ -168,7 +168,7 @@ Once `Review Agent` approves and the user confirms merge:
    .venv/bin/pytest -v
    ```
 2. Move the completed `[Pn]` milestone from `TODO.md` into `HISTORY.md` (Section 3B) and commit `docs(roadmap): archive [Pn] to HISTORY.md` (either on the feature branch right before merge or on `main`).
-3. Push `main` (and feature branch if requested) to `origin`. **Only** restart the local background service if `com.zyquant.daemon` is intentionally enabled on this host (keep Dev Mac stopped via `./deploy/stop.sh --superkill` so it never competes with Prod `MacBook-Air.local` for `FutuOpenD` or submits duplicate orders):
+3. Push `main` (and feature branch if requested) to `origin`. **Only** restart the local background service if `com.zyquant.daemon` is intentionally enabled on this host (keep Dev Mac stopped via `./deploy/stop.sh --superkill` so it never competes with Prod `MacBook-Air.local` on Schwab/Alpaca APIs or submits duplicate orders):
    ```bash
    git push origin main
    if launchctl print "gui/$(id -u)/com.zyquant.daemon" >/dev/null 2>&1; then
