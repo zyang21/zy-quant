@@ -1,30 +1,58 @@
 # Account Tier Profiles: Seamless progression from $1,000 -> $10,000 -> $100,000
 # Switch active_tier here or via ZY_ACCOUNT_TIER environment variable / Web Dashboard.
 
-active_tier: tier_1k
+active_tier: tier_3k
 
 tiers:
   tier_1k:
-    label: "Tier 1 — Starter Swing ($1,000)"
+    label: "Tier 1 — Plumbing & Smoke Test ($1,000)"
     reference_equity_usd: 1000.0
     max_concurrent_positions: 1
-    max_position_pct: 0.95             # Concentrate into 1 top conviction setup ($950) to amortize Futu min fee
+    max_position_pct: 0.95             # Single-slot live plumbing / callback verification tier
     min_order_notional_usd: 450.0
-    allow_fractional_shares: true      # Enables <1 share fractional fee rule (0.99% max $0.99, $0 comm/settlement) on high-priced leaders
+    allow_fractional_shares: true      # Enables <1 share fractional sizing on high-priced leaders
     risk_per_trade_pct: 0.020          # Max $20 (2.0%) risk per trade so whole-share sizing isn't starved
     max_daily_loss_pct: 0.025          # -2.5% daily hard circuit breaker
     max_trades_per_day: 2
-    max_trades_per_week: 3             # Strict weekly turnover cap (~$12-$15/mo max fee budget)
-    min_expected_move_pct: 0.032       # >= 3.2% expected ATR swing required
-    edge_to_fee_multiple: 6.5          # Expected gross >= 6.5x round-trip friction (+ E >= 0.25R expectancy)
-    allow_overnight_hold: true         # Hold 1-5 days via Chandelier trailing stop to avoid intraday churn fees
-    enable_scale_out: false            # Single exit (avoid paying minimum fee twice)
-    enable_t0_eod_exit: true           # Futu HK infinite T+0: cut broken setups before overnight/weekend gaps
-    eod_weak_exit_below_r: -0.65       # Cut failing day-0 setups (< -0.65R) at close without churning healthy consolidations
-    friday_min_cushion_r: -0.35        # Friday weekend shield: exit losing setups (< -0.35R) before weekend headline risk
+    max_trades_per_week: 3
+    min_expected_move_pct: 0.032
+    edge_to_fee_multiple: 6.5
+    allow_overnight_hold: true
+    enable_scale_out: false
+    enable_t0_eod_exit: true
+    eod_weak_exit_below_r: -0.65
+    friday_min_cushion_r: -0.35
     enable_index_hedge: false
     max_sector_weight_pct: 1.00
-    order_protection_bps: 6.0          # Limit price = ask + 6 bps
+    order_protection_bps: 6.0
+
+  tier_3k:
+    label: "Tier 3k — Starter Swing ($3,000 Cash)"
+    reference_equity_usd: 3000.0
+    max_concurrent_positions: 3
+    max_position_pct: 0.36             # Up to ~$1,080 per slot across 3 uncorrelated positions
+    max_single_equity_pct: 0.36        # Aligned with max_position_pct to prevent silent 25% clamping on $3k
+    max_sector_etf_pct: 0.36
+    min_order_notional_usd: 450.0      # Sizes 1-2 whole shares cleanly while keeping $1 Zinvest fee <= 22 bps
+    allow_fractional_shares: false     # Whole-share default guarantees 100% server-side GTC STOP coverage
+    risk_per_trade_pct: 0.015          # Max 1.5% ($45) equity risk per swing trade
+    max_daily_loss_pct: 0.025          # -2.5% ($75) daily hard circuit breaker
+    max_trades_per_day: 3
+    max_trades_per_week: 6
+    min_expected_move_pct: 0.015
+    edge_to_fee_multiple: 6.5
+    allow_overnight_hold: true
+    enable_scale_out: true
+    scale_out_fraction: 0.50
+    scale_out_target_r: 1.8
+    min_scale_out_notional_usd: 450.0
+    enable_t0_eod_exit: false
+    eod_weak_exit_below_r: null
+    friday_min_cushion_r: null
+    enable_index_hedge: false
+    max_sector_weight_pct: 0.75
+    enforce_swing_caps: true
+    order_protection_bps: 5.0
 
   tier_10k:
     label: "Tier 2 — Futu HK T+0 Hybrid + Scale-Out ($10,000)"
@@ -49,6 +77,34 @@ tiers:
     friday_min_cushion_r: -0.35        # Cut losing setups (< -0.35R) before weekend gap risk
     enable_index_hedge: false
     max_sector_weight_pct: 0.70
+    order_protection_bps: 5.0
+
+  tier_25k:
+    label: "Tier 25k — Charles Schwab International Standard ($25,000)"
+    reference_equity_usd: 25000.0
+    max_concurrent_positions: 4
+    max_position_pct: 0.25             # Up to $6,250 per position across 4 uncorrelated leaders
+    max_single_equity_pct: 0.25
+    max_sector_etf_pct: 0.35
+    min_order_notional_usd: 2000.0
+    allow_fractional_shares: false
+    risk_per_trade_pct: 0.0125         # 1.25% ($312.50) equity risk per swing trade
+    max_daily_loss_pct: 0.020
+    max_trades_per_day: 4
+    max_trades_per_week: 8
+    min_expected_move_pct: 0.012
+    edge_to_fee_multiple: 6.5
+    allow_overnight_hold: true
+    enable_scale_out: true
+    scale_out_fraction: 0.50
+    scale_out_target_r: 1.8
+    min_scale_out_notional_usd: 1000.0
+    enable_t0_eod_exit: false
+    eod_weak_exit_below_r: null
+    friday_min_cushion_r: null
+    enable_index_hedge: false
+    max_sector_weight_pct: 0.55
+    enforce_swing_caps: true
     order_protection_bps: 5.0
 
   tier_100k:

@@ -1,11 +1,16 @@
 {
-  "futu": {
-    "trd_env": "SIMULATE",
-    "api_token": "",
-    "trade_pwd_md5": ""
+  "trd_env": "SIMULATE",
+  "broker_provider": "schwab",
+  "schwab": {
+    "app_key": "",
+    "app_secret": "",
+    "account_hash": "",
+    "account_mode": "CASH",
+    "proxy_url": ""
   },
   "alpaca": {
     "api_key": "",
-    "secret_key": ""
+    "secret_key": "",
+    "proxy_url": ""
   }
 }

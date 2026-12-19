@@ -21,9 +21,9 @@ Authoritative operating manual for AI agents working in `/Users/yangzhang/Dev/zy
      git config --local --get commit.gpgsign   # must be: false
      ```
 2. **Zero-Tolerance Secret & State Isolation:**
-   - **NEVER** write `api_token`, `trade_pwd_md5`, `alpaca.api_key`, `alpaca.secret_key`, webhook URLs, or private LAN/Tailscale host IPs into tracked `config/settings.json` or any tracked source/test file.
-   - Secrets belong **exclusively** in gitignored `config/settings.local.json` (`chmod 600`). `AppSettings.load()` enforces a hard `SECURITY BLOCK` exception if secret keys appear in `config/settings.json`.
-   - Never stage or commit `data/*.db*`, `data/cache/`, `data/.manual_start`, `logs/`, or `.env`.
+   - **NEVER** write `api_token`, `trade_pwd_md5`, `alpaca.api_key`, `alpaca.secret_key`, `schwab.app_key`, `schwab.app_secret`, `schwab.account_hash`, webhook URLs, or private LAN/Tailscale host IPs into tracked `config/settings.json` or any tracked source/test file.
+   - Secrets belong **exclusively** in gitignored `config/settings.local.json` (`chmod 600`), and OAuth2 tokens belong **exclusively** in gitignored `data/.schwab_tokens.json` (`chmod 600`). `AppSettings.load()` enforces a hard `SECURITY BLOCK` exception if secret keys appear in `config/settings.json`, and blocks `trd_env == "REAL"` whenever a paper-only `broker_provider` (`alpaca_paper`, `paper_local`) is active.
+   - Never stage or commit `data/*.db*`, `data/.schwab_tokens*.json`, `data/cache/`, `data/.manual_start`, `logs/`, or `.env`.
 3. **Physical Environment Separation:**
    - Paper simulation (`SIMULATE`) writes strictly to `data/zy_quant_sim.db`.
    - Live brokerage (`REAL`) writes strictly to `data/zy_quant_real.db`.
@@ -43,13 +43,14 @@ Every strategy, adapter, risk-gate, or backtest change **must** respect these do
    - During any intraday or `session_day` evaluation, slice daily bars **strictly before `session_day`** (`bisect_left(daily_dates, cur_day)`, i.e., `b.timestamp.date() < cur_day`).
    - For near-close swing decisions (`15:35–15:55 ET`), construct a causal **`partial_1d_bar`** purely from `[09:30 ET .. decision_ts]` session bars appended to `<= T-1` completed `1d` bars.
    - **Mandatory Regression Test:** Any new signal, regime, or ranking feature must pass a **poison-bar test** (mutating `session_day`'s `16:00 ET` `1d` close to `$0.01` must produce 100% identical intraday/near-close signals, rankings, and PnL).
-2. **Futu HK Brokerage Mechanics & Fee Realism:**
-   - Target account is **Futu Securities Hong Kong (`FUTUSECURITIES`, SFC-regulated)**:
-     - **Exempt** from US FINRA `$25,000` PDT restrictions (`is_pdt: 'N/A'`), supporting unlimited `T+0` when economically justified.
-     - Governed by exact 2026 Futu HK fee floors (`~$1.99+` per whole-share leg via `FutuUSFeeModel`), which penalizes high-churn turnover on `$2.7k–$10k` capital and favors **low-frequency multi-week swing (`~25–45 trades/yr`)**.
-   - **Server-Side Protective Stops (`FutuGatewayAdapter.place_or_update_protective_stop`):**
-     - `futu-api` defaults `place_order()` to `TimeInForce.DAY` (`expires 16:00 ET`!). Multi-day/multi-week whole-share (`>= 1 sh`) protective stops **must** explicitly use **`TimeInForce.GTC`** + `OrderType.STOP` (or configured stop type) with `fill_outside_rth=False`, and re-sync share `qty` immediately after any partial scale-out so overnight triggers never flip short.
-     - **Fractional Lot Constraint (`< 1.0 sh`):** Futu US fractional orders (`0.99%` fee capped at `$0.99`, `$0` comm/settlement) do **not** support server-side `STOP` or `GTC`; always route `< 1.0 sh` positions through the client-side RTH open/close stop monitor.
+2. **Brokerage Mechanics, Server-Side `GTC` Stops & Fee Realism (`Schwab`, `Zinvest`, `Alpaca Paper`):**
+   - Primary automated broker is **Charles Schwab International (`SchwabGatewayAdapter` -> `api.schwabapi.com/trader/v1`)** (`SchwabZeroFeeModel`: `$0.00` commission + `SELL`-side `SEC`/`FINRA TAF` regulatory pass-throughs), paired with **`AlpacaPaperExecutionAdapter`** (`paper-api.alpaca.markets/v2`) for zero-daemon cloud `SIMULATE` and **`ManualZinvestAdapter`** (`ZinvestUSFeeModel`: `$0.00` comm + `$1.00/order` flat platform fee, HK SFC-regulated / PDT-exempt) for manual live sync; `FutuGatewayAdapter` / `FutuUSFeeModel` remain legacy benchmark-only.
+   - **US `Cash` (`T+1` `GFV`) vs. `< $25k` `Margin` (`PDT`) Governance:**
+     - `CASH` accounts are **100% exempt from FINRA `$25k` PDT**, allowing unrestricted same-day protective stop exits on settled shares, but new entries **must** pass `evaluate_pure_portfolio_risk()`'s `raw_settled_cash_usd` check (using **unreserved** settled cash before open `DAY` `BUY` deductions so `active_buys` are never double-subtracted) to prevent Good Faith Violations (`GFV`).
+     - `MARGIN` accounts below `$25,000` must cap discretionary rolling 5-`ET_TZ`-trading-day round trips (`entry_date == exit_date`) at `< 3` (`PDT` guard), while never blocking protective stops.
+   - **Server-Side Protective Stops & Replacement `order_id` Handoff:**
+     - Whole-share (`>= 1 sh`) swing protective stops **must** use persistent `GTC` (`GOOD_TILL_CANCEL` / `gtc`) + RTH-only (`session="NORMAL"` / `extended_hours=False`), capture replacement `order_id`s on `Schwab` `PUT` (`Location` header) and `Alpaca` `PATCH` while ignoring intermediate `"REPLACED"`/`"replaced"` (`0`-delta) parent updates, and verify live `longQuantity >= stop_qty` + terminal status before modifying/selling so overnight fills never flip short or fail `held_for_orders`.
+     - **Fractional Lot Constraint (`< 1.0 sh`):** Always route `< 1.0 sh` positions through the client-side RTH open/close stop monitor (`SIM-CLIENT-FRAC-STOP-*`), never server-side `GTC STOP`.
 3. **US Market Timezone, Early Closes & Earnings Timing:**
    - Anchor all trading dates, blackouts, and session boundaries to **`ET_TZ` (`America/New_York`)** via `zy_quant.intel.market_hours` — never `datetime.now(timezone.utc).date()` (which rolls over at `19:00/20:00 ET`) or host local time (`Asia/Shanghai`).
    - Strip pre/post-market bars from `15m` series (`09:30–16:00 ET` normal; `09:30–13:00 ET` NYSE early-close days via `session_close_time()`).
@@ -144,7 +145,7 @@ Launch a **separate `Review Agent`** (`task` tool with fresh context, or dedicat
 | Gate | What the `Review Agent` Must Actively Try to Break |
 | :--- | :--- |
 | **`G1` Causality & Look-Ahead** | Any `bisect_right` / `<= session_day` leak of `16:00 ET` daily closes, future splits/constituents, unscaled `IEX` vs. `SIP` volume mixing, or un-lagged indicators? Poison-bar test present? |
-| **`G2` Broker, Stops & Fees** | `TimeInForce.GTC` set on swing stops? `<1 sh` fractional lots guarded from `OrderType.STOP`? Stop `qty` synced after partial scale-out? `FutuUSFeeModel` exact on all legs? |
+| **`G2` Broker, Stops & Fees** | `GTC` (`GOOD_TILL_CANCEL`) RTH-only set on whole-share stops? `<1 sh` fractional lots guarded from `GTC STOP`? `PUT`/`PATCH` replacement `order_id` captured & `"REPLACED"` parent ignored? Stop `qty` synced & short-flip guarded? Cash `T+1` `raw_settled_cash_usd` `GFV` & `<$25k` `PDT` guards + fee models exact? |
 | **`G3` Calendar & Timezones** | All `.date()` calls anchored to `ET_TZ`? Early-close (`13:00 ET`) & RTH filters honored? `BMO` (`T-1`) vs. `AMC` (`T-0`) earnings timing handled safely? |
 | **`G4` Risk & Sizing Math** | Does `ATR` timeframe (`1d` vs `15m`) match stop multipliers and `max_hard_stop_pct` without silent clamping? Portfolio heat & single-name/sector caps enforced? |
 | **`G5` State, Locks & Recovery** | `_order_lock` + `delta_shares` idempotency intact under concurrent push + poll? SQLite migrations backward-compatible with existing `data/zy_quant_*.db`? |

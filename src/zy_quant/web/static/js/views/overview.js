@@ -169,6 +169,11 @@ export class OverviewView {
       175
     );
 
+    const brokerLabel = conn.broker_label || 'Active Broker';
+    const tokHint =
+      conn.token_expires_in_hours != null
+        ? ` · OAuth ${Number(conn.token_expires_in_hours).toFixed(0)}h`
+        : '';
     const gross = Number(p.gross_pnl_usd || 0);
     document.getElementById('ovKpiGrid').innerHTML = [
       metricTile({
@@ -176,7 +181,7 @@ export class OverviewView {
         value: fmtUsd(p.net_pnl_usd, true),
         valueClass: p.net_pnl_usd >= 0 ? 'txt-up' : 'txt-down',
         hint: `Start Capital ${fmtUsd(p.starting_equity_usd)}`,
-        tooltip: 'Total realized + unrealized profit after deducting all Futu commissions, platform fees, settlement fees, and spread slippage.',
+        tooltip: 'Total realized + unrealized profit after deducting broker fees, regulatory pass-throughs, and spread slippage.',
       }),
       metricTile({
         label: 'Gross Profit',
@@ -189,8 +194,8 @@ export class OverviewView {
         label: 'Fees & Slippage',
         value: `-${fmtUsd(p.total_fees_usd)}`,
         valueClass: 'txt-down',
-        hint: '2026 Futu US Schedule',
-        tooltip: 'Cumulative broker commissions + platform fees + settlement/SEC fees + estimated bid-ask spread impact.',
+        hint: `${brokerLabel}${tokHint}`,
+        tooltip: 'Cumulative broker commissions + platform/regulatory SEC/TAF fees + estimated bid-ask spread impact.',
       }),
       metricTile({
         label: 'Win Rate',

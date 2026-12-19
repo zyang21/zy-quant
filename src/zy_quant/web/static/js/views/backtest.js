@@ -37,7 +37,7 @@ export class BacktestLabView {
         <div class="panel-header">
           <div>
             <div class="panel-title">Historical Strategy Backtest</div>
-            <div class="panel-subtitle">Dual-Clock replay (1d Primary Clock &amp; 15:45 ET Causal Hybrid Clock) with exact 2026 Futu HK fee floors and slippage</div>
+            <div class="panel-subtitle">Dual-Clock replay (1d Primary Clock &amp; 15:45 ET Causal Hybrid Clock) with exact broker fee schedules and slippage</div>
           </div>
           <span class="txt-muted" id="btWindowLabel" style="font-family:var(--font-mono);font-size:12px;">—</span>
         </div>
@@ -87,7 +87,7 @@ export class BacktestLabView {
                 <th class="num">Shares</th>
                 <th class="num">Entry → Exit</th>
                 <th class="num">Gross PnL</th>
-                <th class="num">Futu Fee+Slip</th>
+                <th class="num">Fee+Slip</th>
                 <th class="num">Net PnL</th>
                 <th class="num">R-Multiple</th>
                 <th>Exit Rule</th>
@@ -204,7 +204,7 @@ export class BacktestLabView {
           hint: `Gross ${fmtUsd(bt.gross_pnl_usd, true)}`,
         }),
         metricTile({
-          label: 'Futu Fee Drag',
+          label: 'Fee + Slippage Drag',
           value: `-${fmtUsd(bt.total_fees_usd)}`,
           valueClass: 'txt-down',
           hint: `${Number(bt.fee_drag_of_gross_pct || 0).toFixed(1)}% of Gross`,

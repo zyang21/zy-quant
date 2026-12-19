@@ -1491,13 +1491,23 @@ def test_round5_sip_cache_isolation_scoped_stop_reconcile_eod_retry_readonly_sca
         if fd == "sip" and end_parsed > (now_ref - timedelta(minutes=15)):
             return httpx.Response(403, text="recent SIP forbidden on free tier")
         if tf == "1Day":
+            d_ts = (
+                "2026-11-25T05:00:00Z"
+                if end_parsed <= datetime(2026, 11, 30, tzinfo=timezone.utc)
+                else latest_expected_rth_bar_utc(now_ref).replace(hour=5, minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+            )
             return httpx.Response(
                 200,
-                json={"bars": {"NVDA": [{"t": "2026-11-25T05:00:00Z", "o": 148.0, "h": 153.0, "l": 147.0, "c": 152.0, "v": 45_000_000.0}]}, "next_page_token": None},
+                json={"bars": {"NVDA": [{"t": d_ts, "o": 148.0, "h": 153.0, "l": 147.0, "c": 152.0, "v": 45_000_000.0}]}, "next_page_token": None},
             )
+        m_ts = (
+            "2026-11-25T20:30:00Z"
+            if end_parsed <= datetime(2026, 11, 30, tzinfo=timezone.utc)
+            else latest_expected_rth_bar_utc(now_ref).strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
         return httpx.Response(
             200,
-            json={"bars": {"NVDA": [{"t": "2026-11-25T20:30:00Z", "o": 151.0, "h": 152.5, "l": 150.8, "c": 152.0, "v": 120_000.0}]}, "next_page_token": None},
+            json={"bars": {"NVDA": [{"t": m_ts, "o": 151.0, "h": 152.5, "l": 150.8, "c": 152.0, "v": 120_000.0}]}, "next_page_token": None},
         )
 
     ad_c1 = AlpacaMarketDataAdapter(
@@ -1720,7 +1730,9 @@ def test_round5_sip_cache_isolation_scoped_stop_reconcile_eod_retry_readonly_sca
         bar_cache=cache_hom,
         http_client=httpx.Client(transport=httpx.MockTransport(live_iex_drift_handler)),
     )
-    hom_bars = ad_hom.get_bars_batch(["NVDA"], timeframe="15m", days=3)["NVDA"]
+    hom_bars = ad_hom.get_bars_batch(
+        ["NVDA"], timeframe="15m", start_dt=datetime(2026, 11, 24, 14, 0, tzinfo=timezone.utc)
+    )["NVDA"]
     # SQLite SIP cache WAS NOT WIPED by IEX vs SIP 0.67% closing-auction difference!
     assert cache_hom.coverage_bounds("NVDA", "15m") is not None
     # And Nov 25 bars in `hom_bars` are 100% homogeneous IEX (`70k + 80k`, zero `2.2M` SIP bar mixed in)!

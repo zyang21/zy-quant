@@ -827,7 +827,24 @@ class StateStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    # --- Stateful Virtual Cash Ledger & Arithmetic Reconciliation (SIMULATE) ---
+    def list_closed_episodes_since(self, since_iso: str) -> List[Dict[str, Any]]:
+        """Groups closed trades by `(symbol, entry_time)` for rolling 5-day PDT round-trip counting."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT symbol,
+                       entry_time,
+                       MAX(exit_time) AS exit_time
+                FROM closed_trades
+                WHERE exit_time >= ?
+                GROUP BY symbol, entry_time
+                ORDER BY exit_time ASC
+                """,
+                (since_iso,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # --- Stateful Virtual Cash Ledger & Arithmetic Reconciliation (SIMULATE / MANUAL) ---
     def _compute_open_cost_basis(self) -> float:
         positions = self.get_positions()
         return sum(
@@ -848,18 +865,47 @@ class StateStore:
         init_cash = round(starting_equity_usd + realized - open_cost, 4)
         self.set_flag(
             flag_key,
-            {"cash_usd": init_cash, "starting_equity_usd": starting_equity_usd},
+            {"cash_usd": init_cash, "starting_equity_usd": starting_equity_usd, "unsettled_by_date": {}},
         )
         return init_cash
 
+    def get_settled_virtual_cash(
+        self, tier_key: str, starting_equity_usd: float, as_of_date_et_iso: str
+    ) -> float:
+        """
+        Returns T+1 settled virtual cash (`cash_usd - same_day_unsettled_sell_proceeds`):
+        Any sale proceeds credited on `d < as_of_date_et_iso` are already T+1 settled;
+        only same-day (`d == as_of_date_et_iso`) sale credits remain unsettled!
+        """
+        curr = self.get_virtual_cash(tier_key, starting_equity_usd)
+        flag = self.get_flag(f"virtual_cash_{tier_key}") or {}
+        unsettled_map = flag.get("unsettled_by_date") or {}
+        same_day_unsettled = float(unsettled_map.get(as_of_date_et_iso, 0.0) or 0.0)
+        return round(max(0.0, curr - same_day_unsettled), 4)
+
     def adjust_virtual_cash(
-        self, tier_key: str, delta_usd: float, starting_equity_usd: float
+        self,
+        tier_key: str,
+        delta_usd: float,
+        starting_equity_usd: float,
+        trade_date_et_iso: Optional[str] = None,
     ) -> float:
         curr = self.get_virtual_cash(tier_key, starting_equity_usd)
+        flag = self.get_flag(f"virtual_cash_{tier_key}") or {}
+        raw_map = dict(flag.get("unsettled_by_date") or {})
+        if trade_date_et_iso:
+            # Prune prior settled dates (< trade_date_et_iso) and accumulate same-day SELL proceeds (> 0)
+            raw_map = {k: float(v) for k, v in raw_map.items() if k >= trade_date_et_iso}
+            if delta_usd > 0.0:
+                raw_map[trade_date_et_iso] = round(float(raw_map.get(trade_date_et_iso, 0.0)) + delta_usd, 4)
         updated = round(curr + delta_usd, 4)
         self.set_flag(
             f"virtual_cash_{tier_key}",
-            {"cash_usd": updated, "starting_equity_usd": starting_equity_usd},
+            {
+                "cash_usd": updated,
+                "starting_equity_usd": starting_equity_usd,
+                "unsettled_by_date": raw_map,
+            },
         )
         return updated
 

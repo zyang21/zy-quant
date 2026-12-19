@@ -9,13 +9,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from zy_quant.config import AppSettings
-from zy_quant.fees import FutuUSFeeModel
+from zy_quant.fees import FeeModelProtocol, build_fee_model_for_provider
 from zy_quant.gateway.alpaca_adapter import AlpacaMarketDataAdapter
 from zy_quant.gateway.base import BrokerExecutionAdapter, MarketDataAdapter
-from zy_quant.gateway.futu_adapter import FutuGatewayAdapter
+from zy_quant.gateway.factory import create_broker_gateway
+from zy_quant.gateway.yfinance_adapter import YahooMarketDataAdapter
 from zy_quant.intel.earnings_calendar import EarningsCalendarFeed
 from zy_quant.intel.edgar_form4 import SecEdgarForm4Scanner
-from zy_quant.intel.market_hours import get_us_market_session, session_close_time
+from zy_quant.intel.market_hours import ET_TZ, get_us_market_session, session_close_time
 from zy_quant.intel.regime import MarketRegimeDetector
 from zy_quant.intel.watchlist_scorer import ConservativeWatchlistScorer
 from zy_quant.models import (
@@ -64,27 +65,33 @@ class TradingDaemon:
     ) -> None:
         self.settings = settings
         self.store = store or StateStore(settings.resolve_db_path())
-        self.gateway = gateway or FutuGatewayAdapter(
-            futu_cfg=settings.runtime_cfg.futu,
-            allow_synthetic_fallback=settings.runtime_cfg.allow_synthetic_fallback,
-        )
+        self.gateway = gateway or create_broker_gateway(settings)
         if market_data is not None:
             self.market_data: MarketDataAdapter = market_data
             self.bar_cache: Optional[HistoricalBarCache] = getattr(market_data, "bar_cache", None)
-        elif gateway is not None:
+        elif gateway is not None and isinstance(gateway, MarketDataAdapter):
             # Isolated test gateway injection: route market data directly to injected test double
             self.market_data = self.gateway
             self.bar_cache = None
         else:
             self.bar_cache = HistoricalBarCache(settings.resolve_bar_cache_path())
+            md_fallback: MarketDataAdapter = (
+                self.gateway
+                if isinstance(self.gateway, MarketDataAdapter)
+                else YahooMarketDataAdapter(
+                    allow_synthetic_fallback=settings.runtime_cfg.allow_synthetic_fallback
+                )
+            )
             self.market_data = AlpacaMarketDataAdapter(
                 alpaca_cfg=settings.runtime_cfg.alpaca,
                 bar_cache=self.bar_cache,
-                fallback=self.gateway,
+                fallback=md_fallback,
             )
 
         self.notifier = notifier or AlertNotifier()
-        self.fee_model = FutuUSFeeModel()
+        self.fee_model: FeeModelProtocol = build_fee_model_for_provider(
+            settings.runtime_cfg.broker_provider
+        )
 
         self.regime_detector = MarketRegimeDetector(settings.strategy_cfg.regime)
         self.watchlist_scorer = ConservativeWatchlistScorer(settings.watchlist_cfg)
@@ -122,15 +129,28 @@ class TradingDaemon:
                 symbol, shares, stop_price, existing_order_id
             )
 
-    def _sync_sim_virtual_cash(self, delta_usd: float, tier_key_hint: Optional[str] = None) -> None:
-        if getattr(self.gateway, "trd_env_name", "SIMULATE") == "REAL":
+    def _sync_sim_virtual_cash(
+        self,
+        delta_usd: float,
+        tier_key_hint: Optional[str] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> None:
+        if getattr(self.gateway, "trd_env_name", "SIMULATE") == "REAL" and self.gateway.has_target_account():
             return
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
         t_key = tier_key_hint or self.settings.active_tier_key
         t_prof = self.settings.tiers_cfg.get_active(t_key)
-        self.store.adjust_virtual_cash(t_key, delta_usd, t_prof.reference_equity_usd)
+        self.store.adjust_virtual_cash(
+            t_key,
+            delta_usd,
+            t_prof.reference_equity_usd,
+            trade_date_et_iso=ref_now.astimezone(ET_TZ).date().isoformat(),
+        )
 
     def _ensure_sim_virtual_cash_bootstrapped(self, tier_key_hint: Optional[str] = None) -> None:
-        if getattr(self.gateway, "trd_env_name", "SIMULATE") == "REAL":
+        if getattr(self.gateway, "trd_env_name", "SIMULATE") == "REAL" and self.gateway.has_target_account():
             return
         t_key = tier_key_hint or self.settings.active_tier_key
         t_prof = self.settings.tiers_cfg.get_active(t_key)
@@ -210,7 +230,9 @@ class TradingDaemon:
             },
         )
         self.store.upsert_position(new_pos)
-        self._sync_sim_virtual_cash(-(plan.shares * plan.entry_price + est_buy_fee), tier_key)
+        self._sync_sim_virtual_cash(
+            -(plan.shares * plan.entry_price + est_buy_fee), tier_key, now_utc=now_utc
+        )
         self.notifier.send(
             "New Entry Executed",
             f"{sym} ({plan.setup.value}): {plan.shares} sh @ ${plan.entry_price:.2f}, "
@@ -227,7 +249,9 @@ class TradingDaemon:
         exit_reason: str,
         tier_key: str,
         tier: Any,
+        now_utc: Optional[datetime] = None,
     ) -> None:
+        ref_now = now_utc or datetime.now(timezone.utc)
         self._ensure_sim_virtual_cash_bootstrapped(tier_key)
         sell_fee = self.fee_model.estimate_leg(
             shares_to_sell, exit_price, OrderSide.SELL
@@ -255,6 +279,7 @@ class TradingDaemon:
             risk_per_share=pos.risk_per_share,
             exit_reason=exit_reason,
             entry_time=pos.entry_time.isoformat(),
+            exit_time=ref_now.isoformat(),
         )
         pos.shares = round(pos.shares - shares_to_sell, 6)
         if pos.shares <= 1e-5:
@@ -265,12 +290,19 @@ class TradingDaemon:
                     sym, pos.shares, pos.current_stop, pos.broker_stop_order_id
                 )
             self.store.upsert_position(pos)
-        self._sync_sim_virtual_cash(shares_to_sell * exit_price - sell_fee, tier_key)
+        self._sync_sim_virtual_cash(
+            shares_to_sell * exit_price - sell_fee, tier_key, now_utc=ref_now
+        )
         self.notifier.send("Position Exit", f"{sym}: {exit_reason} @ ${exit_price:.2f}", level="WARN")
 
     def startup_reconcile(self) -> Dict[str, Any]:
-        connected = self.gateway.is_connected() or self.gateway.connect()
+        connected = self.gateway.is_connected() or (
+            self.gateway.connect() if hasattr(self.gateway, "connect") else False
+        )
+        prov = self.settings.runtime_cfg.broker_provider
         summary: Dict[str, Any] = {
+            "broker_provider": prov,
+            "broker_connected": connected,
             "futu_connected": connected,
             "reconciliation": {},
             "order_events": [],
@@ -293,6 +325,8 @@ class TradingDaemon:
             "daemon_heartbeat",
             {
                 "alive": True,
+                "broker_provider": prov,
+                "broker_connected": connected,
                 "futu_connected": connected,
                 "trd_env": getattr(self.gateway, "trd_env_name", "SIMULATE"),
                 "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -1110,6 +1144,20 @@ class TradingDaemon:
                 is_new_bar=is_new_bar,
                 is_eod_window=(session_bar_num >= eod_threshold),
             )
+
+            # FINRA PDT Guard (<$25k MARGIN): never block protective stops, only skip discretionary T+0 flatten
+            acct_mode = str(getattr(self.gateway, "account_mode", "") or self.settings.effective_account_mode).upper()
+            if (
+                action.should_exit
+                and action.reason == ExitReason.EOD_T0_FLATTEN
+                and acct_mode == "MARGIN"
+                and tier.reference_equity_usd < 25_000.0
+                and pos.entry_time.astimezone(ET_TZ).date() == now.astimezone(ET_TZ).date()
+                and self.risk_gate.count_rolling_5td_day_trades(now) >= 3
+            ):
+                logger.info("PDT guard skipped discretionary EOD_T0_FLATTEN on %s (3/3 day trades used)", sym)
+                self.commit_ratcheted_position(pos, prev_stop=prev_stop, prev_breakeven=prev_be_armed)
+                continue
 
             if action.should_exit and action.shares_to_sell > 0:
                 is_scale_out = action.reason == ExitReason.SCALE_OUT_2R

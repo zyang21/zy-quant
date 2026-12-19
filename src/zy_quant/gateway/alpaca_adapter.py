@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from zy_quant.config import AlpacaDataConfig
+from zy_quant.config import AlpacaDataConfig, resolve_outbound_proxy_url
 from zy_quant.gateway.base import MarketDataAdapter
 from zy_quant.intel.market_hours import is_trading_day, session_close_time
 from zy_quant.models import Bar, CapitalFlowSnapshot, QuoteSnapshot
@@ -97,6 +97,7 @@ class AlpacaMarketDataAdapter(MarketDataAdapter):
         self.secret_key = (cfg.secret_key or "").strip()
         self.feed = (cfg.feed or "iex").strip().lower()
         self.base_url = (cfg.base_url or "https://data.alpaca.markets").rstrip("/")
+        self.proxy_url = (cfg.proxy_url or "").strip()
         self.bar_cache = bar_cache
         self.fallback = fallback
         self._client = http_client
@@ -112,9 +113,11 @@ class AlpacaMarketDataAdapter(MarketDataAdapter):
         if self._client is not None:
             return self._client
         if self._owned_client is None or self._owned_client.is_closed:
+            proxy = resolve_outbound_proxy_url(self.proxy_url)
             self._owned_client = httpx.Client(
                 timeout=20.0,
                 limits=httpx.Limits(max_keepalive_connections=8, max_connections=12),
+                proxy=proxy,
             )
         return self._owned_client
 

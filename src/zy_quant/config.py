@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import socket
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -26,6 +30,48 @@ def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any
     return merged
 
 
+def resolve_outbound_proxy_url(explicit_proxy: str = "") -> Optional[str]:
+    """
+    Resolves outbound HTTPS proxy for external broker/market-data APIs (`schwabapi.com`, `alpaca.markets`),
+    so `launchd` background daemons (which do not inherit GUI browser proxy settings) route cleanly
+    through local Clash when active, while automatically skipping dead/closed proxy ports.
+    """
+    cand = (
+        explicit_proxy.strip()
+        or os.getenv("ZY_PROXY_URL", "").strip()
+        or os.getenv("HTTPS_PROXY", "").strip()
+        or os.getenv("https_proxy", "").strip()
+        or os.getenv("HTTP_PROXY", "").strip()
+        or os.getenv("http_proxy", "").strip()
+    )
+    if cand:
+        return cand
+
+    if sys.platform != "darwin" or os.getenv("ZY_DISABLE_SYSTEM_PROXY", "").strip() in ("1", "true", "TRUE"):
+        return None
+
+    try:
+        proc = subprocess.run(
+            ["scutil", "--proxy"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        txt = proc.stdout or ""
+        en_m = re.search(r"HTTPSEnable\s*:\s*(\d+)", txt)
+        host_m = re.search(r"HTTPSProxy\s*:\s*(\S+)", txt)
+        port_m = re.search(r"HTTPSPort\s*:\s*(\d+)", txt)
+        if en_m and en_m.group(1) == "1" and host_m and port_m:
+            host = host_m.group(1).strip()
+            port = int(port_m.group(1))
+            with socket.create_connection((host, port), timeout=0.15):
+                return f"http://{host}:{port}"
+    except Exception:
+        return None
+    return None
+
+
 class FutuConnectionConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 11111
@@ -34,12 +80,29 @@ class FutuConnectionConfig(BaseModel):
     trade_pwd_md5: str = ""
 
 
+class SchwabConnectionConfig(BaseModel):
+    app_key: str = ""
+    app_secret: str = ""
+    callback_url: str = "https://127.0.0.1:8182"
+    account_hash: str = ""
+    account_mode: str = "CASH"  # 'CASH' | 'MARGIN'
+    token_path: str = "data/.schwab_tokens.json"
+    base_url: str = "https://api.schwabapi.com"
+    proxy_url: str = ""
+
+
+class AlpacaTradingConfig(BaseModel):
+    paper_base_url: str = "https://paper-api.alpaca.markets"
+    account_mode: str = "MARGIN"
+
+
 class AlpacaDataConfig(BaseModel):
     enabled: bool = True
     api_key: str = ""
     secret_key: str = ""
     feed: str = "iex"
     base_url: str = "https://data.alpaca.markets"
+    proxy_url: str = ""
 
 
 class WebServerConfig(BaseModel):
@@ -50,7 +113,12 @@ class WebServerConfig(BaseModel):
 
 class RuntimeSettingsConfig(BaseModel):
     account_tier: Optional[str] = None
+    trd_env: str = "SIMULATE"  # 'SIMULATE' | 'REAL'
+    broker_provider: str = "schwab"  # 'schwab' | 'manual_zinvest' | 'alpaca_paper' | 'paper_local' | 'futu'
+    account_mode: str = "CASH"  # 'CASH' | 'MARGIN' (used for GFV / PDT governance)
     allow_synthetic_fallback: bool = False
+    schwab: SchwabConnectionConfig = Field(default_factory=SchwabConnectionConfig)
+    alpaca_trading: AlpacaTradingConfig = Field(default_factory=AlpacaTradingConfig)
     futu: FutuConnectionConfig = Field(default_factory=FutuConnectionConfig)
     alpaca: AlpacaDataConfig = Field(default_factory=AlpacaDataConfig)
     web: WebServerConfig = Field(default_factory=WebServerConfig)
@@ -253,11 +321,28 @@ class AppSettings(BaseModel):
     def active_tier_profile(self) -> TierProfile:
         return self.tiers_cfg.get_active(self.active_tier_key)
 
+    @property
+    def effective_trd_env(self) -> str:
+        return (self.runtime_cfg.trd_env or self.runtime_cfg.futu.trd_env or "SIMULATE").strip().upper()
+
+    @property
+    def effective_account_mode(self) -> str:
+        prov = (self.runtime_cfg.broker_provider or "schwab").strip().lower()
+        if prov == "schwab" and self.runtime_cfg.schwab.account_mode:
+            return self.runtime_cfg.schwab.account_mode.strip().upper()
+        if prov == "alpaca_paper" and self.runtime_cfg.alpaca_trading.account_mode:
+            return self.runtime_cfg.alpaca_trading.account_mode.strip().upper()
+        return (self.runtime_cfg.account_mode or "CASH").strip().upper()
+
     def resolve_db_path(self, trd_env_override: Optional[str] = None) -> Path:
         """Separates simulation ledger (`zy_quant_sim.db`) from live trading ledger (`zy_quant_real.db`)."""
-        env = (trd_env_override or self.runtime_cfg.futu.trd_env).strip().upper()
+        env = (trd_env_override or self.effective_trd_env).strip().upper()
         filename = "zy_quant_real.db" if env == "REAL" else "zy_quant_sim.db"
         return self.root_dir / "data" / filename
+
+    def resolve_schwab_token_path(self) -> Path:
+        raw_p = Path(self.runtime_cfg.schwab.token_path or "data/.schwab_tokens.json")
+        return raw_p if raw_p.is_absolute() else (self.root_dir / raw_p)
 
     def resolve_bar_cache_path(self) -> Path:
         return self.root_dir / "data" / "cache" / "market_bars.db"
@@ -269,29 +354,36 @@ class AppSettings(BaseModel):
 
         # Load unified JSON runtime settings + optional gitignored settings.local.json + env fallbacks
         runtime_raw: Dict[str, Any] = {}
+        tracked_has_trd_env = False
         settings_json = cfg_dir / "settings.json"
         if settings_json.exists():
             runtime_raw = json.loads(settings_json.read_text(encoding="utf-8"))
-            futu_tracked = runtime_raw.get("futu", {})
-            alpaca_tracked = runtime_raw.get("alpaca", {})
+            tracked_has_trd_env = "trd_env" in runtime_raw
+            futu_tracked = runtime_raw.get("futu", {}) or {}
+            alpaca_tracked = runtime_raw.get("alpaca", {}) or {}
+            schwab_tracked = runtime_raw.get("schwab", {}) or {}
             if (
                 futu_tracked.get("api_token")
                 or futu_tracked.get("trade_pwd_md5")
                 or alpaca_tracked.get("api_key")
                 or alpaca_tracked.get("secret_key")
+                or schwab_tracked.get("app_key")
+                or schwab_tracked.get("app_secret")
+                or schwab_tracked.get("account_hash")
             ):
                 raise ValueError(
                     "SECURITY BLOCK: Never store API credentials (`api_token`, `trade_pwd_md5`, "
-                    "`alpaca.api_key`, `alpaca.secret_key`) in tracked `config/settings.json`! "
+                    "`alpaca.api_key`, `alpaca.secret_key`, `schwab.app_key`, `schwab.app_secret`, "
+                    "`schwab.account_hash`) in tracked `config/settings.json`! "
                     "Place secrets in gitignored `config/settings.local.json`."
                 )
+        local_raw: Dict[str, Any] = {}
         local_json = cfg_dir / "settings.local.json"
         if local_json.exists():
-            runtime_raw = _deep_merge(
-                runtime_raw, json.loads(local_json.read_text(encoding="utf-8"))
-            )
+            local_raw = json.loads(local_json.read_text(encoding="utf-8"))
+            runtime_raw = _deep_merge(runtime_raw, local_raw)
 
-        futu_dict = dict(runtime_raw.get("futu", {}))
+        futu_dict = dict(runtime_raw.get("futu", {}) or {})
         if not futu_dict.get("host") and os.getenv("ZY_FUTU_HOST"):
             futu_dict["host"] = os.environ["ZY_FUTU_HOST"]
         if not futu_dict.get("port") and os.getenv("ZY_FUTU_PORT"):
@@ -304,7 +396,30 @@ class AppSettings(BaseModel):
             futu_dict["trade_pwd_md5"] = os.environ["ZY_FUTU_TRADE_PWD_MD5"]
         runtime_raw["futu"] = futu_dict
 
-        alpaca_dict = dict(runtime_raw.get("alpaca", {}))
+        schwab_dict = dict(runtime_raw.get("schwab", {}) or {})
+        if not schwab_dict.get("app_key") and os.getenv("ZY_SCHWAB_APP_KEY"):
+            schwab_dict["app_key"] = os.environ["ZY_SCHWAB_APP_KEY"]
+        if not schwab_dict.get("app_secret") and os.getenv("ZY_SCHWAB_APP_SECRET"):
+            schwab_dict["app_secret"] = os.environ["ZY_SCHWAB_APP_SECRET"]
+        if not schwab_dict.get("account_hash") and os.getenv("ZY_SCHWAB_ACCOUNT_HASH"):
+            schwab_dict["account_hash"] = os.environ["ZY_SCHWAB_ACCOUNT_HASH"]
+        if not schwab_dict.get("callback_url") and os.getenv("ZY_SCHWAB_CALLBACK_URL"):
+            schwab_dict["callback_url"] = os.environ["ZY_SCHWAB_CALLBACK_URL"]
+        runtime_raw["schwab"] = schwab_dict
+
+        if os.getenv("ZY_BROKER_PROVIDER") and "broker_provider" not in local_raw:
+            runtime_raw["broker_provider"] = os.environ["ZY_BROKER_PROVIDER"]
+
+        if os.getenv("ZY_TRD_ENV"):
+            runtime_raw["trd_env"] = os.environ["ZY_TRD_ENV"]
+        elif "trd_env" in local_raw:
+            runtime_raw["trd_env"] = local_raw["trd_env"]
+        elif isinstance(local_raw.get("futu"), dict) and local_raw["futu"].get("trd_env") and str(runtime_raw.get("broker_provider", "")).lower() == "futu":
+            runtime_raw["trd_env"] = local_raw["futu"]["trd_env"]
+        elif not tracked_has_trd_env and futu_dict.get("trd_env"):
+            runtime_raw["trd_env"] = futu_dict["trd_env"]
+
+        alpaca_dict = dict(runtime_raw.get("alpaca", {}) or {})
         env_apca_key = os.getenv("ZY_ALPACA_API_KEY") or os.getenv("APCA_API_KEY_ID")
         env_apca_sec = os.getenv("ZY_ALPACA_SECRET_KEY") or os.getenv("APCA_API_SECRET_KEY")
         if not alpaca_dict.get("api_key") and env_apca_key:
@@ -319,6 +434,18 @@ class AppSettings(BaseModel):
             runtime_raw["account_tier"] = os.environ["ZY_ACCOUNT_TIER"]
 
         runtime_cfg = RuntimeSettingsConfig.model_validate(runtime_raw)
+        prov_norm = (runtime_cfg.broker_provider or "schwab").strip().lower()
+        env_norm = (runtime_cfg.trd_env or "SIMULATE").strip().upper()
+        if prov_norm not in ("schwab", "manual_zinvest", "alpaca_paper", "paper_local", "futu"):
+            raise ValueError(
+                f"Unknown broker_provider '{runtime_cfg.broker_provider}'. "
+                "Expected one of: 'schwab', 'manual_zinvest', 'alpaca_paper', 'paper_local', 'futu'."
+            )
+        if env_norm == "REAL" and prov_norm in ("alpaca_paper", "paper_local"):
+            raise ValueError(
+                f"ENVIRONMENT BLOCK: Paper-only broker_provider '{prov_norm}' cannot run with "
+                "trd_env='REAL' (would write simulated trades into data/zy_quant_real.db)!"
+            )
 
         with open(cfg_dir / "tiers.yaml", "r", encoding="utf-8") as f:
             tiers_raw = yaml.safe_load(f)

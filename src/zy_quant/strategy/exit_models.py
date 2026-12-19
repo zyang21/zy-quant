@@ -6,7 +6,7 @@ from datetime import date
 from typing import Optional, Tuple
 
 from zy_quant.config import ExitModelsConfig, TierProfile
-from zy_quant.fees import FutuUSFeeModel
+from zy_quant.fees import FeeModelProtocol
 from zy_quant.intel.market_hours import ET_TZ, add_trading_days, daily_bar_session_date
 from zy_quant.models import (
     Bar,
@@ -43,7 +43,7 @@ class ScientificExitAndSizingEngine:
          E = p * R - (1 - p) * 1 - (RoundTripFriction / TotalRiskUSD) > min_expectancy_r
     """
 
-    def __init__(self, cfg: ExitModelsConfig, fee_model: FutuUSFeeModel) -> None:
+    def __init__(self, cfg: ExitModelsConfig, fee_model: FeeModelProtocol) -> None:
         self.cfg = cfg
         self.fee_model = fee_model
 

@@ -170,7 +170,10 @@ class DailySwingPipeline:
             if not oid:
                 needs_rearm = True
                 prior_confirmed_terminal = True
-            elif has_acc and getattr(d.gateway, "trd_env_name", "SIMULATE") == "REAL":
+            elif has_acc and (
+                getattr(d.gateway, "trd_env_name", "SIMULATE") == "REAL"
+                or bool(getattr(d.gateway, "supports_paper_gtc_stops", False))
+            ):
                 if not order_sync_ok:
                     # Transient RPC/rate-limit failure on `order_list_query`: NEVER assume `oid` vanished!
                     logger.warning("Skipping GTC stop re-arm audit for %s (oid=%s): order_list_query RPC unhealthy", sym, oid)
@@ -396,6 +399,14 @@ class DailySwingPipeline:
         pool_syms = [u.symbol for u in scan_pool]
 
         if phase == PipelinePhase.PRE_OPEN_SYNC:
+            rem_tok_h = getattr(d.gateway, "refresh_token_hours_remaining", lambda: None)()
+            if rem_tok_h is not None and rem_tok_h <= 48.0:
+                d.notifier.send(
+                    "Schwab OAuth Token Renewal Due",
+                    f"Refresh token expires in {rem_tok_h:.1f}h — run `zy-quant auth schwab` soon.",
+                    level="WARN",
+                )
+                summary["token_renewal_warning_hours"] = rem_tok_h
             if has_acc:
                 broker_pos = d.gateway.get_open_positions()
                 if getattr(d.gateway, "last_position_sync_ok", True):
@@ -756,7 +767,7 @@ class DailySwingPipeline:
                             exits_triggered.append(f"{sym} SUBMITTED ({action.note})")
                     else:
                         d._settle_paper_local_sell(
-                            cid, sym, pos, action.shares_to_sell, action.exit_price, action.reason.value if action.reason else "EXIT", tier_key, tier
+                            cid, sym, pos, action.shares_to_sell, action.exit_price, action.reason.value if action.reason else "EXIT", tier_key, tier, now_utc=now_utc
                         )
                         exits_triggered.append(f"{sym} ({action.note})")
             else:
@@ -783,16 +794,20 @@ class DailySwingPipeline:
         open_positions = d.store.get_positions()
         if should_eval_entries and regime.light != RegimeLight.RED:
             trd_env_name = getattr(d.gateway, "trd_env_name", "SIMULATE")
+            acct_mode = str(getattr(d.gateway, "account_mode", "") or d.settings.effective_account_mode).upper()
             active_buys = d.store.get_active_orders(side=OrderSide.BUY)
             in_flight_cash = sum(
                 max(0.0, float(o.get("shares") or 0.0) - float(o.get("filled_shares") or 0.0))
                 * float(o.get("limit_price") or 0.0)
                 for o in active_buys
             )
+            remote_raw_settled: Optional[float] = None
             if has_acc and trd_env_name == "REAL":
                 acct = d.gateway.get_account_summary()
                 equity = acct["equity_usd"] if acct["equity_usd"] > 0 else tier.reference_equity_usd
                 cash = max(0.0, acct["cash_usd"] - in_flight_cash)
+                if acct_mode == "CASH":
+                    remote_raw_settled = float(acct.get("settled_cash_usd", acct["cash_usd"]))
             else:
                 v_cash = d.store.get_virtual_cash(tier_key, tier.reference_equity_usd)
                 mkt_val = sum(
@@ -839,6 +854,16 @@ class DailySwingPipeline:
                 if plan is None or plan_status != "APPROVED":
                     continue
 
+                raw_settled_for_gate: Optional[float] = None
+                if acct_mode == "CASH":
+                    raw_settled_for_gate = (
+                        remote_raw_settled
+                        if remote_raw_settled is not None
+                        else d.store.get_settled_virtual_cash(
+                            tier_key, tier.reference_equity_usd, session_date.isoformat()
+                        )
+                    )
+
                 gate = d.risk_gate.check_entry(
                     plan=plan,
                     tier=tier,
@@ -850,6 +875,8 @@ class DailySwingPipeline:
                     extra_pending_symbols=pending_buy_syms,
                     enforce_swing_heat=True,
                     corr_lookback_days=d.settings.strategy_cfg.swing.correlation_lookback_days,
+                    raw_settled_cash_usd=raw_settled_for_gate,
+                    account_mode=acct_mode,
                 )
                 if not gate.allowed:
                     logger.info("Swing Risk Gate blocked %s: %s", sym, gate.reason)

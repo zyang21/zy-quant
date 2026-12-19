@@ -13,9 +13,15 @@ import uvicorn
 
 from zy_quant.backtest.engine import BacktestEngine
 from zy_quant.config import AppSettings
-from zy_quant.fees import FutuUSFeeModel
+from zy_quant.fees import build_fee_model_for_provider
 from zy_quant.gateway.alpaca_adapter import AlpacaMarketDataAdapter
 from zy_quant.gateway.futu_adapter import FutuGatewayAdapter
+from zy_quant.gateway.manual_adapter import (
+    build_next_open_action_sheet,
+    record_manual_execution_fill,
+)
+from zy_quant.gateway.schwab_adapter import SchwabGatewayAdapter
+from zy_quant.gateway.yfinance_adapter import YahooMarketDataAdapter
 from zy_quant.intel.earnings_calendar import EarningsCalendarFeed
 from zy_quant.intel.market_hours import get_us_market_session
 from zy_quant.intel.universe_manager import (
@@ -23,6 +29,7 @@ from zy_quant.intel.universe_manager import (
     rebalance_universe_with_buffer,
     save_universe_yaml,
 )
+from zy_quant.models import OrderSide
 from zy_quant.runtime.daemon import TradingDaemon
 from zy_quant.services.analytics import HistoryQueryService, PortfolioAnalyticsService
 from zy_quant.storage.bar_cache import HistoricalBarCache
@@ -79,7 +86,11 @@ class QuantCLI:
         sl_g = p.get("stoploss_guard", {})
         sl_txt = f"COOLDOWN->{sl_g.get('cooldown_until_date')}" if sl_g.get("active") else "OK"
         print("=" * 94)
-        print(f" zy-quant Status  |  {p['profile_label']}  |  Mode: {p.get('strategy_mode', 'swing_1d')} [{p.get('pipeline_phase', 'IDLE')}]")
+        prov_name = self.settings.runtime_cfg.broker_provider
+        print(
+            f" zy-quant Status  |  {p['profile_label']}  |  Broker: {prov_name} ({self.settings.effective_trd_env})  |  "
+            f"Mode: {p.get('strategy_mode', 'swing_1d')} [{p.get('pipeline_phase', 'IDLE')}]"
+        )
         print(f" Session : {session.message}")
         print(
             f" Regime  : {regime.get('light', 'UNKNOWN')}  |  "
@@ -217,25 +228,33 @@ class QuantCLI:
         pit_csv: Optional[str] = None,
         mode: Optional[str] = None,
         clock_mode: str = "auto",
+        broker_fees: Optional[str] = None,
     ) -> None:
         bar_cache = HistoricalBarCache(self.settings.resolve_bar_cache_path())
         alpaca_cfg = self.settings.runtime_cfg.alpaca
         gw: Optional[FutuGatewayAdapter] = None
 
-        # Only spin up FutuOpenD TCP handshake during backtests if Alpaca API keys aren't configured yet
-        if not (alpaca_cfg.enabled and alpaca_cfg.api_key and alpaca_cfg.secret_key):
+        if (
+            not (alpaca_cfg.enabled and alpaca_cfg.api_key and alpaca_cfg.secret_key)
+            and self.settings.runtime_cfg.broker_provider.strip().lower() == "futu"
+        ):
             gw = FutuGatewayAdapter(
                 futu_cfg=self.settings.runtime_cfg.futu,
                 allow_synthetic_fallback=self.settings.runtime_cfg.allow_synthetic_fallback,
             )
             gw.connect()
 
+        fb_adapter = gw or YahooMarketDataAdapter(
+            allow_synthetic_fallback=self.settings.runtime_cfg.allow_synthetic_fallback
+        )
         data_adapter = AlpacaMarketDataAdapter(
             alpaca_cfg=alpaca_cfg,
             bar_cache=bar_cache,
-            fallback=gw,
+            fallback=fb_adapter,
         )
         pit_filter = PointInTimeUniverseFilter.from_csv(Path(pit_csv)) if pit_csv else None
+        fee_provider = broker_fees or self.settings.runtime_cfg.broker_provider
+        fee_model = build_fee_model_for_provider(fee_provider)
 
         try:
             symbols = (
@@ -243,7 +262,7 @@ class QuantCLI:
                 if symbols_csv
                 else None
             )
-            engine = BacktestEngine(self.settings, data_adapter)
+            engine = BacktestEngine(self.settings, data_adapter, fee_model=fee_model)
             res = engine.run(
                 tier_key=tier or self.settings.active_tier_key,
                 symbols=symbols,
@@ -263,7 +282,7 @@ class QuantCLI:
             return
 
         print("=" * 90)
-        print(f" zy-quant Strategy Backtest  |  {res.tier_label}")
+        print(f" zy-quant Strategy Backtest  |  {res.tier_label}  |  Fees: {fee_provider}")
         print(f" Window : {res.period_start or '—'} -> {res.period_end or '—'} ({res.green_bars} Bullish / {res.rest_bars} Defensive Bars)")
         print("-" * 90)
         print(
@@ -271,7 +290,7 @@ class QuantCLI:
             f"Net Return: {res.net_return_pct:+.2f}% (${res.net_pnl_usd:+.2f})"
         )
         print(
-            f" Gross: ${res.gross_pnl_usd:+.2f}  |  Futu Fees+Slip: -${res.total_fees_usd:.2f} ({res.fee_drag_of_gross_pct:.1f}% drag)  |  "
+            f" Gross: ${res.gross_pnl_usd:+.2f}  |  Fees+Slip: -${res.total_fees_usd:.2f} ({res.fee_drag_of_gross_pct:.1f}% drag)  |  "
             f"Max Drawdown: -{res.max_drawdown_pct:.2f}%"
         )
         print(
@@ -291,6 +310,7 @@ class QuantCLI:
         if consolidate_local:
             futu_cfg = self.settings.runtime_cfg.futu
             alpaca_cfg = self.settings.runtime_cfg.alpaca
+            schwab_cfg = self.settings.runtime_cfg.schwab
             existing_local: dict = {}
             if local_path.exists():
                 try:
@@ -308,6 +328,13 @@ class QuantCLI:
                     **dict(existing_local.get("alpaca") or {}),
                     "api_key": alpaca_cfg.api_key,
                     "secret_key": alpaca_cfg.secret_key,
+                }
+            if schwab_cfg.app_key or schwab_cfg.app_secret or schwab_cfg.account_hash or "schwab" in existing_local:
+                existing_local["schwab"] = {
+                    **dict(existing_local.get("schwab") or {}),
+                    "app_key": schwab_cfg.app_key,
+                    "app_secret": schwab_cfg.app_secret,
+                    "account_hash": schwab_cfg.account_hash,
                 }
             local_path.write_text(
                 json.dumps(existing_local, indent=2) + "\n", encoding="utf-8"
@@ -328,6 +355,14 @@ class QuantCLI:
             cfg["alpaca"]["api_key"] = f"{ak[:4]}***{ak[-2:]}" if len(ak) > 6 else "***"
         if cfg.get("alpaca", {}).get("secret_key"):
             cfg["alpaca"]["secret_key"] = "***"
+        if cfg.get("schwab", {}).get("app_key"):
+            sk = cfg["schwab"]["app_key"]
+            cfg["schwab"]["app_key"] = f"{sk[:4]}***{sk[-2:]}" if len(sk) > 6 else "***"
+        if cfg.get("schwab", {}).get("app_secret"):
+            cfg["schwab"]["app_secret"] = "***"
+        if cfg.get("schwab", {}).get("account_hash"):
+            ah = cfg["schwab"]["account_hash"]
+            cfg["schwab"]["account_hash"] = f"{ah[:3]}***{ah[-2:]}" if len(ah) > 5 else "***"
         print(
             json.dumps(
                 {
@@ -470,7 +505,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt.add_argument("--pit-csv", dest="pit_csv", default=None, help="Point-in-Time constituent CSV (symbol,start_date,end_date)")
     p_bt.add_argument("--mode", default=None, choices=["swing_1d", "intraday_15m"], help="Strategy mode override")
     p_bt.add_argument("--clock", dest="clock_mode", default="auto", choices=["auto", "1d", "hybrid_1545", "intraday_15m"], help="Backtest clock mode")
+    p_bt.add_argument("--broker-fees", dest="broker_fees", default=None, choices=["schwab", "manual_zinvest", "alpaca_paper", "futu"], help="Broker fee schedule override")
     p_bt.add_argument("--json", action="store_true")
+
+    p_auth = sub.add_parser("auth", help="Authenticate broker OAuth2 credentials (e.g. `zy-quant auth schwab`)")
+    p_auth.add_argument("provider", choices=["schwab"], help="Broker provider to authenticate")
+    p_auth.add_argument("--redirect-url", dest="redirect_url", default=None, help="Paste callback URL (`https://127.0.0.1:8182/?code=...`) directly")
+    p_auth.add_argument("--no-browser", action="store_true", help="Print authorization URL without opening browser")
+    p_auth.add_argument("--timeout", type=int, default=180, help="Seconds to wait for local HTTPS callback")
+
+    p_sheet = sub.add_parser("action-sheet", help="Generate UTC+8-friendly completed-1d -> T+1 Open manual action sheet")
+    p_sheet.add_argument("--tier", default=None)
+    p_sheet.add_argument("--notify", action="store_true", help="Push action-sheet summary via configured webhook")
+    p_sheet.add_argument("--json", action="store_true")
+
+    p_mfill = sub.add_parser("manual-fill", help="Record a manual live/paper broker fill (e.g. Zinvest Global)")
+    p_mfill.add_argument("--symbol", required=True)
+    p_mfill.add_argument("--side", required=True, choices=["BUY", "SELL", "buy", "sell"])
+    p_mfill.add_argument("--shares", type=float, required=True)
+    p_mfill.add_argument("--price", type=float, required=True)
+    p_mfill.add_argument("--stop", type=float, default=None, help="Initial or updated protective GTC stop price")
+    p_mfill.add_argument("--fee", type=float, default=None, help="Exact realized broker fee in USD (defaults to Zinvest schedule)")
+    p_mfill.add_argument("--sector", default="Technology")
+    p_mfill.add_argument("--setup", default="MANUAL_SWING")
+    p_mfill.add_argument("--reason", default="MANUAL_EXIT")
+    p_mfill.add_argument("--tier", default=None)
 
     p_alpaca = sub.add_parser("test-alpaca", help="Verify Alpaca Market Data API v2 connection, batch latency & earnings feed")
     p_alpaca.add_argument("--full", action="store_true", help="Benchmark full 110-symbol batch snapshot scan")
@@ -489,9 +548,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_svc.add_argument("action", choices=["start", "stop", "restart"], help="Service lifecycle action")
     p_svc.add_argument("--superkill", action="store_true", help="Completely uninstall launchd schedule, processes & wake timers")
 
-    p_fee = sub.add_parser("fee-calc", help="Calculate exact 2026 Futu HK US round-trip friction")
+    p_fee = sub.add_parser("fee-calc", help="Calculate exact US equities round-trip friction")
     p_fee.add_argument("--shares", type=float, required=True)
     p_fee.add_argument("--price", type=float, required=True)
+    p_fee.add_argument("--broker", default=None, choices=["schwab", "manual_zinvest", "alpaca_paper", "futu"])
     p_fee.add_argument("--scale-out", action="store_true")
 
     p_halt = sub.add_parser("halt", help="Engage or release global emergency Kill-Switch")
@@ -547,7 +607,61 @@ def main() -> None:
             pit_csv=args.pit_csv,
             mode=args.mode,
             clock_mode=args.clock_mode,
+            broker_fees=args.broker_fees,
         )
+    elif args.cmd == "auth":
+        ad = SchwabGatewayAdapter(
+            schwab_cfg=cli.settings.runtime_cfg.schwab,
+            trd_env=cli.settings.effective_trd_env,
+            token_file=cli.settings.resolve_schwab_token_path(),
+        )
+        try:
+            if args.redirect_url:
+                tok_info = ad.exchange_authorization_code(args.redirect_url)
+            else:
+                tok_info = ad.run_interactive_oauth(open_browser=not args.no_browser, timeout_sec=args.timeout)
+            rem_h = ad.refresh_token_hours_remaining()
+            print(
+                json.dumps(
+                    {
+                        "status": "AUTHENTICATED",
+                        "token_file": str(cli.settings.resolve_schwab_token_path()),
+                        "account_hash_linked": bool(tok_info.get("account_hash") or ad.account_hash),
+                        "refresh_token_expires_in_hours": rem_h,
+                    },
+                    indent=2,
+                )
+            )
+        finally:
+            ad.close()
+    elif args.cmd == "action-sheet":
+        daemon = TradingDaemon(cli.settings)
+        try:
+            sheet = build_next_open_action_sheet(daemon, tier_key=args.tier, notify=args.notify)
+            print(json.dumps(sheet, indent=2, ensure_ascii=False))
+        finally:
+            if hasattr(daemon.gateway, "close"):
+                daemon.gateway.close()
+    elif args.cmd == "manual-fill":
+        daemon = TradingDaemon(cli.settings)
+        try:
+            res_fill = record_manual_execution_fill(
+                daemon=daemon,
+                symbol=args.symbol,
+                side=OrderSide(args.side.strip().upper()),
+                shares=args.shares,
+                fill_price=args.price,
+                stop_price=args.stop,
+                sector=args.sector,
+                setup=args.setup,
+                exit_reason=args.reason,
+                fee_usd=args.fee,
+                tier_key=args.tier,
+            )
+            print(json.dumps(res_fill, indent=2, ensure_ascii=False))
+        finally:
+            if hasattr(daemon.gateway, "close"):
+                daemon.gateway.close()
     elif args.cmd == "test-alpaca":
         cli.run_test_alpaca(full_universe=args.full)
     elif args.cmd == "refresh-universe":
@@ -584,7 +698,7 @@ def main() -> None:
                 subprocess.run(["launchctl", "kickstart", "-k", f"gui/{uid}/com.zyquant.daemon"], check=False)
                 print(f"Background service {args.action}ed (manual dashboard flag armed).")
     elif args.cmd == "fee-calc":
-        fm = FutuUSFeeModel()
+        fm = build_fee_model_for_provider(args.broker or cli.settings.runtime_cfg.broker_provider)
         print(
             json.dumps(
                 fm.estimate_round_trip(args.shares, args.price, scale_out=args.scale_out),
