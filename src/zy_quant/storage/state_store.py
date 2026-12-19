@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from zy_quant.intel.market_hours import add_trading_days
 from zy_quant.models import OpenPosition, OrderSide, OrderStatus, WatchlistCandidate
 
 
@@ -314,13 +315,20 @@ class StateStore:
         return dict(row) if row else None
 
     def find_order_for_broker_update(
-        self, broker_order_id: str, remark: str = ""
+        self,
+        broker_order_id: str,
+        remark: str = "",
+        symbol: str = "",
+        side: Optional[OrderSide] = None,
+        qty: float = 0.0,
     ) -> Optional[Dict[str, Any]]:
         """
-        Matches an incoming Futu push or poll record against local SQLite orders:
-        1. Primary match by broker_order_id
-        2. Fallback match by remark == client_order_id (handles race where Futu push arrives
-           milliseconds before place_order() returns broker_order_id on main thread!)
+        Matches an incoming push or poll record against local SQLite orders:
+        1. Primary match by `broker_order_id`
+        2. Secondary match by `remark == client_order_id`
+        3. Crash-recovery fallback (for brokers like Schwab whose API does not echo client remarks):
+           matches a unique `PENDING` order (`broker_order_id IS NULL`) of identical `(symbol, side, shares)`
+           created within the last 10 minutes so mid-POST crashes never orphan live orders!
         """
         with self._connect() as conn:
             if broker_order_id:
@@ -335,6 +343,23 @@ class StateStore:
                 ).fetchone()
                 if row:
                     return dict(row)
+            if symbol and side is not None and qty > 0:
+                cutoff = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+                rows = conn.execute(
+                    """
+                    SELECT * FROM orders
+                    WHERE status = 'PENDING'
+                      AND (broker_order_id IS NULL OR broker_order_id = '')
+                      AND UPPER(symbol) = ?
+                      AND side = ?
+                      AND ABS(shares - ?) < 1e-5
+                      AND created_at >= ?
+                    ORDER BY created_at DESC
+                    """,
+                    (symbol.upper(), side.value, qty, cutoff),
+                ).fetchall()
+                if len(rows) == 1:
+                    return dict(rows[0])
         return None
 
     def get_active_orders(
@@ -527,8 +552,8 @@ class StateStore:
 
         for sym, info in broker_holdings.items():
             qty = float(info.get("shares", 0.0))
-            avg_px = float(info.get("avg_price", 0.0))
-            if qty <= 0:
+            avg_px = float(info.get("avg_price") or info.get("cost_price") or info.get("market_price") or 0.0)
+            if qty <= 0 or avg_px <= 0:
                 continue
             if sym not in local:
                 init_stop = round(avg_px * (1.0 - default_stop_pct), 2)
@@ -873,15 +898,19 @@ class StateStore:
         self, tier_key: str, starting_equity_usd: float, as_of_date_et_iso: str
     ) -> float:
         """
-        Returns T+1 settled virtual cash (`cash_usd - same_day_unsettled_sell_proceeds`):
-        Any sale proceeds credited on `d < as_of_date_et_iso` are already T+1 settled;
-        only same-day (`d == as_of_date_et_iso`) sale credits remain unsettled!
+        Returns NYSE T+1 settled virtual cash (`cash_usd - sum(unsettled where settle_date > as_of_date)`):
+        Friday sale proceeds carry `settle_date = Monday` (`add_trading_days(trade_date, 1)`), remaining
+        unsettled across Friday, Saturday, Sunday, and any NYSE holiday until `settle_date <= as_of_date`!
         """
         curr = self.get_virtual_cash(tier_key, starting_equity_usd)
         flag = self.get_flag(f"virtual_cash_{tier_key}") or {}
-        unsettled_map = flag.get("unsettled_by_date") or {}
-        same_day_unsettled = float(unsettled_map.get(as_of_date_et_iso, 0.0) or 0.0)
-        return round(max(0.0, curr - same_day_unsettled), 4)
+        unsettled_map = flag.get("unsettled_by_settle_date") or {}
+        still_unsettled = sum(
+            float(amt or 0.0)
+            for settle_iso, amt in unsettled_map.items()
+            if str(settle_iso) > as_of_date_et_iso
+        )
+        return round(max(0.0, curr - still_unsettled), 4)
 
     def adjust_virtual_cash(
         self,
@@ -892,19 +921,26 @@ class StateStore:
     ) -> float:
         curr = self.get_virtual_cash(tier_key, starting_equity_usd)
         flag = self.get_flag(f"virtual_cash_{tier_key}") or {}
-        raw_map = dict(flag.get("unsettled_by_date") or {})
+        raw_map = {
+            str(k): float(v)
+            for k, v in dict(flag.get("unsettled_by_settle_date") or {}).items()
+        }
         if trade_date_et_iso:
-            # Prune prior settled dates (< trade_date_et_iso) and accumulate same-day SELL proceeds (> 0)
-            raw_map = {k: float(v) for k, v in raw_map.items() if k >= trade_date_et_iso}
+            from datetime import date as _date
+
+            tr_d = _date.fromisoformat(trade_date_et_iso)
+            # Prune already-settled entries (`settle_date <= trade_date`) and record new T+1 settlement date
+            raw_map = {k: v for k, v in raw_map.items() if k > trade_date_et_iso}
             if delta_usd > 0.0:
-                raw_map[trade_date_et_iso] = round(float(raw_map.get(trade_date_et_iso, 0.0)) + delta_usd, 4)
+                settle_iso = add_trading_days(tr_d, 1).isoformat()
+                raw_map[settle_iso] = round(float(raw_map.get(settle_iso, 0.0)) + delta_usd, 4)
         updated = round(curr + delta_usd, 4)
         self.set_flag(
             f"virtual_cash_{tier_key}",
             {
                 "cash_usd": updated,
                 "starting_equity_usd": starting_equity_usd,
-                "unsettled_by_date": raw_map,
+                "unsettled_by_settle_date": raw_map,
             },
         )
         return updated

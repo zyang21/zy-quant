@@ -30,6 +30,16 @@ def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any
     return merged
 
 
+VALID_BROKER_PROVIDERS = ("schwab", "manual_zinvest", "alpaca_paper", "paper_local", "futu")
+
+
+def normalize_broker_provider(raw: str) -> str:
+    val = (raw or "schwab").strip().lower()
+    if val == "zinvest":
+        return "manual_zinvest"
+    return val
+
+
 def resolve_outbound_proxy_url(explicit_proxy: str = "") -> Optional[str]:
     """
     Resolves outbound HTTPS proxy for external broker/market-data APIs (`schwabapi.com`, `alpaca.markets`),
@@ -434,12 +444,13 @@ class AppSettings(BaseModel):
             runtime_raw["account_tier"] = os.environ["ZY_ACCOUNT_TIER"]
 
         runtime_cfg = RuntimeSettingsConfig.model_validate(runtime_raw)
-        prov_norm = (runtime_cfg.broker_provider or "schwab").strip().lower()
+        prov_norm = normalize_broker_provider(runtime_cfg.broker_provider)
+        runtime_cfg.broker_provider = prov_norm
         env_norm = (runtime_cfg.trd_env or "SIMULATE").strip().upper()
-        if prov_norm not in ("schwab", "manual_zinvest", "alpaca_paper", "paper_local", "futu"):
+        if prov_norm not in VALID_BROKER_PROVIDERS:
             raise ValueError(
                 f"Unknown broker_provider '{runtime_cfg.broker_provider}'. "
-                "Expected one of: 'schwab', 'manual_zinvest', 'alpaca_paper', 'paper_local', 'futu'."
+                f"Expected one of: {', '.join(VALID_BROKER_PROVIDERS)}."
             )
         if env_norm == "REAL" and prov_norm in ("alpaca_paper", "paper_local"):
             raise ValueError(

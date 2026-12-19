@@ -191,6 +191,7 @@ class DailySwingPipeline:
                     new_oid = d._place_stop_order(sym, pos.shares, pos.current_stop, oid)
                     stop_ok = bool(getattr(d.gateway, "last_stop_sync_ok", True))
                     if new_oid and stop_ok:
+                        d._record_replaced_stop_oid(pos, oid, new_oid)
                         pos.broker_stop_order_id = new_oid
                         pos.stop_order_type = f"GTC_{daemon_cfg.server_stop_order_type}"
                         d.store.upsert_position(pos)
@@ -202,6 +203,7 @@ class DailySwingPipeline:
                 new_oid = d._place_stop_order(sym, pos.shares, pos.current_stop, existing_ref)
                 stop_ok = bool(getattr(d.gateway, "last_stop_sync_ok", True))
                 if new_oid and stop_ok and (prior_confirmed_terminal or new_oid != oid):
+                    d._record_replaced_stop_oid(pos, oid, new_oid)
                     pos.broker_stop_order_id = new_oid
                     pos.stop_order_type = f"GTC_{daemon_cfg.server_stop_order_type}"
                     d.store.upsert_position(pos)
@@ -215,35 +217,44 @@ class DailySwingPipeline:
         return healed
 
     @staticmethod
-    def _needs_client_stop_watch(pos: OpenPosition, has_acc: bool, trd_env_name: str) -> bool:
+    def _needs_client_stop_watch(
+        pos: OpenPosition,
+        has_acc: bool,
+        trd_env_name: str,
+        supports_paper_gtc_stops: bool = False,
+    ) -> bool:
         """
-        True whenever a position lacks a live broker-hosted GTC STOP on Futu REAL:
-          - `< 1.0 sh` fractional lots (unsupported by Futu US STOP / GTC)
+        True whenever a position lacks a live broker-hosted server-side GTC STOP:
+          - `< 1.0 sh` fractional lots (unsupported by US server-side GTC STOP)
           - Unarmed whole-share positions (`not pos.broker_stop_order_id`)
-          - `SIM-*` / `PAPER-*` synthetic stop IDs (e.g. `PAPER-LOCAL` or Futu `SIMULATE` sub-accounts)
+          - `SIM-*` / `PAPER-*` / `MANUAL-*` non-exchange stop IDs
         """
         if pos.shares < 1.0:
             return True
         oid = str(pos.broker_stop_order_id or "")
-        if not oid or oid.startswith(("SIM-", "PAPER-")):
+        if not oid or oid.startswith(("SIM-", "PAPER-", "MANUAL-")):
             return True
-        return not (has_acc and trd_env_name == "REAL")
+        return not (has_acc and (trd_env_name == "REAL" or supports_paper_gtc_stops))
+
+    def _server_paper_gtc_supported(self) -> bool:
+        return bool(getattr(self.daemon.gateway, "supports_paper_gtc_stops", False))
 
     def execute_fractional_client_stops(self, now_utc: datetime) -> List[str]:
         """
         Executes client-side RTH stop exits for `< 1.0 sh` fractional positions and any unarmed /
-        simulated whole-share positions lacking a live Futu `REAL` server-side `GTC STOP`.
+        simulated whole-share positions lacking a live server-side `GTC STOP`.
         """
         d = self.daemon
         triggered: List[str] = []
         has_acc = d.gateway.has_target_account()
         trd_env_name = getattr(d.gateway, "trd_env_name", "SIMULATE")
+        paper_gtc = self._server_paper_gtc_supported()
         active_tier_key = d.settings.active_tier_key
         tier = d.settings.tiers_cfg.get_active(active_tier_key)
 
         today_et = now_utc.astimezone(ET_TZ).date()
         for sym, pos in list(d.store.get_positions().items()):
-            if not self._needs_client_stop_watch(pos, has_acc, trd_env_name):
+            if not self._needs_client_stop_watch(pos, has_acc, trd_env_name, paper_gtc):
                 continue
             if d.store.get_active_orders(side=OrderSide.SELL, symbol=sym):
                 continue
@@ -372,7 +383,7 @@ class DailySwingPipeline:
             )
             in_flight = len(d.store.get_active_orders())
             needs_watch = any(
-                self._needs_client_stop_watch(p, has_acc, trd_env_now)
+                self._needs_client_stop_watch(p, has_acc, trd_env_now, self._server_paper_gtc_supported())
                 for p in d.store.get_positions().values()
             )
             return {
@@ -433,7 +444,7 @@ class DailySwingPipeline:
             summary["gtc_healed"] = healed
             in_flight = len(d.store.get_active_orders())
             needs_watch = any(
-                self._needs_client_stop_watch(p, has_acc, trd_env_now)
+                self._needs_client_stop_watch(p, has_acc, trd_env_now, self._server_paper_gtc_supported())
                 for p in d.store.get_positions().values()
             )
             summary["next_sleep_minutes"] = _compute_phase_aware_sleep_minutes(now_et, phase, in_flight, needs_watch)
@@ -445,7 +456,7 @@ class DailySwingPipeline:
             summary["exits"] = frac_exits
             in_flight = len(d.store.get_active_orders())
             needs_watch = any(
-                self._needs_client_stop_watch(p, has_acc, trd_env_now)
+                self._needs_client_stop_watch(p, has_acc, trd_env_now, self._server_paper_gtc_supported())
                 for p in d.store.get_positions().values()
             )
             summary["next_sleep_minutes"] = _compute_phase_aware_sleep_minutes(now_et, phase, in_flight, needs_watch)
@@ -802,6 +813,7 @@ class DailySwingPipeline:
                 for o in active_buys
             )
             remote_raw_settled: Optional[float] = None
+            batch_filled_cost_usd = 0.0
             if has_acc and trd_env_name == "REAL":
                 acct = d.gateway.get_account_summary()
                 equity = acct["equity_usd"] if acct["equity_usd"] > 0 else tier.reference_equity_usd
@@ -857,7 +869,7 @@ class DailySwingPipeline:
                 raw_settled_for_gate: Optional[float] = None
                 if acct_mode == "CASH":
                     raw_settled_for_gate = (
-                        remote_raw_settled
+                        max(0.0, remote_raw_settled - batch_filled_cost_usd)
                         if remote_raw_settled is not None
                         else d.store.get_settled_virtual_cash(
                             tier_key, tier.reference_equity_usd, session_date.isoformat()
@@ -915,6 +927,10 @@ class DailySwingPipeline:
                     ):
                         continue
                     pending_buy_syms.add(sym)
+                    ord_after = d.store.get_order(cid)
+                    if ord_after and ord_after.get("status") == OrderStatus.FILLED.value:
+                        # If a push callback already settled `cid` out of `active_buys`, deduct its cost from `remote_raw_settled`!
+                        batch_filled_cost_usd += plan.shares * float(ord_after.get("avg_fill_price") or plan.limit_price) + float(ord_after.get("fee_usd") or 0.0)
                     cash -= plan.shares * plan.limit_price + est_buy_fee
                     entries_placed.append(
                         f"{sym} SUBMITTED x{plan.shares} @ limit ${plan.limit_price:.2f} (oid={b_oid})"

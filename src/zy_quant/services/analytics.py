@@ -28,7 +28,8 @@ class PortfolioAnalyticsService:
     ) -> Dict[str, Any]:
         tier_key = self.settings.active_tier_key
         tier = self.settings.active_tier_profile
-        is_real = self.settings.runtime_cfg.futu.trd_env.upper() == "REAL"
+        is_real = self.settings.effective_trd_env == "REAL"
+        is_manual_broker = self.settings.runtime_cfg.broker_provider == "manual_zinvest"
 
         watchlist_rows = self.store.get_watchlist_scores()
         wl_prices = {w["symbol"]: float(w["price"]) for w in watchlist_rows}
@@ -78,7 +79,11 @@ class PortfolioAnalyticsService:
                 (p.shares < 1.0 and p.stop_order_type == "CLIENT_FRAC_RTH")
                 or (
                     bool(stop_id_str)
-                    and (not is_real or not stop_id_str.startswith(("SIM-", "PAPER-")))
+                    and (
+                        not is_real
+                        or is_manual_broker
+                        or not stop_id_str.startswith(("SIM-", "PAPER-", "MANUAL-"))
+                    )
                 )
             )
 

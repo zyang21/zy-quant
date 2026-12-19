@@ -188,10 +188,12 @@ class AlpacaPaperExecutionAdapter(BrokerExecutionAdapter):
                 sym = str(p.get("symbol") or "").strip().upper()
                 qty = float(p.get("qty") or 0.0)
                 if sym and qty > 1e-6 and str(p.get("side") or "long").lower() == "long":
+                    avg_px = float(p.get("avg_entry_price") or 0.0)
                     out[sym] = {
                         "shares": qty,
-                        "cost_price": float(p.get("avg_entry_price") or 0.0),
-                        "market_price": float(p.get("current_price") or p.get("avg_entry_price") or 0.0),
+                        "avg_price": avg_px,
+                        "cost_price": avg_px,
+                        "market_price": float(p.get("current_price") or avg_px),
                     }
             self.last_position_sync_ok = True
             return out
@@ -264,10 +266,12 @@ class AlpacaPaperExecutionAdapter(BrokerExecutionAdapter):
                 st = str((chk.json() or {}).get("status") or "").lower()
                 if st in target_states:
                     return True
+                if st in ("rejected", "suspended", "stopped") and st not in target_states:
+                    return False
                 if st == "filled" and "canceled" in target_states:
                     return False
             time.sleep(0.15)
-        return True
+        return False
 
     def place_or_update_protective_stop(
         self,
@@ -340,8 +344,10 @@ class AlpacaPaperExecutionAdapter(BrokerExecutionAdapter):
                         if patch_resp.status_code not in (200, 201):
                             self.last_stop_sync_ok = False
                             return None
-                        new_oid = str((patch_resp.json() or {}).get("id") or existing_order_id).strip()
-                        self._wait_order_ready(new_oid, {"new", "accepted", "held"}, max_wait_s=2.0)
+                        new_oid = str((patch_resp.json() or {}).get("id") or "").strip()
+                        if not new_oid or not self._wait_order_ready(new_oid, {"new", "accepted", "held"}, max_wait_s=2.0):
+                            self.last_stop_sync_ok = False
+                            return None
                         self.last_stop_sync_ok = True
                         return new_oid
                     except Exception:

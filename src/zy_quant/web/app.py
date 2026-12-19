@@ -68,6 +68,11 @@ class ControlCenterApplication:
                 and getattr(gw, "trd_env_name", "SIMULATE") == "REAL"
                 and getattr(gw, "token_path", Path("/nonexistent")).exists()
             )
+            or (
+                self.settings.runtime_cfg.broker_provider == "alpaca_paper"
+                and hasattr(gw, "has_credentials")
+                and gw.has_credentials()
+            )
         )
         if should_probe and hasattr(gw, "connect") and gw.connect():
             self.daemon.startup_reconcile()

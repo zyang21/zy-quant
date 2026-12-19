@@ -8,7 +8,13 @@ from zoneinfo import ZoneInfo
 
 from zy_quant.fees import ZinvestUSFeeModel
 from zy_quant.gateway.base import BrokerExecutionAdapter
-from zy_quant.intel.market_hours import ET_TZ, daily_bar_session_date, session_close_time
+from zy_quant.intel.market_hours import (
+    ET_TZ,
+    add_trading_days,
+    count_trading_days_between,
+    daily_bar_session_date,
+    session_close_time,
+)
 from zy_quant.models import (
     BrokerOrderUpdate,
     OpenPosition,
@@ -135,16 +141,24 @@ def build_next_open_action_sheet(
     # Determine latest strictly completed US daily session date (`< today` if market has not closed yet)
     close_t = session_close_time(now_et.date())
     market_already_closed_today = (now_et.hour, now_et.minute) >= (close_t.hour, close_t.minute)
+    fallback_completed_d = now_et.date() if market_already_closed_today else add_trading_days(now_et.date(), -1)
     qqq_bars = daily_bars_map.get("QQQ", [])
     completed_dates = [
         daily_bar_session_date(b.timestamp)
         for b in qqq_bars
         if (daily_bar_session_date(b.timestamp) <= now_et.date() if market_already_closed_today else daily_bar_session_date(b.timestamp) < now_et.date())
     ]
-    completed_as_of: date = completed_dates[-1] if completed_dates else now_et.date()
+    completed_as_of: date = completed_dates[-1] if completed_dates else fallback_completed_d
+    next_open_exec_d: date = add_trading_days(completed_as_of, 1)
 
     def _causal_completed(bars: List[Any]) -> List[Any]:
         return [b for b in bars if daily_bar_session_date(b.timestamp) <= completed_as_of]
+
+    def _earn_countdown_td(sym_k: str, earn_map: Dict[str, Any]) -> Optional[int]:
+        ev = earn_map.get(sym_k)
+        if ev is not None and ev.report_date >= completed_as_of:
+            return count_trading_days_between(completed_as_of, ev.report_date)
+        return None
 
     sliced_map = {s: _causal_completed(blist) for s, blist in daily_bars_map.items()}
     earn_events = daemon.earnings_feed.get_upcoming_events(
@@ -165,17 +179,48 @@ def build_next_open_action_sheet(
         c_bars = sliced_map.get(sym, [])
         if not c_bars:
             continue
+        pos_entry_utc = (
+            pos.entry_time.replace(tzinfo=timezone.utc)
+            if pos.entry_time.tzinfo is None
+            else pos.entry_time.astimezone(timezone.utc)
+        )
+        if pos_entry_utc.astimezone(ET_TZ).date() > completed_as_of:
+            continue
         atr_1d = compute_wilder_atr_series(c_bars, 14)[-1]
         # Work on a detached copy so generating a read-only action sheet never mutates SQLite!
-        pos_copy = pos.model_copy(deep=True) if hasattr(pos, "model_copy") else OpenPosition(**pos.__dict__)
+        pos_copy = OpenPosition(
+            symbol=pos.symbol,
+            sector=pos.sector,
+            shares=pos.shares,
+            initial_shares=pos.initial_shares,
+            entry_price=pos.entry_price,
+            entry_time=pos_entry_utc,
+            initial_stop=pos.initial_stop,
+            current_stop=pos.current_stop,
+            highest_price=pos.highest_price,
+            risk_per_share=pos.risk_per_share,
+            bars_held_15m=pos.bars_held_15m,
+            days_held=pos.days_held,
+            entry_atr_1d=pos.entry_atr_1d,
+            stop_order_type=pos.stop_order_type,
+            earnings_cushion_applied_date=pos.earnings_cushion_applied_date,
+            breakeven_armed=pos.breakeven_armed,
+            scaled_out=pos.scaled_out,
+            broker_stop_order_id=pos.broker_stop_order_id,
+            setup=pos.setup,
+            metadata=dict(pos.metadata),
+        )
         prev_stop = pos_copy.current_stop
+        is_new_day = pos.metadata.get("last_swing_date") != completed_as_of.isoformat()
+        curr_r = round((c_bars[-1].close - pos.entry_price) / max(0.01, pos.risk_per_share), 2)
+        earn_td = _earn_countdown_td(sym, earn_events)
         act = daemon.exit_engine.step_daily_position(
             pos=pos_copy,
             daily_bar=c_bars[-1],
             atr_1d=atr_1d,
             tier=tier,
             upcoming_earnings=earn_events.get(sym),
-            is_new_day=True,
+            is_new_day=is_new_day,
         )
         if act.should_exit and act.shares_to_sell > 0:
             rem_sh = round(max(0.0, pos.shares - act.shares_to_sell), 4)
@@ -186,6 +231,8 @@ def build_next_open_action_sheet(
                     "shares_to_sell": act.shares_to_sell,
                     "remaining_shares": rem_sh,
                     "ref_close_price": round(c_bars[-1].close, 2),
+                    "r_multiple": curr_r,
+                    "earnings_countdown_td": earn_td,
                     "new_gtc_stop_for_remaining": round(pos_copy.current_stop, 2) if rem_sh >= 1.0 else None,
                     "reason": act.reason.value if act.reason else "EXIT",
                     "note": act.note,
@@ -200,6 +247,8 @@ def build_next_open_action_sheet(
                     "old_stop": round(prev_stop, 2),
                     "new_stop": round(pos_copy.current_stop, 2),
                     "last_close": round(c_bars[-1].close, 2),
+                    "r_multiple": curr_r,
+                    "earnings_countdown_td": earn_td,
                 }
             )
 
@@ -240,14 +289,22 @@ def build_next_open_action_sheet(
     )
     equity = v_cash + mkt_val
     avail_cash = v_cash
+    acct_mode = str(getattr(daemon.gateway, "account_mode", "") or daemon.settings.effective_account_mode).upper()
+    sim_raw_settled: Optional[float] = (
+        daemon.store.get_settled_virtual_cash(t_key, tier.reference_equity_usd, next_open_exec_d.isoformat())
+        if acct_mode == "CASH"
+        else None
+    )
     pos_scale = 1.0 if regime.light == RegimeLight.GREEN else daemon.settings.strategy_cfg.regime.yellow_position_scale
 
     buy_tickets: List[Dict[str, Any]] = []
-    sim_pending: set[str] = set()
+    sim_open_positions: Dict[str, OpenPosition] = dict(open_positions)
+    # Advance `as_of_date` by +1 trading day so `compute_max_pairwise_correlation` (`< as_of_date`) includes `completed_as_of`!
+    corr_ref_d = add_trading_days(completed_as_of, 1)
     if regime.light != RegimeLight.RED:
         for item in top_candidates:
             sym = str(item["symbol"]).upper()
-            if sym in open_positions or sym in sim_pending:
+            if sym in sim_open_positions:
                 continue
             sig = pipe.swing_engine.evaluate_entry(
                 symbol=sym,
@@ -275,12 +332,13 @@ def build_next_open_action_sheet(
                 plan=plan,
                 tier=tier,
                 account_equity_usd=equity,
-                open_positions=open_positions,
+                open_positions=sim_open_positions,
                 now=ref_now,
                 daily_bars_map=sliced_map,
-                as_of_date=completed_as_of,
-                extra_pending_symbols=sim_pending,
+                as_of_date=corr_ref_d,
                 enforce_swing_heat=True,
+                raw_settled_cash_usd=sim_raw_settled,
+                account_mode=acct_mode,
             )
             if not gate.allowed:
                 continue
@@ -291,20 +349,38 @@ def build_next_open_action_sheet(
                     "symbol": sym,
                     "sector": plan.sector,
                     "setup": plan.setup.value,
-                    "shares": plan.shares,
+                    "shares": int(math.floor(plan.shares)) if abs(plan.shares - round(plan.shares)) < 1e-6 else plan.shares,
                     "ref_close_price": round(plan.entry_price, 2),
                     "max_limit_price": round(plan.limit_price, 2),
                     "gtc_stop_price": round(plan.initial_stop, 2),
                     "notional_usd": round(plan.notional_usd, 2),
                     "risk_usd": round(plan.total_risk_usd, 2),
+                    "r_multiple": round(plan.expected_reward_r, 2),
                     "expectancy_r": round(plan.expectancy_r, 2),
+                    "earnings_countdown_td": _earn_countdown_td(sym, earn_events),
                 }
             )
-            sim_pending.add(sym)
+            sim_open_positions[sym] = OpenPosition(
+                symbol=sym,
+                sector=plan.sector,
+                shares=plan.shares,
+                initial_shares=plan.shares,
+                entry_price=plan.entry_price,
+                entry_time=ref_now,
+                initial_stop=plan.initial_stop,
+                current_stop=plan.initial_stop,
+                highest_price=plan.entry_price,
+                risk_per_share=plan.risk_per_share,
+                setup=plan.setup.value,
+                metadata={"last_mark_price": plan.entry_price},
+            )
             avail_cash -= plan.notional_usd + est_fee
+            if sim_raw_settled is not None:
+                sim_raw_settled = max(0.0, sim_raw_settled - (plan.shares * plan.limit_price + est_fee))
 
     sheet = {
         "completed_session_date_et": completed_as_of.isoformat(),
+        "next_open_execution_date_et": next_open_exec_d.isoformat(),
         "generated_at_beijing": now_cn.strftime("%Y-%m-%d %H:%M:%S CST"),
         "tier_key": t_key,
         "equity_usd": round(equity, 2),
@@ -317,11 +393,23 @@ def build_next_open_action_sheet(
         "buy_tickets": buy_tickets,
     }
     if notify:
-        daemon.notifier.send(
-            "Next-Open Swing Action Sheet",
-            f"[{completed_as_of.isoformat()}] Regime={regime.light.value} | "
-            f"BUY={len(buy_tickets)}, SELL={len(sell_tickets)}, RATCHET={len(stop_ratchet_tickets)}",
-        )
+        lines = [f"[{completed_as_of.isoformat()} -> {next_open_exec_d.isoformat()}] Regime={regime.light.value}"]
+        for st_t in sell_tickets:
+            lines.append(
+                f"SELL {st_t['symbol']} x{st_t['shares_to_sell']} @ ~${st_t['ref_close_price']:.2f} "
+                f"({st_t['r_multiple']:+.2f}R, {st_t['reason']})"
+            )
+        for rt_t in stop_ratchet_tickets:
+            lines.append(
+                f"RATCHET STOP {rt_t['symbol']} x{rt_t['shares']}: ${rt_t['old_stop']:.2f} -> ${rt_t['new_stop']:.2f} "
+                f"({rt_t['r_multiple']:+.2f}R)"
+            )
+        for bt_t in buy_tickets:
+            lines.append(
+                f"BUY {bt_t['symbol']} x{bt_t['shares']} <= ${bt_t['max_limit_price']:.2f}, "
+                f"GTC Stop=${bt_t['gtc_stop_price']:.2f} (+{bt_t['expectancy_r']:.2f}R)"
+            )
+        daemon.notifier.send("Next-Open Swing Action Sheet", "\n".join(lines))
     return sheet
 
 

@@ -187,6 +187,9 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                     self._tokens = data
                     if not self.account_hash and data.get("account_hash"):
                         self.account_hash = str(data["account_hash"]).strip()
+                    saved_remarks = data.get("order_remarks")
+                    if isinstance(saved_remarks, dict):
+                        self._order_remarks.update({str(k): str(v) for k, v in saved_remarks.items()})
             except Exception as exc:
                 logger.warning("Failed to read Schwab token file %s: %s", self.token_path, exc)
 
@@ -261,6 +264,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                 "refresh_issued_at": ref_now,
                 "refresh_expires_at": ref_now + self.REFRESH_TOKEN_LIFETIME_SEC,
                 "account_hash": self.account_hash,
+                "order_remarks": dict(list(self._order_remarks.items())[-500:]),
                 "updated_at": datetime.fromtimestamp(ref_now, tz=timezone.utc).isoformat(),
             }
             self._save_tokens_to_disk()
@@ -455,6 +459,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                     mark_px = round(mkt_val / qty, 4) if qty > 0 and mkt_val > 0 else avg_px
                     out[sym] = {
                         "shares": qty,
+                        "avg_price": avg_px,
                         "cost_price": avg_px,
                         "market_price": mark_px,
                     }
@@ -531,7 +536,11 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                 return None
             oid = extract_order_id_from_location(resp.headers.get("Location", ""))
             if oid and remark:
-                self._order_remarks[oid] = remark
+                with self._token_lock:
+                    self._order_remarks[oid] = remark
+                    self._tokens["order_remarks"] = dict(list(self._order_remarks.items())[-500:])
+                    if self._tokens.get("access_token"):
+                        self._save_tokens_to_disk()
             return oid
         except Exception as exc:
             logger.error("Schwab place_limit_order error for %s: %s", symbol, exc)
@@ -647,7 +656,11 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                             )
                             self.last_stop_sync_ok = False
                             return None
-                        new_oid = extract_order_id_from_location(put_resp.headers.get("Location", "")) or existing_order_id
+                        new_oid = extract_order_id_from_location(put_resp.headers.get("Location", ""))
+                        if not new_oid:
+                            logger.error("Schwab PUT replace stop returned 201 without Location header for %s", sym)
+                            self.last_stop_sync_ok = False
+                            return None
                         self.last_stop_sync_ok = True
                         return new_oid
                     except Exception as exc:
@@ -704,6 +717,8 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                     f"{self.base_url}/trader/v1/accounts/{acc_h}/orders/{order_id}",
                     headers=headers,
                 )
+                if chk.status_code == 404:
+                    return True
                 if chk.status_code == 200:
                     st = str((chk.json() or {}).get("status") or "").upper()
                     if st in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED", "REPLACED"):
@@ -711,7 +726,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                     if st == "FILLED":
                         return False
                 time.sleep(0.2)
-            return True
+            return False
         except Exception as exc:
             logger.error("Schwab cancel_order error (%s): %s", order_id, exc)
             return False

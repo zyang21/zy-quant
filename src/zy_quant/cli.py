@@ -12,7 +12,7 @@ from typing import Optional
 import uvicorn
 
 from zy_quant.backtest.engine import BacktestEngine
-from zy_quant.config import AppSettings
+from zy_quant.config import VALID_BROKER_PROVIDERS, AppSettings
 from zy_quant.fees import build_fee_model_for_provider
 from zy_quant.gateway.alpaca_adapter import AlpacaMarketDataAdapter
 from zy_quant.gateway.futu_adapter import FutuGatewayAdapter
@@ -505,7 +505,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt.add_argument("--pit-csv", dest="pit_csv", default=None, help="Point-in-Time constituent CSV (symbol,start_date,end_date)")
     p_bt.add_argument("--mode", default=None, choices=["swing_1d", "intraday_15m"], help="Strategy mode override")
     p_bt.add_argument("--clock", dest="clock_mode", default="auto", choices=["auto", "1d", "hybrid_1545", "intraday_15m"], help="Backtest clock mode")
-    p_bt.add_argument("--broker-fees", dest="broker_fees", default=None, choices=["schwab", "manual_zinvest", "alpaca_paper", "futu"], help="Broker fee schedule override")
+    p_bt.add_argument("--broker-fees", dest="broker_fees", default=None, choices=list(VALID_BROKER_PROVIDERS), help="Broker fee schedule override")
     p_bt.add_argument("--json", action="store_true")
 
     p_auth = sub.add_parser("auth", help="Authenticate broker OAuth2 credentials (e.g. `zy-quant auth schwab`)")
@@ -551,7 +551,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fee = sub.add_parser("fee-calc", help="Calculate exact US equities round-trip friction")
     p_fee.add_argument("--shares", type=float, required=True)
     p_fee.add_argument("--price", type=float, required=True)
-    p_fee.add_argument("--broker", default=None, choices=["schwab", "manual_zinvest", "alpaca_paper", "futu"])
+    p_fee.add_argument("--broker", default=None, choices=list(VALID_BROKER_PROVIDERS))
     p_fee.add_argument("--scale-out", action="store_true")
 
     p_halt = sub.add_parser("halt", help="Engage or release global emergency Kill-Switch")

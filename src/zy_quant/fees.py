@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass
 from typing import Dict, Optional, Protocol, runtime_checkable
 
+from zy_quant.config import VALID_BROKER_PROVIDERS, normalize_broker_provider
 from zy_quant.models import OrderSide
 
 
@@ -276,14 +277,14 @@ class FutuUSFeeModel:
 def build_fee_model_for_provider(
     broker_provider: str, default_slippage_bps: float = 1.5
 ) -> FeeModelProtocol:
-    provider = (broker_provider or "schwab").strip().lower()
+    provider = normalize_broker_provider(broker_provider)
     if provider in ("schwab", "alpaca_paper", "paper_local", "alpaca"):
         return SchwabZeroFeeModel(default_slippage_bps=default_slippage_bps)
-    if provider in ("manual_zinvest", "zinvest"):
+    if provider == "manual_zinvest":
         return ZinvestUSFeeModel(default_slippage_bps=default_slippage_bps)
     if provider == "futu":
         return FutuUSFeeModel(default_slippage_bps=default_slippage_bps)
     raise ValueError(
         f"Unsupported broker_provider '{broker_provider}' for fee model. "
-        "Expected one of: 'schwab', 'manual_zinvest', 'alpaca_paper', 'paper_local', 'futu'."
+        f"Expected one of: {', '.join(VALID_BROKER_PROVIDERS)}."
     )

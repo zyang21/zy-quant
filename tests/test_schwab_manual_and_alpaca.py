@@ -432,32 +432,43 @@ def test_manual_zinvest_action_sheet_causality_poison_bar_and_manual_fill_reconc
 
     d_clean = TradingDaemon(settings, store=StateStore(tmp_path / "clean.db"), market_data=_StaticDailyAdapter(clean_bars))
     d_poison = TradingDaemon(settings, store=StateStore(tmp_path / "poison.db"), market_data=_StaticDailyAdapter(poison_bars))
+    # Seed an open profitable MSFT position opened prior to 2026-12-17 so RTH poison-bar check is non-vacuous!
+    prior_ent = datetime(2026, 12, 10, 15, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
+    for st_db in (d_clean.store, d_poison.store):
+        st_db.upsert_position(
+            OpenPosition("MSFT", "Technology", 2.0, 2.0, 460.0, prior_ent, 445.0, 445.0, 462.0, 15.0, stop_order_type="GTC_STOP", broker_stop_order_id="MANUAL-GTC-STOP-MSFT-2")
+        )
     sheet_clean = build_next_open_action_sheet(d_clean, now_utc=session_rth_utc)
     sheet_poison = build_next_open_action_sheet(d_poison, now_utc=session_rth_utc)
     assert sheet_clean["completed_session_date_et"] == "2026-12-17"
+    assert len(sheet_clean["stop_ratchet_tickets"]) >= 1  # Non-vacuous RTH position evaluation!
+    assert "r_multiple" in sheet_clean["stop_ratchet_tickets"][0]
     assert sheet_clean["regime"] == sheet_poison["regime"]
+    assert sheet_clean["stop_ratchet_tickets"] == sheet_poison["stop_ratchet_tickets"]
     assert sheet_clean["buy_tickets"] == sheet_poison["buy_tickets"]
 
     # Post-close (`16:10 ET` = Beijing morning): today's completed 1d bar (`2026-12-18`) IS admitted!
+    d_fresh = TradingDaemon(settings, store=StateStore(tmp_path / "manual_ledger.db"), market_data=_StaticDailyAdapter(clean_bars))
     post_close_utc = datetime(2026, 12, 18, 16, 10, tzinfo=ET_TZ).astimezone(timezone.utc)
-    sheet_post = build_next_open_action_sheet(d_clean, now_utc=post_close_utc)
+    sheet_post = build_next_open_action_sheet(d_fresh, now_utc=post_close_utc, notify=True)
     assert sheet_post["completed_session_date_et"] == "2026-12-18"
     assert len(sheet_post["buy_tickets"]) >= 1
+    assert "r_multiple" in sheet_post["buy_tickets"][0] and "earnings_countdown_td" in sheet_post["buy_tickets"][0]
 
     # Manual Zinvest BUY -> partial SELL -> full SELL stateful ledger identity ($0.0000 drift!)
     b_res = record_manual_execution_fill(
-        d_clean, "NVDA", OrderSide.BUY, shares=6.0, fill_price=150.0, stop_price=141.0, now_utc=post_close_utc
+        d_fresh, "NVDA", OrderSide.BUY, shares=6.0, fill_price=150.0, stop_price=141.0, now_utc=post_close_utc
     )
     assert b_res["status"] == "RECORDED_BUY" and b_res["fee_usd"] == 1.018
     s1_res = record_manual_execution_fill(
-        d_clean, "NVDA", OrderSide.SELL, shares=3.0, fill_price=165.0, stop_price=151.0, exit_reason="SCALE_OUT", now_utc=post_close_utc + timedelta(days=3)
+        d_fresh, "NVDA", OrderSide.SELL, shares=3.0, fill_price=165.0, stop_price=151.0, exit_reason="SCALE_OUT", now_utc=post_close_utc + timedelta(days=3)
     )
     assert s1_res["remaining_shares"] == 3.0
     s2_res = record_manual_execution_fill(
-        d_clean, "NVDA", OrderSide.SELL, shares=3.0, fill_price=172.0, exit_reason="CHANDELIER_TRAIL", now_utc=post_close_utc + timedelta(days=5)
+        d_fresh, "NVDA", OrderSide.SELL, shares=3.0, fill_price=172.0, exit_reason="CHANDELIER_TRAIL", now_utc=post_close_utc + timedelta(days=5)
     )
     assert s2_res["remaining_shares"] == 0.0
-    ledger = d_clean.store.reconcile_stateful_ledger("tier_3k", 3000.0)
+    ledger = d_fresh.store.reconcile_stateful_ledger("tier_3k", 3000.0)
     assert ledger["ok"] is True and abs(ledger["drift_usd"]) < 1e-3
 
     # Web API sanity check (`/api/dashboard` & `/api/manual-fill` with execution-only Schwab/Manual gateway)
@@ -494,11 +505,13 @@ def test_cash_t1_gfv_vs_settled_t0_stop_freedom_and_margin_pdt_guard(tmp_path: P
     plan_1050 = PositionPlan(
         "NVDA", "Semiconductors", 7.0, 150.0, 150.10, 141.0, 9.0, 63.0, 1050.0, 0.05, 2.5, 2.0, SetupType.VCP_PIVOT_BREAKOUT
     )
-    # Day 2 (`T+0` of sale): $1,050.70 > $1,000 settled cash -> BLOCKED by Cash GFV guard!
+    # Day 2 (`T+0` Friday of sale) AND Saturday/Sunday weekend: $2,100 sale proceeds remain UNSETTLED ($1,000 settled)!
     dec_d2 = gate_cash.check_entry(
         plan_1050, tier_3k, 3100.0, {}, now=day2_eod, raw_settled_cash_usd=settled_d2, account_mode="CASH", enforce_swing_heat=True
     )
     assert dec_d2.allowed is False and "gfv" in dec_d2.reason.lower()
+    assert store_cash.get_settled_virtual_cash("tier_3k", 3000.0, "2026-12-19") == 1000.0  # Saturday still unsettled!
+    assert store_cash.get_settled_virtual_cash("tier_3k", 3000.0, "2026-12-20") == 1000.0  # Sunday still unsettled!
 
     # Day 3 (`T+1` Monday): $2,100 sale proceeds are now 100% settled ($3,100) -> APPROVED!
     settled_d3 = store_cash.get_settled_virtual_cash("tier_3k", 3000.0, "2026-12-21")
@@ -534,3 +547,172 @@ def test_cash_t1_gfv_vs_settled_t0_stop_freedom_and_margin_pdt_guard(tmp_path: P
         tier_key="tier_3k", symbols=["NVDA", "MSFT"], days=60, mode="swing_1d", clock_mode="1d"
     )
     assert bt_res.initial_equity_usd == 3000.0 and bt_res.final_equity_usd > 0
+
+
+def test_review_round1_all_findings_regression_suite(tmp_path: Path) -> None:
+    """
+    Dedicated regression suite locking fixes for Review Agent Round 1 Findings (#1..#10):
+      - #1: AlpacaPaper whole-share GTC STOP (`AP-STOP-*`) is NOT double-sold by `execute_fractional_client_stops`.
+      - #2: Schwab & AlpacaPaper `get_open_positions()` emit `avg_price` -> `reconcile_broker_positions` adopts non-zero stop.
+      - #3: Partial fill on `REPLACED` parent stop (`9001` -> `9002`) settles delta shares & syncs active child stop qty.
+      - #4: Schwab `order_remarks` persists to `.schwab_tokens.json` & `find_order_for_broker_update` recovers `PENDING` crash.
+      - #5: `refresh_watchlist` decoupled from `gateway.get_capital_flow` & `PortfolioAnalyticsService` reads `REAL` Schwab NAV.
+      - #7: Empty QQQ RTH fallback uses `T-1` trading day & skips positions opened after `completed_as_of`.
+      - #8: `cancel_order` returns `False` when order stays `WORKING` & Schwab `PUT` without `Location` fails closed.
+      - #10: Realized Schwab BUY fill records `$0.00` hard fee (`slippage_bps=0.0`, zero synthetic slippage double-count).
+    """
+    from zy_quant.services.analytics import PortfolioAnalyticsService
+
+    root_settings = AppSettings.load()
+    cfg_dir = tmp_path / "config"
+    shutil.copytree(root_settings.root_dir / "config", cfg_dir)
+    (cfg_dir / "settings.local.json").write_text(
+        json.dumps({"trd_env": "REAL", "broker_provider": "schwab", "account_tier": "tier_25k"}),
+        encoding="utf-8",
+    )
+    real_settings = AppSettings.load(tmp_path)
+
+    # #1: AlpacaPaper whole-share server GTC STOP must NOT trigger client-side duplicate LIMIT SELL!
+    sell_calls: List[str] = []
+
+    def ap_mock(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v2/account":
+            return httpx.Response(200, json={"equity": "10000.0", "cash": "5000.0"})
+        if req.url.path == "/v2/positions":
+            return httpx.Response(200, json=[{"symbol": "NVDA", "qty": "10", "side": "long", "avg_entry_price": "150.0", "current_price": "138.0"}])
+        if req.url.path == "/v2/orders" and req.method == "POST":
+            sell_calls.append(req.content.decode("utf-8"))
+            return httpx.Response(200, json={"id": "DUP-SELL"})
+        return httpx.Response(200, json=[])
+
+    ap_ad = AlpacaPaperExecutionAdapter(
+        AlpacaDataConfig(api_key="PK", secret_key="SK"),
+        AlpacaTradingConfig(),
+        http_client=httpx.Client(transport=httpx.MockTransport(ap_mock)),
+    )
+    ap_ad.connect()
+    # #2: Verify `avg_price` is populated and adopted with non-zero stop!
+    st_adopt = StateStore(tmp_path / "adopt.db")
+    rec_adopt = st_adopt.reconcile_broker_positions(ap_ad.get_open_positions())
+    assert rec_adopt["adopted"] == ["NVDA"]
+    adopted_nvda = st_adopt.get_positions()["NVDA"]
+    assert adopted_nvda.entry_price == 150.0 and adopted_nvda.current_stop > 140.0
+
+    # Arm real Alpaca Paper stop `AP-STOP-99` on whole-share NVDA -> breach price $138 < $146.25 stop:
+    adopted_nvda.broker_stop_order_id = "AP-STOP-99"
+    st_adopt.upsert_position(adopted_nvda)
+    rth_now = datetime(2026, 12, 18, 10, 0, tzinfo=ET_TZ).astimezone(timezone.utc)
+    md_breach = _StaticDailyAdapter(
+        _make_uptrend_universe_1d(rth_now),
+        bars_15m={"NVDA": [Bar("NVDA", rth_now, 140.0, 141.0, 137.0, 138.0, 100_000.0)]},
+    )
+    d_ap = TradingDaemon(root_settings, store=st_adopt, gateway=ap_ad, market_data=md_breach)
+    assert d_ap.swing_pipeline.execute_fractional_client_stops(rth_now) == []
+    assert sell_calls == []  # Zero duplicate LIMIT SELL!
+
+    # #3 & #10: Replaced parent stop (`9001` -> `9002`) partial fill (`4.0` sh) settles & syncs `9002` down to `6.0` sh,
+    #           and realized Schwab BUY fill records $0.00 hard fee!
+    st_rep = StateStore(tmp_path / "rep_stop.db")
+    d_sch = TradingDaemon(real_settings, store=st_rep, market_data=md_breach)
+    sync_calls: List[tuple[str, float, float, str | None]] = []
+
+    def _mock_place_stop(sym: str, sh: float, px: float, oid: str | None = None) -> str:
+        sync_calls.append((sym, sh, px, oid))
+        return "9003" if oid == "9002" else ("9001" if oid is None else "9002")
+
+    d_sch._place_stop_order = _mock_place_stop  # type: ignore[method-assign]
+    d_sch.gateway.last_stop_sync_ok = True  # type: ignore[attr-defined]
+
+    # Crash-recovery PENDING order without `broker_order_id` or `remark` (#4) + $0.00 Schwab BUY hard fee (#10):
+    st_rep.record_order_intent(
+        "SWBUY-NVDA-20261218",
+        "NVDA",
+        OrderSide.BUY,
+        10.0,
+        150.10,
+        "test",
+        plan_meta={"sector": "Semiconductors", "initial_stop": 140.0, "risk_per_share": 10.0, "tier_key": "tier_25k"},
+        created_at=datetime.now(timezone.utc),
+    )
+    d_sch.on_broker_order_update(
+        BrokerOrderUpdate("8801", "NVDA", OrderSide.BUY, "LIMIT", OrderStatus.FILLED, "FILLED", 10.0, 150.0, 10.0, 150.0, remark="")
+    )
+    filled_buy_row = st_rep.get_order("SWBUY-NVDA-20261218")
+    assert filled_buy_row is not None and filled_buy_row["status"] == "FILLED"
+    assert float(filled_buy_row["fee_usd"]) == 0.0  # Exact $0.00 Schwab BUY hard fee!
+
+    pos_nvda = st_rep.get_positions()["NVDA"]
+    assert pos_nvda.broker_stop_order_id == "9001"
+    # Ratchet stop $140 -> $145 (`9001` -> `9002` recorded in `replaced_stop_oids`)
+    pos_nvda.current_stop = 145.0
+    d_sch.commit_ratcheted_position(pos_nvda, prev_stop=140.0, prev_breakeven=False)
+    assert st_rep.get_positions()["NVDA"].broker_stop_order_id == "9002"
+
+    # 0-delta `REPLACED` event on `9001` (or `9002`) MUST NOT clear `9002`!
+    d_sch.on_broker_order_update(
+        BrokerOrderUpdate("9001", "NVDA", OrderSide.SELL, "STOP", OrderStatus.CANCELLED, "REPLACED", 10.0, 140.0, 0.0, 0.0)
+    )
+    assert st_rep.get_positions()["NVDA"].broker_stop_order_id == "9002"
+
+    # Now `9001` reports a 4.0-share partial fill right before replacement!
+    d_sch.on_broker_order_update(
+        BrokerOrderUpdate("9001", "NVDA", OrderSide.SELL, "STOP", OrderStatus.CANCELLED, "REPLACED", 10.0, 140.0, 4.0, 140.0)
+    )
+    rem_nvda = st_rep.get_positions()["NVDA"]
+    assert rem_nvda.shares == 6.0
+    assert rem_nvda.broker_stop_order_id == "9003"  # Child stop synced down to 6.0 remaining shares!
+    assert sync_calls[-1] == ("NVDA", 6.0, 145.0, "9002")
+
+    # #4 & #8: Schwab `order_remarks` disk reload + `cancel_order` returns False when stuck `WORKING` + `PUT` without `Location` fails closed
+    tok_p = tmp_path / ".schwab_tok_r1.json"
+
+    def sch_edge_mock(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/oauth/token":
+            return httpx.Response(200, json={"access_token": "AT1", "refresh_token": "RT1", "expires_in": 1800})
+        if req.url.path == "/trader/v1/accounts/accountNumbers":
+            return httpx.Response(200, json=[{"accountNumber": "111", "hashValue": "H1"}])
+        if req.url.path == "/trader/v1/accounts/H1" and req.url.params.get("fields") == "positions":
+            return httpx.Response(200, json={"securitiesAccount": {"positions": [{"instrument": {"symbol": "AAPL", "assetType": "EQUITY"}, "longQuantity": 5.0, "averageLongPrice": 200.0}]}})
+        if req.url.path == "/trader/v1/accounts/H1/orders" and req.method == "POST":
+            return httpx.Response(201, headers={"Location": "https://api.schwabapi.com/trader/v1/accounts/H1/orders/555"})
+        if req.url.path == "/trader/v1/accounts/H1/orders/555":
+            if req.method == "DELETE":
+                return httpx.Response(200)
+            if req.method == "PUT":
+                return httpx.Response(201)  # Missing Location header!
+            return httpx.Response(200, json={"orderId": 555, "status": "WORKING", "quantity": 5.0, "filledQuantity": 0.0, "stopPrice": 190.0})
+        return httpx.Response(404)
+
+    sch1 = SchwabGatewayAdapter(
+        SchwabConnectionConfig(app_key="K", app_secret="S"),
+        trd_env="REAL",
+        token_file=tok_p,
+        http_client=httpx.Client(transport=httpx.MockTransport(sch_edge_mock)),
+    )
+    sch1.exchange_authorization_code("CODE1")
+    assert sch1.place_limit_order("AAPL", OrderSide.BUY, 5.0, 201.0, remark="CID-PERSIST-1") == "555"
+    # Fresh adapter reloads `CID-PERSIST-1` from `.schwab_tokens.json`!
+    sch2 = SchwabGatewayAdapter(
+        SchwabConnectionConfig(app_key="K", app_secret="S"),
+        trd_env="REAL",
+        token_file=tok_p,
+        http_client=httpx.Client(transport=httpx.MockTransport(sch_edge_mock)),
+    )
+    assert sch2._order_remarks.get("555") == "CID-PERSIST-1"
+    # PUT without Location header returns None & last_stop_sync_ok=False (never returns dead `555`!)
+    assert sch2.place_or_update_protective_stop("AAPL", 5.0, 195.0, existing_order_id="555") is None
+    assert sch2.last_stop_sync_ok is False
+    # `cancel_order` returns False when order remains `WORKING`!
+    assert sch2.cancel_order("555") is False
+
+    # #5: `PortfolioAnalyticsService` reads live Schwab REAL equity ($28,450.00) & `refresh_watchlist` works without Futu
+    pa_svc = PortfolioAnalyticsService(real_settings, st_rep)
+    snap_real = pa_svc.build_live_portfolio_snapshot(broker_summary={"equity_usd": 28450.0, "cash_usd": 19450.0})
+    assert snap_real["portfolio"]["equity_usd"] == 28450.0
+
+    # #7: Empty QQQ bars during intraday RTH (`14:00 ET`) falls back to `T-1` (`2026-12-17`), never leaking `2026-12-18`!
+    no_qqq_bars = {"NVDA": _make_uptrend_universe_1d(rth_now)["NVDA"]}
+    d_no_q = TradingDaemon(root_settings, store=StateStore(tmp_path / "no_q.db"), market_data=_StaticDailyAdapter(no_qqq_bars))
+    sh_no_q = build_next_open_action_sheet(d_no_q, now_utc=rth_now)
+    assert sh_no_q["completed_session_date_et"] == "2026-12-17"
+

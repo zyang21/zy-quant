@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from zy_quant.config import AppSettings
+from zy_quant.config import VALID_BROKER_PROVIDERS, AppSettings, normalize_broker_provider
 from zy_quant.gateway.alpaca_paper_adapter import AlpacaPaperExecutionAdapter
 from zy_quant.gateway.base import BrokerExecutionAdapter
 from zy_quant.gateway.futu_adapter import FutuGatewayAdapter
@@ -28,7 +28,7 @@ class PaperLocalExecutionAdapter(ManualZinvestAdapter):
 
 
 def create_broker_gateway(settings: AppSettings) -> BrokerExecutionAdapter:
-    prov = (settings.runtime_cfg.broker_provider or "schwab").strip().lower()
+    prov = normalize_broker_provider(settings.runtime_cfg.broker_provider)
     trd_env = settings.effective_trd_env
     acct_mode = settings.effective_account_mode
 
@@ -38,7 +38,7 @@ def create_broker_gateway(settings: AppSettings) -> BrokerExecutionAdapter:
             trd_env=trd_env,
             token_file=settings.resolve_schwab_token_path(),
         )
-    if prov in ("manual_zinvest", "zinvest"):
+    if prov == "manual_zinvest":
         return ManualZinvestAdapter(trd_env=trd_env, account_mode=acct_mode)
     if prov == "alpaca_paper":
         return AlpacaPaperExecutionAdapter(
@@ -54,4 +54,4 @@ def create_broker_gateway(settings: AppSettings) -> BrokerExecutionAdapter:
             futu_cfg=futu_cfg,
             allow_synthetic_fallback=settings.runtime_cfg.allow_synthetic_fallback,
         )
-    raise ValueError(f"Unsupported broker_provider '{prov}'.")
+    raise ValueError(f"Unsupported broker_provider '{prov}'. Expected one of: {', '.join(VALID_BROKER_PROVIDERS)}.")
