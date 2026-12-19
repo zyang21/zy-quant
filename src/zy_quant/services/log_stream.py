@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from collections import deque
 from datetime import datetime, timezone
@@ -21,7 +22,7 @@ class RingBufferLogHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            msg = record.getMessage()
+            msg = re.sub(r"(/trader/v1/accounts/)[^/?\s'\"]+", r"\1***", record.getMessage())
             ts = datetime.fromtimestamp(record.created, tz=timezone.utc).strftime(
                 "%Y-%m-%d %H:%M:%S"
             )

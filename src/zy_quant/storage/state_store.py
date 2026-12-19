@@ -874,13 +874,13 @@ class StateStore:
         return [dict(r) for r in rows]
 
     def list_closed_episodes_since(self, since_iso: str) -> List[Dict[str, Any]]:
-        """Groups closed trades by `(symbol, entry_time)` for rolling 5-day PDT round-trip counting."""
+        """Groups closed trades by `(symbol, entry_time)` using `MIN(exit_time)` so T+0 partial scale-outs count toward FINRA PDT."""
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT symbol,
                        entry_time,
-                       MAX(exit_time) AS exit_time
+                       MIN(exit_time) AS exit_time
                 FROM closed_trades
                 WHERE exit_time >= ?
                 GROUP BY symbol, entry_time

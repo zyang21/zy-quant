@@ -929,5 +929,27 @@ def test_review_round3_stop_crash_filter_patch_fill_race_readonly_sheet_and_sett
     for bt in sh_sz["buy_tickets"]:
         assert bt["notional_usd"] <= 1200.0
 
+    # Round 4 locks: Schwab HTTP error log redacts `account_hash` & T+0 partial scale-out + T+2 runner counts toward PDT!
+    def sch_500_mock(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="upstream error", request=req)
+
+    sch_err = SchwabGatewayAdapter(
+        SchwabConnectionConfig(app_key="K", app_secret="S", account_hash="SECRET_HASH_999"),
+        trd_env="REAL",
+        http_client=httpx.Client(transport=httpx.MockTransport(sch_500_mock)),
+    )
+    sch_err._tokens = {"access_token": "AT", "access_expires_at": now_r3.timestamp() + 1800, "refresh_expires_at": now_r3.timestamp() + 86400}
+    assert "SECRET_HASH_999" not in sch_err._sanitize_err("500 error for https://api.schwabapi.com/trader/v1/accounts/SECRET_HASH_999/orders")
+
+    st_pdt_scale = StateStore(tmp_path / "pdt_scale.db")
+    en_fri = datetime(2026, 12, 18, 10, 0, tzinfo=ET_TZ).astimezone(timezone.utc).isoformat()
+    ex_fri_t0 = datetime(2026, 12, 18, 14, 0, tzinfo=ET_TZ).astimezone(timezone.utc).isoformat()
+    ex_tue_t2 = datetime(2026, 12, 22, 15, 0, tzinfo=ET_TZ).astimezone(timezone.utc).isoformat()
+    st_pdt_scale.record_closed_trade("NVDA", "ORB_30M", 3.0, 150.0, 155.0, 0.05, 5.0, "SCALE_OUT_2R", en_fri, exit_time=ex_fri_t0)
+    st_pdt_scale.record_closed_trade("NVDA", "ORB_30M", 3.0, 150.0, 160.0, 0.05, 5.0, "CHANDELIER_TRAIL", en_fri, exit_time=ex_tue_t2)
+    gate_scale = MandateRiskGate(st_pdt_scale, settings.strategy_cfg.daemon)
+    assert gate_scale.count_rolling_5td_day_trades(datetime(2026, 12, 22, 15, 30, tzinfo=ET_TZ).astimezone(timezone.utc)) == 1
+
+
 
 

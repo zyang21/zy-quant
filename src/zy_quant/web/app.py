@@ -184,7 +184,9 @@ class ControlCenterApplication:
         broker_changed = (
             new_cfg.broker_provider != old_cfg.broker_provider
             or new_env != old_env
+            or new_cfg.account_mode != old_cfg.account_mode
             or new_cfg.schwab.model_dump() != old_cfg.schwab.model_dump()
+            or new_cfg.alpaca.model_dump() != old_cfg.alpaca.model_dump()
             or new_cfg.alpaca_trading.model_dump() != old_cfg.alpaca_trading.model_dump()
             or new_cfg.futu.model_dump() != old_cfg.futu.model_dump()
         )

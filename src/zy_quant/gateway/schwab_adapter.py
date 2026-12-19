@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -205,6 +206,12 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
     def _basic_auth_header(self) -> str:
         raw = f"{self.app_key}:{self.app_secret}".encode("utf-8")
         return "Basic " + base64.b64encode(raw).decode("ascii")
+
+    def _sanitize_err(self, exc: object) -> str:
+        msg = str(exc)
+        if self.account_hash:
+            msg = msg.replace(self.account_hash, "***")
+        return re.sub(r"(/trader/v1/accounts/)[^/?\s'\"]+", r"\1***", msg)
 
     def build_authorization_url(self) -> str:
         params = urlencode(
@@ -429,7 +436,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                 "fund_assets_usd": 0.0,
             }
         except Exception as exc:
-            logger.error("Schwab get_account_summary failed: %s", exc)
+            logger.error("Schwab get_account_summary failed: %s", self._sanitize_err(exc))
             return {"equity_usd": 0.0, "cash_usd": 0.0, "settled_cash_usd": 0.0, "fund_assets_usd": 0.0}
 
     def get_open_positions(self) -> Dict[str, Dict[str, float]]:
@@ -466,7 +473,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
             self.last_position_sync_ok = True
             return out
         except Exception as exc:
-            logger.error("Schwab get_open_positions failed: %s", exc)
+            logger.error("Schwab get_open_positions failed: %s", self._sanitize_err(exc))
             self.last_position_sync_ok = False
             return {}
 
@@ -496,7 +503,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
             self.last_order_sync_ok = True
             return updates
         except Exception as exc:
-            logger.error("Schwab sync_open_orders failed: %s", exc)
+            logger.error("Schwab sync_open_orders failed: %s", self._sanitize_err(exc))
             self.last_order_sync_ok = False
             return []
 
@@ -543,7 +550,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                         self._save_tokens_to_disk()
             return oid
         except Exception as exc:
-            logger.error("Schwab place_limit_order error for %s: %s", symbol, exc)
+            logger.error("Schwab place_limit_order error for %s: %s", symbol, self._sanitize_err(exc))
             return None
 
     @staticmethod
@@ -620,7 +627,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                     headers=headers,
                 )
             except Exception as exc:
-                logger.error("Schwab existing stop inspect failed (%s): %s", existing_order_id, exc)
+                logger.error("Schwab existing stop inspect failed (%s): %s", existing_order_id, self._sanitize_err(exc))
                 self.last_stop_sync_ok = False
                 return None
 
@@ -664,7 +671,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                         self.last_stop_sync_ok = True
                         return new_oid
                     except Exception as exc:
-                        logger.error("Schwab PUT replace stop exception (%s): %s", existing_order_id, exc)
+                        logger.error("Schwab PUT replace stop exception (%s): %s", existing_order_id, self._sanitize_err(exc))
                         self.last_stop_sync_ok = False
                         return None
                 elif raw_st not in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED", "REPLACED"):
@@ -690,7 +697,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
             self.last_stop_sync_ok = bool(oid)
             return oid
         except Exception as exc:
-            logger.error("Schwab POST GTC STOP exception for %s: %s", sym, exc)
+            logger.error("Schwab POST GTC STOP exception for %s: %s", sym, self._sanitize_err(exc))
             self.last_stop_sync_ok = False
             return None
 
@@ -728,7 +735,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                 time.sleep(0.2)
             return False
         except Exception as exc:
-            logger.error("Schwab cancel_order error (%s): %s", order_id, exc)
+            logger.error("Schwab cancel_order error (%s): %s", order_id, self._sanitize_err(exc))
             return False
 
     def get_broker_status(self) -> Dict[str, Any]:

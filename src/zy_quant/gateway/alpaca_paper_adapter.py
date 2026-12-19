@@ -357,7 +357,7 @@ class AlpacaPaperExecutionAdapter(BrokerExecutionAdapter):
                         new_oid = str((patch_resp.json() or {}).get("id") or "").strip()
                         if not new_oid or not self._wait_order_ready(
                             new_oid,
-                            {"new", "accepted", "held", "pending_new", "accepted_for_bidding"},
+                            {"new", "accepted", "held", "accepted_for_bidding"},
                             max_wait_s=2.0,
                         ):
                             self.last_stop_sync_ok = False
