@@ -190,29 +190,35 @@ class DailySwingPipeline:
                 ):
                     new_oid = d._place_stop_order(sym, pos.shares, pos.current_stop, oid)
                     stop_ok = bool(getattr(d.gateway, "last_stop_sync_ok", True))
-                    if new_oid and stop_ok:
-                        d._record_replaced_stop_oid(pos, oid, new_oid)
-                        pos.broker_stop_order_id = new_oid
-                        pos.stop_order_type = f"GTC_{daemon_cfg.server_stop_order_type}"
-                        d.store.upsert_position(pos)
-                        healed.append(f"{sym}: synced GTC stop -> {expected_whole_qty:.0f} sh @ ${pos.current_stop:.2f}")
+                    with d._order_lock:
+                        after_h = d.store.get_positions().get(sym)
+                        if after_h is not None and abs(after_h.shares - pos.shares) < 1e-5 and new_oid and stop_ok:
+                            d._record_replaced_stop_oid(after_h, oid, new_oid)
+                            after_h.broker_stop_order_id = new_oid
+                            after_h.stop_order_type = f"GTC_{daemon_cfg.server_stop_order_type}"
+                            d.store.upsert_position(after_h)
+                            healed.append(f"{sym}: synced GTC stop -> {expected_whole_qty:.0f} sh @ ${after_h.current_stop:.2f}")
                     continue
 
             if needs_rearm:
                 existing_ref = None if prior_confirmed_terminal else oid
                 new_oid = d._place_stop_order(sym, pos.shares, pos.current_stop, existing_ref)
                 stop_ok = bool(getattr(d.gateway, "last_stop_sync_ok", True))
-                if new_oid and stop_ok and (prior_confirmed_terminal or new_oid != oid):
-                    d._record_replaced_stop_oid(pos, oid, new_oid)
-                    pos.broker_stop_order_id = new_oid
-                    pos.stop_order_type = f"GTC_{daemon_cfg.server_stop_order_type}"
-                    d.store.upsert_position(pos)
-                    healed.append(
-                        f"{sym}: re-armed server-side GTC stop ({expected_whole_qty:.0f} sh @ ${pos.current_stop:.2f}, oid={new_oid})"
-                    )
-                elif prior_confirmed_terminal and pos.broker_stop_order_id is not None and not stop_ok:
-                    pos.broker_stop_order_id = None
-                    d.store.upsert_position(pos)
+                with d._order_lock:
+                    after_r = d.store.get_positions().get(sym)
+                    if after_r is None or abs(after_r.shares - pos.shares) > 1e-5:
+                        continue
+                    if new_oid and stop_ok and (prior_confirmed_terminal or new_oid != oid):
+                        d._record_replaced_stop_oid(after_r, oid, new_oid)
+                        after_r.broker_stop_order_id = new_oid
+                        after_r.stop_order_type = f"GTC_{daemon_cfg.server_stop_order_type}"
+                        d.store.upsert_position(after_r)
+                        healed.append(
+                            f"{sym}: re-armed server-side GTC stop ({expected_whole_qty:.0f} sh @ ${after_r.current_stop:.2f}, oid={new_oid})"
+                        )
+                    elif prior_confirmed_terminal and after_r.broker_stop_order_id is not None and not stop_ok:
+                        after_r.broker_stop_order_id = None
+                        d.store.upsert_position(after_r)
 
         return healed
 

@@ -76,7 +76,9 @@ class QuantCLI:
             finally:
                 if hasattr(gw, "close"):
                     gw.close()
-        snap = portfolio_svc.build_live_portfolio_snapshot(broker_summary=broker_sum)
+        snap = portfolio_svc.build_live_portfolio_snapshot(
+            broker_summary=broker_sum, trd_env_override=eff_env
+        )
         session = get_us_market_session()
         regime = store.get_flag("latest_regime") or {}
         halt = store.get_halt_state()

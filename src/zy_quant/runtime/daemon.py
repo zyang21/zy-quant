@@ -515,7 +515,13 @@ class TradingDaemon:
                                 self._record_replaced_stop_oid(after_buy_p, prev_st_buy, new_buy_st)
                                 after_buy_p.broker_stop_order_id = new_buy_st
                             else:
-                                after_buy_p.broker_stop_order_id = new_buy_st
+                                # Preserve existing live server-side stop (`prev_st_buy`) if Print #2 modify transiently failed;
+                                # only clear a `< 1.0 sh` `SIM-*` placeholder once shares cross `>= 1.0`.
+                                after_buy_p.broker_stop_order_id = (
+                                    None
+                                    if (prev_st_buy and prev_st_buy.startswith("SIM-") and after_buy_p.shares >= 1.0)
+                                    else prev_st_buy
+                                )
                             self.store.upsert_position(after_buy_p)
                             pos = after_buy_p
                     self._sync_sim_virtual_cash(-(delta_notional + delta_fee), tier_hint)
@@ -744,12 +750,20 @@ class TradingDaemon:
             with self._order_lock:
                 rem_p = self.store.get_positions().get(sym)
                 if rem_p is not None and rem_p.shares > 1e-5:
+                    prev_rem_oid = rem_p.broker_stop_order_id
                     restored_oid = self._place_stop_order(
-                        sym, rem_p.shares, rem_p.current_stop, rem_p.broker_stop_order_id
+                        sym, rem_p.shares, rem_p.current_stop, prev_rem_oid
                     )
-                    if restored_oid and getattr(self.gateway, "last_stop_sync_ok", True):
-                        rem_p.broker_stop_order_id = restored_oid
-                        self.store.upsert_position(rem_p)
+                    after_rem = self.store.get_positions().get(sym)
+                    if (
+                        after_rem is not None
+                        and abs(after_rem.shares - rem_p.shares) < 1e-5
+                        and restored_oid
+                        and getattr(self.gateway, "last_stop_sync_ok", True)
+                    ):
+                        self._record_replaced_stop_oid(after_rem, prev_rem_oid, restored_oid)
+                        after_rem.broker_stop_order_id = restored_oid
+                        self.store.upsert_position(after_rem)
         return False
 
     def commit_ratcheted_position(

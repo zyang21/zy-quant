@@ -1036,6 +1036,44 @@ def test_review_round5_sync_stop_fill_no_resurrect_and_external_schwab_token_rel
     assert saved_disk["refresh_token"] == "RT_WEEK2_FRESH"
     assert saved_disk["order_remarks"]["7771"] == "CID-KEEP-WEEK2"
 
+    # Round 6 lock: Multi-print BUY partial fill where Print #2 stop modify fails transiently MUST preserve Print #1 live stop `"9001"`!
+    st_mp = StateStore(tmp_path / "multiprint_buy.db")
+    d_mp = TradingDaemon(settings, store=st_mp, market_data=_StaticDailyAdapter(_make_uptrend_universe_1d(now_r5)))
+    st_mp.record_order_intent(
+        "SWBUY-NVDA-MP",
+        "NVDA",
+        OrderSide.BUY,
+        10.0,
+        150.0,
+        "multiprint",
+        plan_meta={"sector": "Semiconductors", "initial_stop": 140.0, "risk_per_share": 10.0},
+        created_at=now_r5,
+    )
+    stop_attempt = 0
+
+    def _mp_stop(sym: str, sh: float, px: float, oid: str | None = None) -> str | None:
+        nonlocal stop_attempt
+        stop_attempt += 1
+        if stop_attempt == 1:
+            d_mp.gateway.last_stop_sync_ok = True  # type: ignore[attr-defined]
+            return "9001"
+        # Print #2 transient lag: stop modify fails (`None`, `last_stop_sync_ok=False`) while `9001` stays WORKING on broker!
+        d_mp.gateway.last_stop_sync_ok = False  # type: ignore[attr-defined]
+        return None
+
+    d_mp._place_stop_order = _mp_stop  # type: ignore[method-assign]
+    d_mp.on_broker_order_update(
+        BrokerOrderUpdate("MP-BUY-1", "NVDA", OrderSide.BUY, "LIMIT", OrderStatus.PARTIAL_FILLED, "WORKING", 10.0, 150.0, 5.0, 150.0, remark="SWBUY-NVDA-MP")
+    )
+    assert st_mp.get_positions()["NVDA"].broker_stop_order_id == "9001"
+    d_mp.on_broker_order_update(
+        BrokerOrderUpdate("MP-BUY-1", "NVDA", OrderSide.BUY, "LIMIT", OrderStatus.FILLED, "FILLED", 10.0, 150.0, 10.0, 150.0, remark="SWBUY-NVDA-MP")
+    )
+    # `"9001"` MUST be preserved (never wiped to None!) so `heal_overnight_gtc_stops` modifies `"9001"` -> 10 sh cleanly!
+    assert st_mp.get_positions()["NVDA"].shares == 10.0
+    assert st_mp.get_positions()["NVDA"].broker_stop_order_id == "9001"
+
+
 
 
 

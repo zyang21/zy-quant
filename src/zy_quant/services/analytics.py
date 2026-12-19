@@ -24,11 +24,14 @@ class PortfolioAnalyticsService:
         self.store = store
 
     def build_live_portfolio_snapshot(
-        self, broker_summary: Optional[Dict[str, Any]] = None
+        self,
+        broker_summary: Optional[Dict[str, Any]] = None,
+        trd_env_override: Optional[str] = None,
     ) -> Dict[str, Any]:
         tier_key = self.settings.active_tier_key
         tier = self.settings.active_tier_profile
-        is_real = self.settings.effective_trd_env == "REAL"
+        eff_env = (trd_env_override or self.settings.effective_trd_env).strip().upper()
+        is_real = eff_env == "REAL"
         is_manual_broker = self.settings.runtime_cfg.broker_provider == "manual_zinvest"
 
         watchlist_rows = self.store.get_watchlist_scores()
