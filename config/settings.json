@@ -1,15 +1,15 @@
 {
-  "account_tier": "tier_1k",
+  "account_tier": "tier_3k",
+  "trd_env": "SIMULATE",
+  "broker_provider": "schwab",
+  "account_mode": "CASH",
   "allow_synthetic_fallback": false,
-  "futu": {
-    "host": "127.0.0.1",
-    "port": 11111,
-    "trd_env": "SIMULATE"
+  "schwab": {
+    "callback_url": "https://127.0.0.1:8182"
   },
   "alpaca": {
     "enabled": true,
-    "feed": "iex",
-    "base_url": "https://data.alpaca.markets"
+    "feed": "iex"
   },
   "web": {
     "host": "127.0.0.1",

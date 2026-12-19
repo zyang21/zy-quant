@@ -1,8 +1,8 @@
 {
-  "futu": {
-    "trd_env": "SIMULATE",
-    "api_token": "",
-    "trade_pwd_md5": ""
+  "trd_env": "SIMULATE",
+  "schwab": {
+    "app_key": "",
+    "app_secret": ""
   },
   "alpaca": {
     "api_key": "",

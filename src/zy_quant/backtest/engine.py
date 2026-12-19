@@ -8,7 +8,7 @@ from datetime import date, datetime, time as dt_time, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from zy_quant.config import AppSettings, UniverseSecurity
-from zy_quant.fees import FutuUSFeeModel
+from zy_quant.fees import FeeModelProtocol, build_fee_model_for_provider
 from zy_quant.gateway.alpaca_adapter import build_causal_partial_1d_bar
 from zy_quant.gateway.base import MarketDataAdapter
 from zy_quant.intel.market_hours import (
@@ -53,7 +53,7 @@ class BacktestResult:
     period_start: str = ""
     period_end: str = ""
     clock_mode: str = "intraday_15m"
-    data_source: str = "FUTU_REALTIME"
+    data_source: str = "ALPACA_MARKET_DATA"
     is_synthetic_data: bool = False
     data_warnings: List[str] = field(default_factory=list)
     equity_curve: List[Dict[str, Any]] = field(default_factory=list)
@@ -62,15 +62,22 @@ class BacktestResult:
 
 class BacktestEngine:
     """
-    Event-driven 15-minute multi-symbol US Equities Backtester:
-    Uses the EXACT same Regime Filter + 15m Signal Engine + Scientific Exit Models + 2026 Futu HK Fee Schedule
+    Event-driven Dual-Clock (`1d` / `hybrid_1545` / `15m`) US Equities Backtester:
+    Uses the EXACT same Regime Filter + Swing/Intraday Signal Engines + Scientific Exit Models + Broker Fee Schedule
     as live/paper execution — zero look-ahead bias and full transaction-cost accounting.
     """
 
-    def __init__(self, settings: AppSettings, data_adapter: MarketDataAdapter) -> None:
+    def __init__(
+        self,
+        settings: AppSettings,
+        data_adapter: MarketDataAdapter,
+        fee_model: Optional[FeeModelProtocol] = None,
+    ) -> None:
         self.settings = settings
         self.data = data_adapter
-        self.fee_model = FutuUSFeeModel()
+        self.fee_model: FeeModelProtocol = fee_model or build_fee_model_for_provider(
+            settings.runtime_cfg.broker_provider
+        )
         self.regime_detector = MarketRegimeDetector(settings.strategy_cfg.regime)
         self.signal_engine = IntradaySignalEngine(settings.strategy_cfg.entry, settings.strategy_cfg.regime)
         self.swing_engine = DailySwingSignalEngine(
@@ -262,7 +269,6 @@ class BacktestEngine:
         used_alpaca = bool(getattr(self.data, "used_alpaca", False))
         used_synth = bool(getattr(sub_fb, "used_synthetic", False))
         used_yahoo = bool(getattr(sub_fb, "used_yahoo_fallback", False))
-        is_futu_live = bool(getattr(fb, "is_connected", lambda: False)())
         data_source = (
             "SYNTHETIC_FAKE"
             if used_synth
@@ -272,7 +278,7 @@ class BacktestEngine:
                 else (
                     "LOCAL_BAR_CACHE"
                     if wide_cached and qqq_15m
-                    else ("FUTU_REALTIME" if is_futu_live else ("YAHOO_FALLBACK" if used_yahoo else "MISSING_DATA"))
+                    else ("YAHOO_FALLBACK" if used_yahoo else "MISSING_DATA")
                 )
             )
         )
@@ -302,7 +308,7 @@ class BacktestEngine:
                 rest_bars=0,
                 data_source=data_source,
                 is_synthetic_data=used_synth,
-                data_warnings=warnings_list or ["No real market data available — connect FutuOpenD / 富途牛牛."],
+                data_warnings=warnings_list or ["No real market data available — configure Alpaca Market Data API keys."],
             )
 
         # Index bars by timestamp + pre-index daily dates for O(log N) multi-year simulation
@@ -736,7 +742,6 @@ class BacktestEngine:
         used_alpaca = bool(getattr(self.data, "used_alpaca", False))
         used_synth = bool(getattr(sub_fb, "used_synthetic", False))
         used_yahoo = bool(getattr(sub_fb, "used_yahoo_fallback", False))
-        is_futu_live = bool(getattr(fb, "is_connected", lambda: False)())
         has_cache_bars = bar_cache_obj is not None and bar_cache_obj.stats().get("total_bars", 0) > 0
         data_source = (
             "SYNTHETIC_FAKE"
@@ -747,7 +752,7 @@ class BacktestEngine:
                 else (
                     "LOCAL_BAR_CACHE"
                     if has_cache_bars and qqq_1d
-                    else ("FUTU_REALTIME" if is_futu_live else ("YAHOO_FALLBACK" if used_yahoo else "MISSING_DATA"))
+                    else ("YAHOO_FALLBACK" if used_yahoo else "MISSING_DATA")
                 )
             )
         )
@@ -816,6 +821,8 @@ class BacktestEngine:
         queued_next_open: List[tuple[Any, Any]] = []  # (PositionPlan, EntrySignal) queued for T+1 open in 1d mode
         closed_trades: List[Dict[str, Any]] = []
         daily_realized_pnl: Dict[date, float] = {}
+        unsettled_sell_proceeds_by_date: Dict[date, float] = {}
+        day_trade_dates: List[date] = []
         buy_dates: List[date] = []
         stop_episode_dates: List[date] = []
         cooldown_until_d: Optional[date] = None
@@ -841,7 +848,11 @@ class BacktestEngine:
         def _record_exit(sym: str, pos: OpenPosition, sell_qty: float, exit_px: float, reason_str: str, exit_dt: datetime, exit_d: date) -> None:
             nonlocal cash, total_fees, gross_pnl_total, cooldown_until_d, cooldown_watermark_idx
             sell_fee = self.fee_model.estimate_leg(sell_qty, exit_px, OrderSide.SELL).total_friction_usd
-            cash += sell_qty * exit_px - sell_fee
+            net_proceeds = sell_qty * exit_px - sell_fee
+            cash += net_proceeds
+            unsettled_sell_proceeds_by_date[exit_d] = unsettled_sell_proceeds_by_date.get(exit_d, 0.0) + max(0.0, net_proceeds)
+            if pos.entry_time.astimezone(ET_TZ).date() == exit_d:
+                day_trade_dates.append(exit_d)
             total_fees += sell_fee
             alloc_buy = float(pos.metadata.get("buy_fee_usd", 0.0)) * (sell_qty / max(1e-6, pos.initial_shares))
             leg_gross = (exit_px - pos.entry_price) * sell_qty
@@ -1128,10 +1139,21 @@ class BacktestEngine:
                 if sig is None:
                     continue
 
+                acct_mode = self.settings.effective_account_mode
+                # In `1d` mode, entries execute on `T+1` open (when `cur_d` sales have already settled T+1);
+                # in `hybrid_1545` mode, entries execute at `15:45 ET` on `cur_d` (same-day `cur_d` sales unsettled!).
+                raw_settled: Optional[float] = None
+                sizing_avail_cash = max(0.0, avail_cash)
+                if acct_mode == "CASH":
+                    unsettled_now = 0.0 if clock_mode == "1d" else unsettled_sell_proceeds_by_date.get(cur_d, 0.0)
+                    raw_settled = max(0.0, cash - unsettled_now)
+                    queued_cost = sum(float(o["shares"]) * float(o["limit_price"]) for o in queued_active_buys)
+                    sizing_avail_cash = min(sizing_avail_cash, max(0.0, raw_settled - queued_cost))
+
                 plan, st = self.exit_engine.build_swing_position_plan(
                     signal=sig,
                     account_equity_usd=curr_eq,
-                    available_cash_usd=max(0.0, avail_cash) * 0.992,
+                    available_cash_usd=sizing_avail_cash * 0.992,
                     tier=tier,
                     position_scale=pos_scale,
                 )
@@ -1140,6 +1162,8 @@ class BacktestEngine:
 
                 # Delegate all portfolio risk & correlation checks to the single shared pure kernel!
                 corr_ref_d = add_trading_days(cur_d, 1) if include_today_1d else cur_d
+                win_5d_start = add_trading_days(cur_d, -4)
+                dt_5d = sum(1 for d_dt in day_trade_dates if win_5d_start <= d_dt <= cur_d) if acct_mode == "MARGIN" else 0
                 risk_dec = evaluate_pure_portfolio_risk(
                     plan=plan,
                     tier=tier,
@@ -1150,6 +1174,9 @@ class BacktestEngine:
                     daily_pnl_usd=daily_realized_pnl.get(cur_d, 0.0),
                     buys_today=buys_today,
                     buys_7d=buys_7d,
+                    raw_settled_cash_usd=raw_settled,
+                    account_mode=acct_mode,
+                    rolling_5d_day_trades=dt_5d,
                     daily_bars_map=symbol_daily,
                     as_of_date=corr_ref_d,
                     enforce_swing_heat=True,

@@ -12,13 +12,13 @@ import pandas as pd
 
 from zy_quant.backtest.engine import BacktestEngine
 from zy_quant.cli import QuantCLI
-from zy_quant.config import AlpacaDataConfig, AppSettings
-from zy_quant.fees import FutuUSFeeModel
+from zy_quant.config import AlpacaDataConfig, AppSettings, SchwabConnectionConfig
+from zy_quant.fees import SchwabZeroFeeModel, ZinvestUSFeeModel
 from zy_quant.gateway.alpaca_adapter import (
     AlpacaMarketDataAdapter,
     build_causal_partial_1d_bar,
 )
-from zy_quant.gateway.futu_adapter import FutuGatewayAdapter
+from zy_quant.gateway.schwab_adapter import SchwabGatewayAdapter
 from zy_quant.gateway.yfinance_adapter import YahooMarketDataAdapter
 from zy_quant.intel.earnings_calendar import (
     EarningsCalendarFeed,
@@ -333,93 +333,56 @@ def test_swing_poison_bar_zero_lookahead_and_dual_clock_backtester(tmp_path: Pat
     assert (bt_1d.green_bars + bt_1d.rest_bars) >= 150
 
 
-def test_futu_gtc_stop_fractional_guard_and_cash_plus_fund_assets() -> None:
-    adapter = FutuGatewayAdapter(trd_env="REAL")
+def test_schwab_gtc_stop_fractional_guard_and_settled_cash_accounting(tmp_path: Path) -> None:
+    placed: List[Dict[str, Any]] = []
+    modified: List[Dict[str, Any]] = []
 
-    class DummyFutu:
-        RET_OK = 0
+    def schwab_h(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/trader/v1/accounts/H1":
+            if req.url.params.get("fields") == "positions":
+                return httpx.Response(200, json={"securitiesAccount": {"positions": [{"instrument": {"symbol": "NVDA", "assetType": "EQUITY"}, "longQuantity": 12.0, "averageLongPrice": 140.0}]}})
+            return httpx.Response(200, json={"securitiesAccount": {"type": "CASH", "currentBalances": {"liquidationValue": 12500.0, "cashBalance": 8400.0, "unsettledCash": 400.0, "cashAvailableForTrading": 8000.0}}})
+        if req.url.path == "/trader/v1/accounts/H1/orders" and req.method == "POST":
+            placed.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(201, headers={"Location": f"https://api.schwabapi.com/trader/v1/accounts/H1/orders/GTC-{len(placed)}"})
+        if req.url.path == "/trader/v1/accounts/H1/orders/GTC-1":
+            if req.method == "GET":
+                return httpx.Response(200, json={"orderId": "GTC-1", "status": "WORKING", "quantity": 12.0, "filledQuantity": 0.0, "stopPrice": 142.50})
+            if req.method == "PUT":
+                modified.append(json.loads(req.content.decode("utf-8")))
+                return httpx.Response(201, headers={"Location": "https://api.schwabapi.com/trader/v1/accounts/H1/orders/GTC-2"})
+        return httpx.Response(404)
 
-        class TrdEnv:
-            REAL = "REAL"
-            SIMULATE = "SIMULATE"
+    adapter = SchwabGatewayAdapter(
+        schwab_cfg=SchwabConnectionConfig(app_key="K", app_secret="S", account_hash="H1"),
+        trd_env="REAL",
+        token_file=tmp_path / ".tok1.json",
+        http_client=httpx.Client(transport=httpx.MockTransport(schwab_h)),
+    )
+    adapter._tokens = {"access_token": "AT", "access_expires_at": datetime.now(timezone.utc).timestamp() + 1800, "refresh_expires_at": datetime.now(timezone.utc).timestamp() + 86400}
 
-        class TrdSide:
-            BUY = "BUY"
-            SELL = "SELL"
-
-        class OrderType:
-            NORMAL = "NORMAL"
-            STOP = "STOP"
-            STOP_LIMIT = "STOP_LIMIT"
-
-        class TimeInForce:
-            DAY = "DAY"
-            GTC = "GTC"
-
-        class ModifyOrderOp:
-            NORMAL = "NORMAL"
-            CANCEL = "CANCEL"
-
-        class Currency:
-            USD = "USD"
-
-    class DummyTradeCtx:
-        def __init__(self) -> None:
-            self.placed: List[Dict[str, Any]] = []
-            self.modified: List[Dict[str, Any]] = []
-
-        def get_acc_list(self) -> tuple[int, pd.DataFrame]:
-            return 0, pd.DataFrame([{"acc_id": 777, "trd_env": "REAL", "acc_type": "MARGIN"}])
-
-        def accinfo_query(self, **kwargs: Any) -> tuple[int, pd.DataFrame]:
-            # Simulate Futu HK Cash Plus where us_cash == 0 and idle USD sits in fund_assets!
-            return 0, pd.DataFrame(
-                [
-                    {
-                        "total_assets": 12500.0,
-                        "us_cash": 0.0,
-                        "fund_assets": 8400.0,
-                        "market_val": 4100.0,
-                        "power": 16000.0,
-                    }
-                ]
-            )
-
-        def place_order(self, **kwargs: Any) -> tuple[int, pd.DataFrame]:
-            self.placed.append(kwargs)
-            return 0, pd.DataFrame([{"order_id": f"GTC-{len(self.placed)}"}])
-
-        def modify_order(self, **kwargs: Any) -> tuple[int, pd.DataFrame]:
-            self.modified.append(kwargs)
-            return 0, pd.DataFrame([{"order_id": kwargs.get("order_id")}])
-
-    ctx = DummyTradeCtx()
-    adapter._futu_mod = DummyFutu
-    adapter._trade_ctx = ctx
-    adapter.is_connected = lambda: True  # type: ignore[method-assign]
-
-    # 1. Cash Plus `fund_assets` surfaces as available liquid cash (`$8,400`), never `$0`!
     acct = adapter.get_account_summary()
-    assert acct["cash_usd"] == 8400.0
-    assert acct["fund_assets_usd"] == 8400.0
+    assert acct["cash_usd"] == 8000.0
+    assert acct["settled_cash_usd"] == 8000.0
 
-    # 2. Fractional (< 1.0 sh) lot NEVER hits Futu `place_order(STOP/GTC)`!
+    # Fractional (< 1.0 sh) lot NEVER hits server-side `STOP/GTC`!
     frac_oid = adapter.place_or_update_protective_stop("LLY", 0.72, 1280.0)
     assert frac_oid == "SIM-CLIENT-FRAC-STOP-LLY"
-    assert len(ctx.placed) == 0
+    assert len(placed) == 0
 
-    # 3. Whole-share lot submits persistent `TimeInForce.GTC` + `OrderType.STOP` (`fill_outside_rth=False`)
+    # Whole-share lot submits persistent `GOOD_TILL_CANCEL` + `STOP` (`NORMAL` RTH)
     gtc_oid = adapter.place_or_update_protective_stop("NVDA", 12.0, 142.50, order_mode="STOP")
     assert gtc_oid == "GTC-1"
-    assert ctx.placed[0]["time_in_force"] == "GTC"
-    assert ctx.placed[0]["order_type"] == "STOP"
-    assert ctx.placed[0]["fill_outside_rth"] is False
-    assert ctx.placed[0]["qty"] == 12.0
+    assert placed[0]["duration"] == "GOOD_TILL_CANCEL"
+    assert placed[0]["orderType"] == "STOP"
+    assert placed[0]["session"] == "NORMAL"
+    assert placed[0]["orderLegCollection"][0]["quantity"] == 12
 
-    # 4. Partial scale-out modifies GTC stop quantity down to remaining 6 shares!
-    adapter.place_or_update_protective_stop("NVDA", 6.0, 148.0, existing_order_id=gtc_oid)
-    assert ctx.modified[-1]["qty"] == 6.0
-    assert ctx.modified[-1]["aux_price"] == 148.0
+    # Partial scale-out atomically replaces GTC stop quantity down to remaining 6 shares!
+    new_oid = adapter.place_or_update_protective_stop("NVDA", 6.0, 148.0, existing_order_id=gtc_oid)
+    assert new_oid == "GTC-2"
+    assert modified[-1]["orderLegCollection"][0]["quantity"] == 6
+    assert float(modified[-1]["stopPrice"]) == 148.0
 
 
 def test_bmo_vs_amc_pre_earnings_3_tier_house_money_rule() -> None:
@@ -428,7 +391,7 @@ def test_bmo_vs_amc_pre_earnings_3_tier_house_money_rule() -> None:
     assert normalize_nasdaq_earnings_timing("time-not-supplied") == "UNKNOWN"
 
     settings = AppSettings.load()
-    exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, FutuUSFeeModel())
+    exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, ZinvestUSFeeModel())
     tier_10k = settings.tiers_cfg.get_active("tier_10k")
     wed = date(2026, 11, 18)  # T-1 before Thursday Nov 19
     thu = date(2026, 11, 19)  # T-0 report date
@@ -626,7 +589,8 @@ def test_consolidate_local_preserves_alpaca_keys_and_split_cliff_resync(tmp_path
     local_file.write_text(
         json.dumps(
             {
-                "futu": {"trd_env": "SIMULATE", "api_token": "FUTU_TOK_123456", "trade_pwd_md5": ""},
+                "trd_env": "SIMULATE",
+                "broker_provider": "schwab",
                 "alpaca": {"api_key": "PK_KEEP_ME_99", "secret_key": "SK_KEEP_ME_99"},
                 "web": {"host": "100.88.1.2"},
             }
@@ -748,82 +712,40 @@ def test_gtc_modify_failure_short_flip_guard_fractional_gap_and_multifill_ledger
       - `_mark_order_submitted_safely` preserves fast push `FILLED` under `_order_lock`
       - Multi-fill cumulative `avg_fill_price` (`5 @ $200` + `5 @ $202`) keeps stateful `virtual_cash` drift `$0.00`
     """
-    adapter = FutuGatewayAdapter(trd_env="REAL")
+    placed_g: List[Dict[str, Any]] = []
+    allow_put = False
 
-    class DummyFutu:
-        RET_OK = 0
+    def guarded_schwab(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/trader/v1/accounts/H2" and req.url.params.get("fields") == "positions":
+            return httpx.Response(200, json={"securitiesAccount": {"positions": [{"instrument": {"symbol": "NVDA", "assetType": "EQUITY"}, "longQuantity": 12.0, "averageLongPrice": 140.0}]}})
+        if req.url.path == "/trader/v1/accounts/H2/orders/OLD-GTC-12":
+            if req.method == "GET":
+                return httpx.Response(200, json={"orderId": "OLD-GTC-12", "status": "WORKING", "quantity": 12.0, "filledQuantity": 0.0, "stopPrice": 142.0})
+            if req.method == "PUT":
+                if not allow_put:
+                    return httpx.Response(500, text="modify rejected")
+                placed_g.append(json.loads(req.content.decode("utf-8")))
+                return httpx.Response(201, headers={"Location": "https://api.schwabapi.com/trader/v1/accounts/H2/orders/NEW-GTC-1"})
+        return httpx.Response(404)
 
-        class TrdEnv:
-            REAL = "REAL"
-            SIMULATE = "SIMULATE"
+    adapter = SchwabGatewayAdapter(
+        schwab_cfg=SchwabConnectionConfig(app_key="K", app_secret="S", account_hash="H2"),
+        trd_env="REAL",
+        token_file=tmp_path / ".tok_g.json",
+        http_client=httpx.Client(transport=httpx.MockTransport(guarded_schwab)),
+    )
+    adapter._tokens = {"access_token": "AT", "access_expires_at": datetime.now(timezone.utc).timestamp() + 1800, "refresh_expires_at": datetime.now(timezone.utc).timestamp() + 86400}
 
-        class TrdSide:
-            BUY = "BUY"
-            SELL = "SELL"
-
-        class OrderType:
-            STOP = "STOP"
-            STOP_LIMIT = "STOP_LIMIT"
-
-        class TimeInForce:
-            GTC = "GTC"
-
-        class ModifyOrderOp:
-            NORMAL = "NORMAL"
-            CANCEL = "CANCEL"
-
-    class GuardedTradeCtx:
-        def __init__(self) -> None:
-            self.allow_cancel = False
-            self.placed: List[Dict[str, Any]] = []
-            self.cancelled: List[str] = []
-
-        def get_acc_list(self) -> tuple[int, pd.DataFrame]:
-            return 0, pd.DataFrame([{"acc_id": 888, "trd_env": "REAL", "acc_type": "MARGIN"}])
-
-        def modify_order(self, **kwargs: Any) -> tuple[int, Any]:
-            if kwargs.get("modify_order_op") == "CANCEL":
-                if self.allow_cancel:
-                    self.cancelled.append(str(kwargs["order_id"]))
-                    return 0, pd.DataFrame([{"order_id": kwargs["order_id"]}])
-                return -1, "cancel timeout"
-            return -1, "modify rejected"
-
-        def place_order(self, **kwargs: Any) -> tuple[int, pd.DataFrame]:
-            self.placed.append(kwargs)
-            return 0, pd.DataFrame([{"order_id": f"NEW-GTC-{len(self.placed)}"}])
-
-    ctx = GuardedTradeCtx()
-    adapter._futu_mod = DummyFutu
-    adapter._trade_ctx = ctx
-    adapter.is_connected = lambda: True  # type: ignore[method-assign]
-    adapter.sync_open_orders = lambda refresh_cache=False: [  # type: ignore[method-assign]
-        BrokerOrderUpdate(
-            broker_order_id="OLD-GTC-12",
-            symbol="NVDA",
-            side=OrderSide.SELL,
-            order_type="STOP",
-            status=OrderStatus.SUBMITTED,
-            raw_status="SUBMITTED",
-            qty=12.0,
-            price=142.0,
-            filled_shares=0.0,
-            avg_fill_price=None,
-            remark="stop",
-        )
-    ]
-
-    # 1. Both modify AND cancel fail -> MUST keep OLD-GTC-12 and place ZERO duplicate GTC stops!
+    # 1. PUT modify fails -> returns None (`last_stop_sync_ok=False`, callers keep OLD-GTC-12, zero duplicate POST)!
     kept_oid = adapter.place_or_update_protective_stop("NVDA", 6.0, 148.0, existing_order_id="OLD-GTC-12")
-    assert kept_oid == "OLD-GTC-12"
-    assert len(ctx.placed) == 0
+    assert kept_oid is None and adapter.last_stop_sync_ok is False
+    assert len(placed_g) == 0
 
-    # 2. Modify fails, cancel succeeds -> cancels OLD-GTC-12 first, then places single 6-sh replacement GTC stop!
-    ctx.allow_cancel = True
+    # 2. PUT succeeds -> atomically replaces OLD-GTC-12 with 6-sh NEW-GTC-1!
+    allow_put = True
     replaced_oid = adapter.place_or_update_protective_stop("NVDA", 6.0, 148.0, existing_order_id="OLD-GTC-12")
-    assert replaced_oid == "NEW-GTC-1"
-    assert ctx.cancelled == ["OLD-GTC-12"]
-    assert len(ctx.placed) == 1 and ctx.placed[0]["qty"] == 6.0
+    assert replaced_oid == "NEW-GTC-1" and adapter.last_stop_sync_ok is True
+    assert len(placed_g) == 1 and placed_g[0]["orderLegCollection"][0]["quantity"] == 6
 
     # 3. Fractional stop: ignores yesterday's pre-entry low, and prices marketable sell near live $840 bid on crash!
     settings = AppSettings.load()
@@ -958,7 +880,7 @@ def test_earnings_cache_resilience_amc_pead_yellow_sizing_and_web_swing_mode(tmp
     assert pead_sig is not None and pead_sig.setup == SetupType.PEAD_CONTINUATION
 
     # Un-splittable 1-share lot at +1.8R (< +2.5R) exits 100% before earnings!
-    exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, FutuUSFeeModel())
+    exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, ZinvestUSFeeModel())
     tier_10k = settings.tiers_cfg.get_active("tier_10k")
     pos_1sh = OpenPosition("COST", "Consumer", 1.0, 1.0, 900.0, datetime(2026, 11, 5, 15, 0, tzinfo=timezone.utc), 850.0, 850.0, 995.0, 50.0)
     act_1sh = exit_eng.step_daily_position(
@@ -1036,7 +958,7 @@ def test_round2_rpc_failure_safety_phase_sleep_tier1k_and_hkd_isolation(tmp_path
     assert _compute_phase_aware_sleep_minutes(datetime(2026, 11, 25, 9, 27, tzinfo=ET_TZ), PipelinePhase.PRE_OPEN_SYNC, 0, False) == 3
 
     # 3. `tier_1k` (`$1,000`) sizing + MandateRiskGate + BacktestEngine non-deadlock verification!
-    exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, FutuUSFeeModel())
+    exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, ZinvestUSFeeModel())
     tier_1k = settings.tiers_cfg.get_active("tier_1k")
     sig_1k = EntrySignal("COST", "Consumer", SetupType.VCP_PIVOT_BREAKOUT, now_pre, 520.0, 8.5, 512.0, 1.7, 84.0, "test")
     plan_1k, st_1k = exit_eng.build_swing_position_plan(sig_1k, 1000.0, 1000.0, tier_1k, position_scale=1.0)
@@ -1060,51 +982,21 @@ def test_round2_rpc_failure_safety_phase_sleep_tier1k_and_hkd_isolation(tmp_path
     )
     assert bt_1k.total_fees_usd > 0.0  # Real swing orders executed on tier_1k!
 
-    # 4. Futu HK `HKD` fallback isolation & non-leveraged Cash Plus `equity - market_val` cap!
-    futu_ad = FutuGatewayAdapter(trd_env="REAL")
+    # 4. Schwab unreserved `settled_cash_usd` (`cashBalance - unsettledCash`) isolation!
+    def ccy_mock(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"securitiesAccount": {"type": "CASH", "currentBalances": {"liquidationValue": 10000.0, "cashBalance": 6200.0, "unsettledCash": 2000.0, "cashAvailableForTrading": 3500.0}}})
 
-    class DummyFutuCcy:
-        RET_OK = 0
-
-        class TrdEnv:
-            REAL = "REAL"
-
-        class Currency:
-            USD = "USD"
-
-    class CcyCtx:
-        def __init__(self) -> None:
-            self.fail_usd_query = True
-
-        def get_acc_list(self) -> tuple[int, pd.DataFrame]:
-            return 0, pd.DataFrame([{"acc_id": 999, "trd_env": "REAL", "acc_type": "MARGIN"}])
-
-        def accinfo_query(self, **kwargs: Any) -> tuple[int, Any]:
-            if kwargs.get("currency") == "USD" and self.fail_usd_query:
-                return -1, "USD query unsupported"
-            if kwargs.get("currency") == "USD":
-                # MARGIN account where intraday stock purchase raised market_val=$7,100 while $8,400 MMF redeems T+1
-                return 0, pd.DataFrame([{
-                    "total_assets": 12500.0, "us_cash": 0.0, "fund_assets": 8400.0, "market_val": 7100.0, "power": 16000.0,
-                }])
-            # HKD fallback row (`HK$78,000` == `$10,000 USD`!)
-            return 0, pd.DataFrame([{
-                "currency": "HKD", "total_assets": 78000.0, "cash": 32700.0, "fund_assets": 45000.0,
-                "usd_assets": 10000.0, "us_cash": 4200.0, "us_market_val": 5800.0, "power": 120000.0,
-            }])
-
-    ccy_ctx = CcyCtx()
-    futu_ad._futu_mod = DummyFutuCcy
-    futu_ad._trade_ctx = ccy_ctx
-    futu_ad.is_connected = lambda: True  # type: ignore[method-assign]
-
-    hkd_fb_acct = futu_ad.get_account_summary()
-    assert hkd_fb_acct["equity_usd"] == 10000.0  # Strictly USD, NEVER HK$78,000!
-    assert hkd_fb_acct["cash_usd"] == 4200.0
-
-    ccy_ctx.fail_usd_query = False
-    margin_mmf_acct = futu_ad.get_account_summary()
-    assert margin_mmf_acct["cash_usd"] == 5400.0  # Capped at `12500 - 7100`, NEVER $8,400 or $16,000 leverage!
+    sch_ccy = SchwabGatewayAdapter(
+        schwab_cfg=SchwabConnectionConfig(app_key="K", app_secret="S", account_hash="H3"),
+        trd_env="REAL",
+        token_file=tmp_path / ".tok_c.json",
+        http_client=httpx.Client(transport=httpx.MockTransport(ccy_mock)),
+    )
+    sch_ccy._tokens = {"access_token": "AT", "access_expires_at": datetime.now(timezone.utc).timestamp() + 1800, "refresh_expires_at": datetime.now(timezone.utc).timestamp() + 86400}
+    acct_ccy = sch_ccy.get_account_summary()
+    assert acct_ccy["equity_usd"] == 10000.0
+    assert acct_ccy["settled_cash_usd"] == 4200.0
+    assert acct_ccy["cash_usd"] == 3500.0
 
     # 5. `EarningsCalendarFeed` partial HTTP 429 mid-loop resilience
     partial_cache = tmp_path / "partial_earn.json"
@@ -1161,63 +1053,36 @@ def test_round3_filled_gtc_stop_guard_cancel_safety_and_phantom_position_guard(t
       3. Concurrent `ZyTradeOrderHandler` stop-fill deletion during `_execute_eod_decision_dag` I/O
          cannot be resurrected as a phantom SQLite position by Step (b)!
     """
-    adapter = FutuGatewayAdapter(trd_env="REAL")
-    # 2a. Disconnected `cancel_order` MUST return `False` for real broker IDs, `True` for SIM-* IDs!
-    assert adapter.cancel_order("SIM-LOCAL-STOP-NVDA") is True
-    assert adapter.cancel_order("GTC-REAL-9001") is False
+    unauth_ad = SchwabGatewayAdapter(trd_env="REAL", token_file=tmp_path / ".missing_tok.json")
+    # 2a. Unauthenticated `cancel_order` MUST return `False` for real broker IDs, `True` for SIM-* IDs!
+    assert unauth_ad.cancel_order("SIM-LOCAL-STOP-NVDA") is True
+    assert unauth_ad.cancel_order("GTC-REAL-9001") is False
 
-    class DummyFutuR3:
-        RET_OK = 0
+    placed_r3: List[Any] = []
 
-        class TrdEnv:
-            REAL = "REAL"
+    def filled_stop_mock(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/trader/v1/accounts/H4" and req.url.params.get("fields") == "positions":
+            return httpx.Response(200, json={"securitiesAccount": {"positions": [{"instrument": {"symbol": "NVDA", "assetType": "EQUITY"}, "longQuantity": 10.0, "averageLongPrice": 145.0}]}})
+        if req.url.path == "/trader/v1/accounts/H4/orders/GTC-10" and req.method == "GET":
+            return httpx.Response(200, json={"orderId": "GTC-10", "status": "FILLED", "quantity": 10.0, "filledQuantity": 10.0, "stopPrice": 140.0, "orderLegCollection": [{"instruction": "SELL", "quantity": 10.0, "instrument": {"symbol": "NVDA", "assetType": "EQUITY"}}]})
+        if req.url.path == "/trader/v1/accounts/H4/orders" and req.method == "POST":
+            placed_r3.append(req.content)
+            return httpx.Response(201, headers={"Location": "https://api.schwabapi.com/trader/v1/accounts/H4/orders/BAD"})
+        return httpx.Response(404)
 
-        class TrdSide:
-            SELL = "SELL"
-
-        class OrderType:
-            STOP = "STOP"
-
-        class TimeInForce:
-            GTC = "GTC"
-
-        class ModifyOrderOp:
-            NORMAL = "NORMAL"
-            CANCEL = "CANCEL"
-
-    class FilledStopCtx:
-        def __init__(self) -> None:
-            self.placed: List[Dict[str, Any]] = []
-
-        def get_acc_list(self) -> tuple[int, pd.DataFrame]:
-            return 0, pd.DataFrame([{"acc_id": 555, "trd_env": "REAL", "acc_type": "MARGIN"}])
-
-        def modify_order(self, **kwargs: Any) -> tuple[int, Any]:
-            return -1, "Order already filled"
-
-        def place_order(self, **kwargs: Any) -> tuple[int, pd.DataFrame]:
-            self.placed.append(kwargs)
-            return 0, pd.DataFrame([{"order_id": "BAD-DUP-STOP"}])
-
-    f_ctx = FilledStopCtx()
-    adapter._futu_mod = DummyFutuR3
-    adapter._trade_ctx = f_ctx
-    adapter.is_connected = lambda: True  # type: ignore[method-assign]
+    adapter = SchwabGatewayAdapter(
+        schwab_cfg=SchwabConnectionConfig(app_key="K", app_secret="S", account_hash="H4"),
+        trd_env="REAL",
+        token_file=tmp_path / ".tok_r3.json",
+        http_client=httpx.Client(transport=httpx.MockTransport(filled_stop_mock)),
+    )
+    adapter._tokens = {"access_token": "AT", "access_expires_at": datetime.now(timezone.utc).timestamp() + 1800, "refresh_expires_at": datetime.now(timezone.utc).timestamp() + 86400}
     dispatched: List[BrokerOrderUpdate] = []
     adapter.register_order_callback(dispatched.append)
 
-    def _sync_filled(refresh_cache: bool = False) -> List[BrokerOrderUpdate]:
-        adapter.last_order_sync_ok = True
-        return [
-            BrokerOrderUpdate(
-                "GTC-10", "NVDA", OrderSide.SELL, "STOP", OrderStatus.FILLED, "FILLED_ALL", 10.0, 140.0, 10.0, 140.0
-            )
-        ]
-
-    adapter.sync_open_orders = _sync_filled  # type: ignore[method-assign]
     out_oid = adapter.place_or_update_protective_stop("NVDA", 10.0, 145.0, existing_order_id="GTC-10")
-    assert out_oid == "GTC-10"
-    assert len(f_ctx.placed) == 0  # ZERO duplicate GTC STOP placed on already-filled stop!
+    assert out_oid is None and adapter.last_stop_sync_ok is False
+    assert len(placed_r3) == 0  # ZERO duplicate GTC STOP placed on already-filled stop!
     assert len(dispatched) == 1 and dispatched[0].status == OrderStatus.FILLED
 
     # 2b & 3. Full SELL exit cancel-failure guard, naked-stop re-arm on rejected SELL, & phantom resurrection guard
@@ -1314,58 +1179,31 @@ def test_round4_historical_gtc_rearm_zero_fill_stop_clear_partial_scale_out_and_
     assert resolve_swing_phase(datetime(2026, 11, 25, 16, 2, tzinfo=ET_TZ).astimezone(timezone.utc)) == PipelinePhase.POST_CLOSE_SETTLEMENT
     assert _compute_phase_aware_sleep_minutes(datetime(2026, 11, 25, 9, 12, tzinfo=ET_TZ), PipelinePhase.MARKET_CLOSED, 0, False) == 3
 
-    # 1. Historical expired GTC STOP (`prev_ord is None`, `cancel_order -> False`, broker still holds 10 sh) -> re-arms!
-    adapter = FutuGatewayAdapter(trd_env="REAL")
+    # 1. Historical expired GTC STOP (`404` / `EXPIRED` on GET, broker still holds 10 sh) -> re-arms via fresh POST!
+    placed_r4: List[Dict[str, Any]] = []
 
-    class DummyFutuR4:
-        RET_OK = 0
+    def hist_exp_mock(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/trader/v1/accounts/H5" and req.url.params.get("fields") == "positions":
+            return httpx.Response(200, json={"securitiesAccount": {"positions": [{"instrument": {"symbol": "NVDA", "assetType": "EQUITY"}, "longQuantity": 10.0, "averageLongPrice": 145.0}]}})
+        if req.url.path == "/trader/v1/accounts/H5/orders/GTC-OLD" and req.method == "GET":
+            return httpx.Response(404)
+        if req.url.path == "/trader/v1/accounts/H5/orders" and req.method == "POST":
+            placed_r4.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(201, headers={"Location": "https://api.schwabapi.com/trader/v1/accounts/H5/orders/GTC-FRESH-10"})
+        return httpx.Response(404)
 
-        class TrdEnv:
-            REAL = "REAL"
-
-        class TrdSide:
-            SELL = "SELL"
-
-        class OrderType:
-            STOP = "STOP"
-
-        class TimeInForce:
-            GTC = "GTC"
-
-        class ModifyOrderOp:
-            NORMAL = "NORMAL"
-            CANCEL = "CANCEL"
-
-    class HistExpiredCtx:
-        def __init__(self) -> None:
-            self.placed: List[Dict[str, Any]] = []
-
-        def get_acc_list(self) -> tuple[int, pd.DataFrame]:
-            return 0, pd.DataFrame([{"acc_id": 666, "trd_env": "REAL", "acc_type": "MARGIN"}])
-
-        def modify_order(self, **kwargs: Any) -> tuple[int, Any]:
-            # Both NORMAL modify and CANCEL fail because GTC-OLD expired 90 days ago into historical orders!
-            return -1, "Historical order cannot be modified or cancelled"
-
-        def order_list_query(self, **kwargs: Any) -> tuple[int, pd.DataFrame]:
-            return 0, pd.DataFrame()  # Empty active order book (`last_order_sync_ok = True`)
-
-        def position_list_query(self, **kwargs: Any) -> tuple[int, pd.DataFrame]:
-            return 0, pd.DataFrame([{"code": "US.NVDA", "qty": 10.0, "cost_price": 145.0, "market_val": 1520.0}])
-
-        def place_order(self, **kwargs: Any) -> tuple[int, pd.DataFrame]:
-            self.placed.append(kwargs)
-            return 0, pd.DataFrame([{"order_id": "GTC-FRESH-10"}])
-
-    h_ctx = HistExpiredCtx()
-    adapter._futu_mod = DummyFutuR4
-    adapter._trade_ctx = h_ctx
-    adapter.is_connected = lambda: True  # type: ignore[method-assign]
+    adapter = SchwabGatewayAdapter(
+        schwab_cfg=SchwabConnectionConfig(app_key="K", app_secret="S", account_hash="H5"),
+        trd_env="REAL",
+        token_file=tmp_path / ".tok_r4.json",
+        http_client=httpx.Client(transport=httpx.MockTransport(hist_exp_mock)),
+    )
+    adapter._tokens = {"access_token": "AT", "access_expires_at": datetime.now(timezone.utc).timestamp() + 1800, "refresh_expires_at": datetime.now(timezone.utc).timestamp() + 86400}
 
     fresh_oid = adapter.place_or_update_protective_stop("NVDA", 10.0, 142.0, existing_order_id="GTC-OLD")
     assert fresh_oid == "GTC-FRESH-10"
     assert adapter.last_stop_sync_ok is True
-    assert len(h_ctx.placed) == 1 and h_ctx.placed[0]["qty"] == 10.0
+    assert len(placed_r4) == 1 and placed_r4[0]["orderLegCollection"][0]["quantity"] == 10
 
     # 2. `0`-fill `CANCELLED` protective stop update clears `pos.broker_stop_order_id` immediately!
     settings = AppSettings.load()
@@ -1491,13 +1329,23 @@ def test_round5_sip_cache_isolation_scoped_stop_reconcile_eod_retry_readonly_sca
         if fd == "sip" and end_parsed > (now_ref - timedelta(minutes=15)):
             return httpx.Response(403, text="recent SIP forbidden on free tier")
         if tf == "1Day":
+            d_ts = (
+                "2026-11-25T05:00:00Z"
+                if end_parsed <= datetime(2026, 11, 30, tzinfo=timezone.utc)
+                else latest_expected_rth_bar_utc(now_ref).replace(hour=5, minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+            )
             return httpx.Response(
                 200,
-                json={"bars": {"NVDA": [{"t": "2026-11-25T05:00:00Z", "o": 148.0, "h": 153.0, "l": 147.0, "c": 152.0, "v": 45_000_000.0}]}, "next_page_token": None},
+                json={"bars": {"NVDA": [{"t": d_ts, "o": 148.0, "h": 153.0, "l": 147.0, "c": 152.0, "v": 45_000_000.0}]}, "next_page_token": None},
             )
+        m_ts = (
+            "2026-11-25T20:30:00Z"
+            if end_parsed <= datetime(2026, 11, 30, tzinfo=timezone.utc)
+            else latest_expected_rth_bar_utc(now_ref).strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
         return httpx.Response(
             200,
-            json={"bars": {"NVDA": [{"t": "2026-11-25T20:30:00Z", "o": 151.0, "h": 152.5, "l": 150.8, "c": 152.0, "v": 120_000.0}]}, "next_page_token": None},
+            json={"bars": {"NVDA": [{"t": m_ts, "o": 151.0, "h": 152.5, "l": 150.8, "c": 152.0, "v": 120_000.0}]}, "next_page_token": None},
         )
 
     ad_c1 = AlpacaMarketDataAdapter(
@@ -1662,31 +1510,6 @@ def test_round5_sip_cache_isolation_scoped_stop_reconcile_eod_retry_readonly_sca
     p_mixed = build_causal_partial_1d_bar("NVDA", mixed_days_15m, decision_ts_utc=datetime(2026, 11, 25, 15, 55, tzinfo=ET_TZ).astimezone(timezone.utc))
     assert p_mixed is not None and p_mixed.close == 154.0
 
-    # Futu `K_15M` `time_key="2026-11-25 09:45:00"` (bar close in ET) -> `2026-11-25 14:30:00+00:00` (`09:30 ET` bar open UTC)!
-    futu_15m = FutuGatewayAdapter(trd_env="SIMULATE")
-
-    class DummyFutuK:
-        RET_OK = 0
-
-        class KLType:
-            K_15M = "K_15M"
-            K_DAY = "K_DAY"
-
-    class DummyQuoteCtx:
-        def request_history_kline(self, *a: Any, **kw: Any) -> tuple[int, pd.DataFrame, None]:
-            return (
-                0,
-                pd.DataFrame([{"time_key": "2026-11-25 09:45:00", "open": 150.0, "high": 152.0, "low": 149.5, "close": 151.5, "volume": 300000}]),
-                None,
-            )
-
-    futu_15m._futu_mod = DummyFutuK
-    futu_15m._quote_ctx = DummyQuoteCtx()
-    futu_15m.is_connected = lambda: True  # type: ignore[method-assign]
-    k_bars = futu_15m.get_bars("NVDA", timeframe="15m", days=2)
-    assert len(k_bars) == 1
-    assert k_bars[0].timestamp == datetime(2026, 11, 25, 14, 30, tzinfo=timezone.utc)
-
     # --- Verify live IEX tail does NOT trigger false split-cliff wipe & keeps same-day session volume homogeneous ---
     cache_hom = HistoricalBarCache(tmp_path / "c1_homog.db")
     anchor_sip_ts = datetime(2026, 11, 24, 20, 45, tzinfo=timezone.utc)
@@ -1720,7 +1543,9 @@ def test_round5_sip_cache_isolation_scoped_stop_reconcile_eod_retry_readonly_sca
         bar_cache=cache_hom,
         http_client=httpx.Client(transport=httpx.MockTransport(live_iex_drift_handler)),
     )
-    hom_bars = ad_hom.get_bars_batch(["NVDA"], timeframe="15m", days=3)["NVDA"]
+    hom_bars = ad_hom.get_bars_batch(
+        ["NVDA"], timeframe="15m", start_dt=datetime(2026, 11, 24, 14, 0, tzinfo=timezone.utc)
+    )["NVDA"]
     # SQLite SIP cache WAS NOT WIPED by IEX vs SIP 0.67% closing-auction difference!
     assert cache_hom.coverage_bounds("NVDA", "15m") is not None
     # And Nov 25 bars in `hom_bars` are 100% homogeneous IEX (`70k + 80k`, zero `2.2M` SIP bar mixed in)!

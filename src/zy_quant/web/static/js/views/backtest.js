@@ -37,7 +37,7 @@ export class BacktestLabView {
         <div class="panel-header">
           <div>
             <div class="panel-title">Historical Strategy Backtest</div>
-            <div class="panel-subtitle">Dual-Clock replay (1d Primary Clock &amp; 15:45 ET Causal Hybrid Clock) with exact 2026 Futu HK fee floors and slippage</div>
+            <div class="panel-subtitle">Dual-Clock replay (1d Primary Clock &amp; 15:45 ET Causal Hybrid Clock) with exact broker fee schedules and slippage</div>
           </div>
           <span class="txt-muted" id="btWindowLabel" style="font-family:var(--font-mono);font-size:12px;">—</span>
         </div>
@@ -87,7 +87,7 @@ export class BacktestLabView {
                 <th class="num">Shares</th>
                 <th class="num">Entry → Exit</th>
                 <th class="num">Gross PnL</th>
-                <th class="num">Futu Fee+Slip</th>
+                <th class="num">Fee+Slip</th>
                 <th class="num">Net PnL</th>
                 <th class="num">R-Multiple</th>
                 <th>Exit Rule</th>
@@ -166,7 +166,6 @@ export class BacktestLabView {
       const sourceNames = {
         ALPACA_MARKET_DATA: 'Verified Alpaca Historical Bars (Split-Adjusted)',
         LOCAL_BAR_CACHE: 'Verified Local SQLite Bar Cache',
-        FUTU_REALTIME: 'Verified Futu Real Historical Bars',
       };
       const isVerifiedSource = Boolean(sourceNames[bt.data_source]);
       const srcLabel = `${sourceNames[bt.data_source] || bt.data_source} [${bt.clock_mode || clockMode}]`;
@@ -195,7 +194,7 @@ export class BacktestLabView {
           value: fmtPct(bt.net_return_pct),
           valueClass: bt.net_return_pct >= 0 ? 'txt-up' : 'txt-down',
           hint: `${fmtUsd(bt.initial_equity_usd)} → ${fmtUsd(bt.final_equity_usd)}`,
-          tooltip: 'Total percentage return after subtracting realistic Futu fees and spread slippage.',
+          tooltip: 'Total percentage return after subtracting realistic broker fees and spread slippage.',
         }),
         metricTile({
           label: 'Net Profit / Loss',
@@ -204,7 +203,7 @@ export class BacktestLabView {
           hint: `Gross ${fmtUsd(bt.gross_pnl_usd, true)}`,
         }),
         metricTile({
-          label: 'Futu Fee Drag',
+          label: 'Fee + Slippage Drag',
           value: `-${fmtUsd(bt.total_fees_usd)}`,
           valueClass: 'txt-down',
           hint: `${Number(bt.fee_drag_of_gross_pct || 0).toFixed(1)}% of Gross`,

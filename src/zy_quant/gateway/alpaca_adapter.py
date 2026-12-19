@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from zy_quant.config import AlpacaDataConfig
+from zy_quant.config import AlpacaDataConfig, resolve_outbound_proxy_url
 from zy_quant.gateway.base import MarketDataAdapter
 from zy_quant.intel.market_hours import is_trading_day, session_close_time
 from zy_quant.models import Bar, CapitalFlowSnapshot, QuoteSnapshot
@@ -76,12 +76,12 @@ class AlpacaMarketDataAdapter(MarketDataAdapter):
     """
     High-throughput US Equities Market Data Adapter powered by Alpaca Market Data API v2
     + persistent SQLite WAL HistoricalBarCache:
-      - Scans 100+ symbols in < 1.0s via single-request batch `/v2/stocks/snapshots` (zero Futu quota)
+      - Scans 100+ symbols in < 1.0s via single-request batch `/v2/stocks/snapshots`
       - Fetches split-adjusted multi-year (2016–present) `15m` (strictly RTH) & `1d` bars with
         automatic `next_page_token` pagination and local SQLite caching
       - Automatically uses full consolidated `sip` volume on historical windows (>= 16m old) and
         gracefully falls back to free real-time `iex` feed on live intraday windows
-      - Falls back transparently to secondary adapter (Futu / Yahoo) when API keys are unconfigured
+      - Falls back transparently to secondary adapter (Yahoo Finance) when API keys are unconfigured
     """
 
     def __init__(
@@ -97,6 +97,7 @@ class AlpacaMarketDataAdapter(MarketDataAdapter):
         self.secret_key = (cfg.secret_key or "").strip()
         self.feed = (cfg.feed or "iex").strip().lower()
         self.base_url = (cfg.base_url or "https://data.alpaca.markets").rstrip("/")
+        self.proxy_url = (cfg.proxy_url or "").strip()
         self.bar_cache = bar_cache
         self.fallback = fallback
         self._client = http_client
@@ -112,9 +113,11 @@ class AlpacaMarketDataAdapter(MarketDataAdapter):
         if self._client is not None:
             return self._client
         if self._owned_client is None or self._owned_client.is_closed:
+            proxy = resolve_outbound_proxy_url(self.proxy_url)
             self._owned_client = httpx.Client(
                 timeout=20.0,
                 limits=httpx.Limits(max_keepalive_connections=8, max_connections=12),
+                proxy=proxy,
             )
         return self._owned_client
 
@@ -558,7 +561,7 @@ class AlpacaMarketDataAdapter(MarketDataAdapter):
     def get_effective_15m_volume_scale(self, symbol: str) -> float:
         """
         Returns the SIP/IEX volume calibration factor ONLY when the latest 15m bars for `symbol`
-        actually came from live `iex` feed; returns `1.0` for cached `sip` or Futu fallback bars!
+        actually came from live `iex` feed; returns `1.0` for cached `sip` or Yahoo fallback bars!
         """
         sym_u = symbol.upper()
         src_feed = str(self.last_bars_feed.get((sym_u, "15m"), "sip")).lower()

@@ -9,13 +9,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from zy_quant.config import AppSettings
-from zy_quant.fees import FutuUSFeeModel
+from zy_quant.fees import FeeModelProtocol, build_fee_model_for_provider
 from zy_quant.gateway.alpaca_adapter import AlpacaMarketDataAdapter
 from zy_quant.gateway.base import BrokerExecutionAdapter, MarketDataAdapter
-from zy_quant.gateway.futu_adapter import FutuGatewayAdapter
+from zy_quant.gateway.factory import create_broker_gateway
+from zy_quant.gateway.yfinance_adapter import YahooMarketDataAdapter
 from zy_quant.intel.earnings_calendar import EarningsCalendarFeed
 from zy_quant.intel.edgar_form4 import SecEdgarForm4Scanner
-from zy_quant.intel.market_hours import get_us_market_session, session_close_time
+from zy_quant.intel.market_hours import ET_TZ, get_us_market_session, session_close_time
 from zy_quant.intel.regime import MarketRegimeDetector
 from zy_quant.intel.watchlist_scorer import ConservativeWatchlistScorer
 from zy_quant.models import (
@@ -45,7 +46,7 @@ logger = logging.getLogger(__name__)
 class TradingDaemon:
     """
     Resilient Two-Speed Background Trading Daemon:
-    1. Startup Crash-Recovery Reconciliation with FutuOpenD holdings
+    1. Startup Crash-Recovery Reconciliation with live broker holdings
     2. Step 1 Market Regime Traffic Light (QQQ/SPY/VIX):
        - GREEN: 15m active trading & watchlist cycle
        - YELLOW / RED: Locks all new buys (0 trades, $0 churn fees); if flat, runs a low-frequency
@@ -64,27 +65,33 @@ class TradingDaemon:
     ) -> None:
         self.settings = settings
         self.store = store or StateStore(settings.resolve_db_path())
-        self.gateway = gateway or FutuGatewayAdapter(
-            futu_cfg=settings.runtime_cfg.futu,
-            allow_synthetic_fallback=settings.runtime_cfg.allow_synthetic_fallback,
-        )
+        self.gateway = gateway or create_broker_gateway(settings)
         if market_data is not None:
             self.market_data: MarketDataAdapter = market_data
             self.bar_cache: Optional[HistoricalBarCache] = getattr(market_data, "bar_cache", None)
-        elif gateway is not None:
+        elif gateway is not None and isinstance(gateway, MarketDataAdapter):
             # Isolated test gateway injection: route market data directly to injected test double
             self.market_data = self.gateway
             self.bar_cache = None
         else:
             self.bar_cache = HistoricalBarCache(settings.resolve_bar_cache_path())
+            md_fallback: MarketDataAdapter = (
+                self.gateway
+                if isinstance(self.gateway, MarketDataAdapter)
+                else YahooMarketDataAdapter(
+                    allow_synthetic_fallback=settings.runtime_cfg.allow_synthetic_fallback
+                )
+            )
             self.market_data = AlpacaMarketDataAdapter(
                 alpaca_cfg=settings.runtime_cfg.alpaca,
                 bar_cache=self.bar_cache,
-                fallback=self.gateway,
+                fallback=md_fallback,
             )
 
         self.notifier = notifier or AlertNotifier()
-        self.fee_model = FutuUSFeeModel()
+        self.fee_model: FeeModelProtocol = build_fee_model_for_provider(
+            settings.runtime_cfg.broker_provider
+        )
 
         self.regime_detector = MarketRegimeDetector(settings.strategy_cfg.regime)
         self.watchlist_scorer = ConservativeWatchlistScorer(settings.watchlist_cfg)
@@ -104,6 +111,17 @@ class TradingDaemon:
         self._order_lock = threading.RLock()
         self.gateway.register_order_callback(self.on_broker_order_update)
 
+    @staticmethod
+    def _record_replaced_stop_oid(
+        pos: OpenPosition, old_oid: Optional[str], new_oid: Optional[str]
+    ) -> None:
+        if not old_oid or not new_oid or old_oid == new_oid or old_oid.startswith("SIM-"):
+            return
+        prev_list = [str(x) for x in (pos.metadata.get("replaced_stop_oids") or []) if x]
+        if old_oid not in prev_list:
+            prev_list.append(old_oid)
+        pos.metadata["replaced_stop_oids"] = prev_list[-5:]
+
     def _place_stop_order(
         self,
         symbol: str,
@@ -113,24 +131,49 @@ class TradingDaemon:
     ) -> Optional[str]:
         mode = self.settings.strategy_cfg.daemon.server_stop_order_type
         try:
-            return self.gateway.place_or_update_protective_stop(
+            res_oid = self.gateway.place_or_update_protective_stop(
                 symbol, shares, stop_price, existing_order_id, order_mode=mode
             )
         except TypeError:
             # Backward compatibility for lightweight test mocks with 4-arg signature
-            return self.gateway.place_or_update_protective_stop(
+            res_oid = self.gateway.place_or_update_protective_stop(
                 symbol, shares, stop_price, existing_order_id
             )
+        pending_fill = getattr(self.gateway, "_pending_stop_fill", None)
+        if pending_fill is not None:
+            setattr(self.gateway, "_pending_stop_fill", None)
+            with self._order_lock:
+                live_p = self.store.get_positions().get(symbol.upper())
+                if live_p is not None:
+                    self._record_replaced_stop_oid(live_p, existing_order_id, pending_fill.broker_order_id)
+                    live_p.broker_stop_order_id = pending_fill.broker_order_id
+                    self.store.upsert_position(live_p)
+                    self._handle_protective_stop_update(live_p, pending_fill)
+            return None
+        return res_oid
 
-    def _sync_sim_virtual_cash(self, delta_usd: float, tier_key_hint: Optional[str] = None) -> None:
-        if getattr(self.gateway, "trd_env_name", "SIMULATE") == "REAL":
+    def _sync_sim_virtual_cash(
+        self,
+        delta_usd: float,
+        tier_key_hint: Optional[str] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> None:
+        if getattr(self.gateway, "trd_env_name", "SIMULATE") == "REAL" and self.gateway.has_target_account():
             return
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
         t_key = tier_key_hint or self.settings.active_tier_key
         t_prof = self.settings.tiers_cfg.get_active(t_key)
-        self.store.adjust_virtual_cash(t_key, delta_usd, t_prof.reference_equity_usd)
+        self.store.adjust_virtual_cash(
+            t_key,
+            delta_usd,
+            t_prof.reference_equity_usd,
+            trade_date_et_iso=ref_now.astimezone(ET_TZ).date().isoformat(),
+        )
 
     def _ensure_sim_virtual_cash_bootstrapped(self, tier_key_hint: Optional[str] = None) -> None:
-        if getattr(self.gateway, "trd_env_name", "SIMULATE") == "REAL":
+        if getattr(self.gateway, "trd_env_name", "SIMULATE") == "REAL" and self.gateway.has_target_account():
             return
         t_key = tier_key_hint or self.settings.active_tier_key
         t_prof = self.settings.tiers_cfg.get_active(t_key)
@@ -210,7 +253,9 @@ class TradingDaemon:
             },
         )
         self.store.upsert_position(new_pos)
-        self._sync_sim_virtual_cash(-(plan.shares * plan.entry_price + est_buy_fee), tier_key)
+        self._sync_sim_virtual_cash(
+            -(plan.shares * plan.entry_price + est_buy_fee), tier_key, now_utc=now_utc
+        )
         self.notifier.send(
             "New Entry Executed",
             f"{sym} ({plan.setup.value}): {plan.shares} sh @ ${plan.entry_price:.2f}, "
@@ -227,7 +272,9 @@ class TradingDaemon:
         exit_reason: str,
         tier_key: str,
         tier: Any,
+        now_utc: Optional[datetime] = None,
     ) -> None:
+        ref_now = now_utc or datetime.now(timezone.utc)
         self._ensure_sim_virtual_cash_bootstrapped(tier_key)
         sell_fee = self.fee_model.estimate_leg(
             shares_to_sell, exit_price, OrderSide.SELL
@@ -255,6 +302,7 @@ class TradingDaemon:
             risk_per_share=pos.risk_per_share,
             exit_reason=exit_reason,
             entry_time=pos.entry_time.isoformat(),
+            exit_time=ref_now.isoformat(),
         )
         pos.shares = round(pos.shares - shares_to_sell, 6)
         if pos.shares <= 1e-5:
@@ -265,18 +313,24 @@ class TradingDaemon:
                     sym, pos.shares, pos.current_stop, pos.broker_stop_order_id
                 )
             self.store.upsert_position(pos)
-        self._sync_sim_virtual_cash(shares_to_sell * exit_price - sell_fee, tier_key)
+        self._sync_sim_virtual_cash(
+            shares_to_sell * exit_price - sell_fee, tier_key, now_utc=ref_now
+        )
         self.notifier.send("Position Exit", f"{sym}: {exit_reason} @ ${exit_price:.2f}", level="WARN")
 
     def startup_reconcile(self) -> Dict[str, Any]:
-        connected = self.gateway.is_connected() or self.gateway.connect()
+        connected = self.gateway.is_connected() or (
+            self.gateway.connect() if hasattr(self.gateway, "connect") else False
+        )
+        prov = self.settings.runtime_cfg.broker_provider
         summary: Dict[str, Any] = {
-            "futu_connected": connected,
+            "broker_provider": prov,
+            "broker_connected": connected,
             "reconciliation": {},
             "order_events": [],
         }
         # Only overwrite SQLite positions from broker when the target trading environment
-        # (e.g. REAL, or an activated Futu SIMULATE sub-account) actually exists on the broker.
+        # (e.g. Schwab REAL or Alpaca Paper) actually exists on the broker.
         # In local paper-simulation mode (`PAPER-LOCAL`), SQLite is the source of truth for virtual holdings.
         if connected and self.gateway.has_target_account():
             summary["order_events"] = self.reconcile_open_orders()
@@ -293,7 +347,8 @@ class TradingDaemon:
             "daemon_heartbeat",
             {
                 "alive": True,
-                "futu_connected": connected,
+                "broker_provider": prov,
+                "broker_connected": connected,
                 "trd_env": getattr(self.gateway, "trd_env_name", "SIMULATE"),
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             },
@@ -309,8 +364,9 @@ class TradingDaemon:
         is_terminal: bool,
     ) -> float:
         """
-        Prefers exact broker billing fee via order_fee_query() on terminal REAL fills;
-        gracefully falls back to FutuUSFeeModel so fees are never recorded as $0.00.
+        Prefers exact broker billing fee via query_order_fee() on terminal fills;
+        otherwise computes exact hard_fee_usd (`slippage_bps=0.0`) because realized broker
+        `avg_fill_price` already reflects actual bid/ask execution without synthetic slippage!
         """
         if shares <= 0 or fill_price <= 0:
             return 0.0
@@ -318,32 +374,39 @@ class TradingDaemon:
             exact_fee = self.gateway.query_order_fee(broker_order_id)
             if exact_fee is not None and exact_fee > 0.0:
                 return round(exact_fee, 4)
-        return self.fee_model.estimate_leg(shares, fill_price, side).total_friction_usd
+        return self.fee_model.estimate_leg(
+            shares, fill_price, side, slippage_bps=0.0
+        ).hard_fee_usd
 
     def on_broker_order_update(self, update: BrokerOrderUpdate) -> Optional[str]:
         """
-        Thread-safe, idempotent handler invoked by both real-time ZyTradeOrderHandler push callbacks
+        Thread-safe, idempotent handler invoked by both real-time push callbacks
         and pull-based reconcile_open_orders() polling:
         - Incrementally reconciles `delta_shares = update.filled_shares - order.reconciled_shares`
           so push + poll concurrency never double-counts shares or closed_trades!
-        - Reconstructs OpenPosition from `orders.plan_json` on first BUY fill and immediately
-          arms/updates the Futu server-side protective stop order.
-        - Detects server-side protective stop order executions (`pos.broker_stop_order_id`).
+        - Matches both active `pos.broker_stop_order_id` and `replaced_stop_oids` so partial fills
+          on replaced parent `PUT`/`PATCH` stop orders are never dropped or misrouted!
         """
         with self._order_lock:
-            # 1. Check if this update belongs to an active server-side protective stop order
+            # 1. Check if this update belongs to an active or recently replaced server-side protective stop
             open_positions = self.store.get_positions()
             for sym, pos in open_positions.items():
-                if (
-                    pos.broker_stop_order_id
-                    and update.broker_order_id
-                    and pos.broker_stop_order_id == update.broker_order_id
+                replaced_oids = pos.metadata.get("replaced_stop_oids") or []
+                if update.broker_order_id and (
+                    pos.broker_stop_order_id == update.broker_order_id
+                    or update.broker_order_id in replaced_oids
                 ):
                     return self._handle_protective_stop_update(pos, update)
 
-            # 2. Match against tracked entry/exit order in SQLite
+            # 2. Match against tracked entry/exit order in SQLite (with LIMIT-only crash-recovery PENDING fallback)
             order_row = self.store.find_order_for_broker_update(
-                update.broker_order_id, update.remark
+                update.broker_order_id,
+                update.remark,
+                symbol=update.symbol,
+                side=update.side,
+                qty=update.qty,
+                order_type=update.order_type,
+                updated_time=update.updated_time,
             )
             if order_row is None:
                 return None
@@ -436,11 +499,27 @@ class TradingDaemon:
                             float(pos.metadata.get("buy_fee_usd") or 0.0) + delta_fee, 4
                         )
 
-                    if self.settings.strategy_cfg.daemon.place_server_side_stop:
-                        pos.broker_stop_order_id = self._place_stop_order(
-                            sym, pos.shares, pos.current_stop, pos.broker_stop_order_id
-                        )
                     self.store.upsert_position(pos)
+                    if self.settings.strategy_cfg.daemon.place_server_side_stop:
+                        prev_st_buy = pos.broker_stop_order_id
+                        new_buy_st = self._place_stop_order(
+                            sym, pos.shares, pos.current_stop, prev_st_buy
+                        )
+                        after_buy_p = self.store.get_positions().get(sym)
+                        if after_buy_p is not None and abs(after_buy_p.shares - pos.shares) < 1e-5:
+                            if new_buy_st and getattr(self.gateway, "last_stop_sync_ok", True):
+                                self._record_replaced_stop_oid(after_buy_p, prev_st_buy, new_buy_st)
+                                after_buy_p.broker_stop_order_id = new_buy_st
+                            else:
+                                # Preserve existing live server-side stop (`prev_st_buy`) if Print #2 modify transiently failed;
+                                # only clear a `< 1.0 sh` `SIM-*` placeholder once shares cross `>= 1.0`.
+                                after_buy_p.broker_stop_order_id = (
+                                    None
+                                    if (prev_st_buy and prev_st_buy.startswith("SIM-") and after_buy_p.shares >= 1.0)
+                                    else prev_st_buy
+                                )
+                            self.store.upsert_position(after_buy_p)
+                            pos = after_buy_p
                     self._sync_sim_virtual_cash(-(delta_notional + delta_fee), tier_hint)
                     event_summary = (
                         f"BUY {sym} filled +{delta_shares} sh (total {pos.shares} sh) "
@@ -515,16 +594,25 @@ class TradingDaemon:
                                 self.gateway.cancel_order(pos.broker_stop_order_id)
                             self.store.remove_position(sym)
                         else:
+                            self.store.upsert_position(pos)
                             if self.settings.strategy_cfg.daemon.place_server_side_stop:
+                                prev_st_id = pos.broker_stop_order_id
                                 new_st_oid = self._place_stop_order(
                                     sym,
                                     pos.shares,
                                     pos.current_stop,
-                                    pos.broker_stop_order_id,
+                                    prev_st_id,
                                 )
-                                if new_st_oid and getattr(self.gateway, "last_stop_sync_ok", True):
-                                    pos.broker_stop_order_id = new_st_oid
-                            self.store.upsert_position(pos)
+                                after_sell_p = self.store.get_positions().get(sym)
+                                if (
+                                    after_sell_p is not None
+                                    and abs(after_sell_p.shares - pos.shares) < 1e-5
+                                    and new_st_oid
+                                    and getattr(self.gateway, "last_stop_sync_ok", True)
+                                ):
+                                    self._record_replaced_stop_oid(after_sell_p, prev_st_id, new_st_oid)
+                                    after_sell_p.broker_stop_order_id = new_st_oid
+                                    self.store.upsert_position(after_sell_p)
 
                     self._sync_sim_virtual_cash(delta_notional - delta_fee, tier_hint)
 
@@ -627,6 +715,7 @@ class TradingDaemon:
                         reason=f"{note} | Aborted partial SELL: could not reduce GTC stop qty",
                     )
                     return False
+                self._record_replaced_stop_oid(pos, prior_stop_oid, reduced_oid)
                 pos.broker_stop_order_id = reduced_oid
         elif prior_stop_oid:
             if not self._cancel_or_verify_dead_stop(sym, prior_stop_oid, pos.shares):
@@ -657,12 +746,20 @@ class TradingDaemon:
             with self._order_lock:
                 rem_p = self.store.get_positions().get(sym)
                 if rem_p is not None and rem_p.shares > 1e-5:
+                    prev_rem_oid = rem_p.broker_stop_order_id
                     restored_oid = self._place_stop_order(
-                        sym, rem_p.shares, rem_p.current_stop, rem_p.broker_stop_order_id
+                        sym, rem_p.shares, rem_p.current_stop, prev_rem_oid
                     )
-                    if restored_oid and getattr(self.gateway, "last_stop_sync_ok", True):
-                        rem_p.broker_stop_order_id = restored_oid
-                        self.store.upsert_position(rem_p)
+                    after_rem = self.store.get_positions().get(sym)
+                    if (
+                        after_rem is not None
+                        and abs(after_rem.shares - rem_p.shares) < 1e-5
+                        and restored_oid
+                        and getattr(self.gateway, "last_stop_sync_ok", True)
+                    ):
+                        self._record_replaced_stop_oid(after_rem, prev_rem_oid, restored_oid)
+                        after_rem.broker_stop_order_id = restored_oid
+                        self.store.upsert_position(after_rem)
         return False
 
     def commit_ratcheted_position(
@@ -681,7 +778,12 @@ class TradingDaemon:
                 new_st_oid = self._place_stop_order(
                     sym, pos.shares, pos.current_stop, live_p.broker_stop_order_id
                 )
+                # Re-read SQLite: if `_place_stop_order` synchronously settled a stop fill, NEVER resurrect `pos`!
+                after_p = self.store.get_positions().get(sym)
+                if after_p is None or abs(after_p.shares - pos.shares) > 1e-5:
+                    return
                 if new_st_oid and getattr(self.gateway, "last_stop_sync_ok", True):
+                    self._record_replaced_stop_oid(pos, live_p.broker_stop_order_id, new_st_oid)
                     pos.broker_stop_order_id = new_st_oid
                 else:
                     pos.current_stop = prev_stop
@@ -693,24 +795,34 @@ class TradingDaemon:
         self, pos: OpenPosition, update: BrokerOrderUpdate
     ) -> Optional[str]:
         curr_oid = str(update.broker_order_id or "")
+        is_current_stop = bool(curr_oid and pos.broker_stop_order_id == curr_oid)
+        per_oid_state = dict(pos.metadata.get("stop_reconciled_by_oid") or {})
         tracked_oid = str(pos.metadata.get("stop_reconciled_oid") or "")
-        if curr_oid and tracked_oid != curr_oid:
-            prev_stop_filled = 0.0
-            prev_notional = 0.0
-            prev_fee = 0.0
-        else:
+
+        if curr_oid and curr_oid in per_oid_state:
+            oid_rec = per_oid_state[curr_oid]
+            prev_stop_filled = float(oid_rec.get("shares") or 0.0)
+            prev_notional = float(oid_rec.get("notional") or 0.0)
+            prev_fee = float(oid_rec.get("fee") or 0.0)
+        elif curr_oid and tracked_oid == curr_oid:
             prev_stop_filled = float(pos.metadata.get("stop_reconciled_shares") or 0.0)
             prev_notional = float(pos.metadata.get("stop_reconciled_notional") or 0.0)
             prev_fee = float(pos.metadata.get("stop_reconciled_fee") or 0.0)
+        else:
+            prev_stop_filled = 0.0
+            prev_notional = 0.0
+            prev_fee = 0.0
 
         new_filled = max(prev_stop_filled, float(update.filled_shares or 0.0))
         delta = round(new_filled - prev_stop_filled, 6)
+        raw_st_upper = (update.raw_status or "").strip().upper()
         if delta <= 1e-6:
             if (
-                update.status.is_terminal
+                is_current_stop
+                and update.status.is_terminal
                 and update.status != OrderStatus.FILLED
+                and raw_st_upper != "REPLACED"
                 and pos.shares > 1e-5
-                and pos.broker_stop_order_id == update.broker_order_id
             ):
                 pos.broker_stop_order_id = None
                 self.store.upsert_position(pos)
@@ -743,7 +855,9 @@ class TradingDaemon:
             total_stop_fee = round(exact_total_fee, 4)
             delta_fee = max(0.0, round(total_stop_fee - prev_fee, 4))
         else:
-            delta_fee = self.fee_model.estimate_leg(delta, slice_px, OrderSide.SELL).total_friction_usd
+            delta_fee = self.fee_model.estimate_leg(
+                delta, slice_px, OrderSide.SELL, slippage_bps=0.0
+            ).hard_fee_usd
             total_stop_fee = round(prev_fee + delta_fee, 4)
 
         alloc_buy_fee = (
@@ -788,17 +902,47 @@ class TradingDaemon:
         pos.metadata["stop_reconciled_shares"] = new_filled
         pos.metadata["stop_reconciled_notional"] = round(new_notional, 6)
         pos.metadata["stop_reconciled_fee"] = total_stop_fee
+        per_oid_state[curr_oid] = {
+            "shares": new_filled,
+            "notional": round(new_notional, 6),
+            "fee": total_stop_fee,
+        }
+        pos.metadata["stop_reconciled_by_oid"] = dict(list(per_oid_state.items())[-6:])
         if pos.shares <= 1e-5:
+            if pos.broker_stop_order_id and not is_current_stop:
+                self.gateway.cancel_order(pos.broker_stop_order_id)
             self.store.remove_position(pos.symbol)
         else:
-            if update.status.is_terminal and pos.broker_stop_order_id == update.broker_order_id:
+            self.store.upsert_position(pos)
+            if not is_current_stop and pos.broker_stop_order_id and self.settings.strategy_cfg.daemon.place_server_side_stop:
+                # A replaced parent stop settled a partial fill -> sync active child stop qty down to remaining shares!
+                prev_child = pos.broker_stop_order_id
+                synced_child = self._place_stop_order(pos.symbol, pos.shares, pos.current_stop, prev_child)
+                after_child_p = self.store.get_positions().get(pos.symbol)
+                if (
+                    after_child_p is not None
+                    and abs(after_child_p.shares - pos.shares) < 1e-5
+                    and synced_child
+                    and getattr(self.gateway, "last_stop_sync_ok", True)
+                ):
+                    self._record_replaced_stop_oid(after_child_p, prev_child, synced_child)
+                    after_child_p.broker_stop_order_id = synced_child
+                    self.store.upsert_position(after_child_p)
+            elif update.status.is_terminal and is_current_stop:
                 # Terminal partial stop (`CANCELLED_PART` / `EXPIRED`): clear dead stop ID and re-arm remaining shares!
                 pos.broker_stop_order_id = None
+                self.store.upsert_position(pos)
                 if self.settings.strategy_cfg.daemon.place_server_side_stop:
                     rearmed_oid = self._place_stop_order(pos.symbol, pos.shares, pos.current_stop, None)
-                    if rearmed_oid and getattr(self.gateway, "last_stop_sync_ok", True):
-                        pos.broker_stop_order_id = rearmed_oid
-            self.store.upsert_position(pos)
+                    after_rearm_p = self.store.get_positions().get(pos.symbol)
+                    if (
+                        after_rearm_p is not None
+                        and abs(after_rearm_p.shares - pos.shares) < 1e-5
+                        and rearmed_oid
+                        and getattr(self.gateway, "last_stop_sync_ok", True)
+                    ):
+                        after_rearm_p.broker_stop_order_id = rearmed_oid
+                        self.store.upsert_position(after_rearm_p)
         self._sync_sim_virtual_cash(delta_notional - delta_fee, tier_hint)
 
         msg = f"{pos.symbol}: server-side stop filled {delta} sh @ ${slice_px:.2f} ({reason.value})"
@@ -873,13 +1017,23 @@ class TradingDaemon:
                     if side_str == "SELL" and self.settings.strategy_cfg.daemon.place_server_side_stop:
                         rem_pos = self.store.get_positions().get(str(fresh["symbol"]))
                         if rem_pos is not None and rem_pos.shares > 1e-5:
-                            rem_pos.broker_stop_order_id = self._place_stop_order(
+                            prev_ttl_stop = rem_pos.broker_stop_order_id
+                            rearmed_ttl = self._place_stop_order(
                                 rem_pos.symbol,
                                 rem_pos.shares,
                                 rem_pos.current_stop,
-                                rem_pos.broker_stop_order_id,
+                                prev_ttl_stop,
                             )
-                            self.store.upsert_position(rem_pos)
+                            after_ttl_p = self.store.get_positions().get(rem_pos.symbol)
+                            if (
+                                after_ttl_p is not None
+                                and abs(after_ttl_p.shares - rem_pos.shares) < 1e-5
+                                and rearmed_ttl
+                                and getattr(self.gateway, "last_stop_sync_ok", True)
+                            ):
+                                self._record_replaced_stop_oid(after_ttl_p, prev_ttl_stop, rearmed_ttl)
+                                after_ttl_p.broker_stop_order_id = rearmed_ttl
+                                self.store.upsert_position(after_ttl_p)
                     events.append(
                         f"TTL timeout ({int(elapsed_sec)}s >= {ttl_sec}s): {cid} -> {term_status.value} (filled={filled_sh})"
                     )
@@ -914,9 +1068,9 @@ class TradingDaemon:
     def _select_quota_safe_universe(self) -> List[Any]:
         """
         When Alpaca Market Data API is configured, unlocks the full 100-stock + sector ETF pool
-        in a single batch request (<1.5s, 0 Futu quota).
+        in a single batch request (<1.5s).
         When running without Alpaca credentials, caps scan to top 16 cross-sector leaders so
-        Futu's 60 req/30s & 30-day K-line subscription quotas are never exhausted.
+        fallback rate limits are never exhausted.
         """
         non_broad = [
             s for s in self.settings.watchlist_cfg.universe if s.sector != "Broad_ETF"
@@ -978,7 +1132,11 @@ class TradingDaemon:
                     intraday_rets[sec.symbol] = (
                         d_bars[-1].close - d_bars[-2].close
                     ) / d_bars[-2].close
-                flow = self.gateway.get_capital_flow(sec.symbol)
+                flow = (
+                    self.gateway.get_capital_flow(sec.symbol)
+                    if isinstance(self.gateway, MarketDataAdapter) and self.gateway.is_connected()
+                    else self.market_data.get_capital_flow(sec.symbol)
+                )
                 if flow is not None:
                     flows[sec.symbol] = flow
                 if check_edgar:
@@ -1016,6 +1174,8 @@ class TradingDaemon:
     ) -> Dict[str, Any]:
         """Executes a single deterministic daemon tick safely."""
         now = now_override or datetime.now(timezone.utc)
+        if bool(getattr(self.gateway, "is_manual_execution_only", False)):
+            return self.swing_pipeline.run_readonly_scan(now_utc=now, check_edgar=check_edgar)
         session = get_us_market_session(now)
 
         # Automatic background loop pauses all scans while US Regular Trading Hours are closed
@@ -1025,7 +1185,7 @@ class TradingDaemon:
                 "daemon_heartbeat",
                 {
                     "alive": True,
-                    "futu_connected": self.gateway.is_connected(),
+                    "broker_connected": self.gateway.is_connected(),
                     "trd_env": getattr(self.gateway, "trd_env_name", "SIMULATE"),
                     "market_open": False,
                     "market_phase": session.phase,
@@ -1050,7 +1210,7 @@ class TradingDaemon:
 
         tier = self.settings.tiers_cfg.get_active(tier_override)
 
-        # Watchdog check: reconnect FutuOpenD if dropped
+        # Watchdog check: reconnect broker gateway if disconnected
         if not self.gateway.is_connected() and hasattr(self.gateway, "connect"):
             self.gateway.connect()
 
@@ -1076,6 +1236,14 @@ class TradingDaemon:
         # 1. Always step & protect existing open positions (even during YELLOW/RED regimes)
         exits_triggered: List[str] = []
         open_positions = self.store.get_positions()
+        eff_tier_key = tier_override or self.settings.active_tier_key
+        acct_mode = str(getattr(self.gateway, "account_mode", "") or self.settings.effective_account_mode).upper()
+        trd_env_cycle = getattr(self.gateway, "trd_env_name", "SIMULATE")
+        if has_target_acc and trd_env_cycle == "REAL":
+            acct_pre = self.gateway.get_account_summary()
+            live_cycle_equity = float(acct_pre.get("equity_usd", 0.0))
+        else:
+            live_cycle_equity = tier.reference_equity_usd + self.store.realized_pnl_since("2000-01-01T00:00:00")
         for sym, pos in list(open_positions.items()):
             # Skip duplicate exit evaluation while an exit order for this symbol is already in-flight
             if self.store.get_active_orders(side=OrderSide.SELL, symbol=sym):
@@ -1110,6 +1278,25 @@ class TradingDaemon:
                 is_new_bar=is_new_bar,
                 is_eod_window=(session_bar_num >= eod_threshold),
             )
+
+            # FINRA PDT Guard (<$25k MARGIN): never block protective stops, only skip discretionary T+0 flatten
+            pos_entry_utc = (
+                pos.entry_time.replace(tzinfo=timezone.utc)
+                if pos.entry_time.tzinfo is None
+                else pos.entry_time.astimezone(timezone.utc)
+            )
+            now_utc_norm = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+            if (
+                action.should_exit
+                and action.reason == ExitReason.EOD_T0_FLATTEN
+                and acct_mode == "MARGIN"
+                and live_cycle_equity < 25_000.0
+                and pos_entry_utc.astimezone(ET_TZ).date() == now_utc_norm.astimezone(ET_TZ).date()
+                and self.risk_gate.count_rolling_5td_day_trades(now_utc_norm) >= 3
+            ):
+                logger.info("PDT guard skipped discretionary EOD_T0_FLATTEN on %s (3/3 day trades used)", sym)
+                self.commit_ratcheted_position(pos, prev_stop=prev_stop, prev_breakeven=prev_be_armed)
+                continue
 
             if action.should_exit and action.shares_to_sell > 0:
                 is_scale_out = action.reason == ExitReason.SCALE_OUT_2R
@@ -1184,8 +1371,8 @@ class TradingDaemon:
 
             if has_target_acc and trd_env_name == "REAL":
                 acct = self.gateway.get_account_summary()
-                equity = acct["equity_usd"] if acct["equity_usd"] > 0 else tier.reference_equity_usd
-                cash = max(0.0, acct["cash_usd"] - in_flight_reserved_cash)
+                equity = float(acct.get("equity_usd", 0.0))
+                cash = max(0.0, float(acct.get("cash_usd", 0.0)))
             else:
                 # Paper Simulation Mode: size strictly from virtual Tier capital + realized paper PnL
                 realized_all = self.store.realized_pnl_since("2000-01-01T00:00:00")
@@ -1225,7 +1412,11 @@ class TradingDaemon:
                     continue
                 bars_15m = self.market_data.get_bars(sym, timeframe="15m", days=5)
                 bars_1d = self.market_data.get_bars(sym, timeframe="1d", days=40)
-                flow = self.gateway.get_capital_flow(sym) if self.gateway.is_connected() else self.market_data.get_capital_flow(sym)
+                flow = (
+                    self.gateway.get_capital_flow(sym)
+                    if isinstance(self.gateway, MarketDataAdapter) and self.gateway.is_connected()
+                    else self.market_data.get_capital_flow(sym)
+                )
                 sig = self.signal_engine.evaluate_15m(
                     symbol=sym,
                     sector=item["sector"],
@@ -1239,17 +1430,40 @@ class TradingDaemon:
                 if sig is None:
                     continue
 
+                raw_settled_cycle: Optional[float] = None
+                sizing_cash_cycle = max(0.0, cash)
+                if acct_mode == "CASH":
+                    if has_target_acc and trd_env_name == "REAL":
+                        raw_settled_cycle = float(acct.get("settled_cash_usd", acct["cash_usd"]))
+                    else:
+                        today_iso = (now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now).astimezone(ET_TZ).date().isoformat()
+                        raw_settled_cycle = self.store.get_settled_virtual_cash(eff_tier_key, tier.reference_equity_usd, today_iso)
+                    cur_in_flight_c = sum(
+                        max(0.0, float(o.get("shares") or 0.0) - float(o.get("filled_shares") or 0.0))
+                        * float(o.get("limit_price") or 0.0)
+                        for o in self.store.get_active_orders(side=OrderSide.BUY)
+                    )
+                    sizing_cash_cycle = min(sizing_cash_cycle, max(0.0, raw_settled_cycle - cur_in_flight_c))
+
                 plan, plan_status = self.exit_engine.build_position_plan(
                     signal=sig,
                     account_equity_usd=equity,
-                    available_cash_usd=max(0.0, cash),
+                    available_cash_usd=sizing_cash_cycle,
                     tier=tier,
                     position_scale=pos_scale,
                 )
                 if plan is None or plan_status != "APPROVED":
                     continue
 
-                gate = self.risk_gate.check_entry(plan, tier, equity, open_positions, now=now)
+                gate = self.risk_gate.check_entry(
+                    plan,
+                    tier,
+                    equity,
+                    open_positions,
+                    now=now,
+                    raw_settled_cash_usd=raw_settled_cycle,
+                    account_mode=acct_mode,
+                )
                 if not gate.allowed:
                     logger.info("Risk Gate blocked %s: %s", sym, gate.reason)
                     continue
@@ -1337,7 +1551,7 @@ class TradingDaemon:
             "daemon_heartbeat",
             {
                 "alive": True,
-                "futu_connected": self.gateway.is_connected(),
+                "broker_connected": self.gateway.is_connected(),
                 "trd_env": getattr(self.gateway, "trd_env_name", "SIMULATE"),
                 "market_open": session.is_open,
                 "market_phase": session.phase,
@@ -1380,6 +1594,8 @@ class TradingDaemon:
         Dispatches to the 4-Phase Daily Swing Pipeline when `strategy.mode == 'swing_1d'`,
         or the legacy 15m intraday loop when `strategy.mode == 'intraday_15m'`.
         """
+        if bool(getattr(self.gateway, "is_manual_execution_only", False)):
+            return self.swing_pipeline.run_readonly_scan(now_utc=now_override, check_edgar=check_edgar)
         if self.settings.strategy_cfg.mode == "swing_1d":
             return self.swing_pipeline.run_due_phase(
                 now_utc=now_override,

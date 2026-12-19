@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "zy-quant"
 version = "0.1.0"
-description = "Resilient US Equities Short-Term & Swing Quant Trading System powered by Futu OpenAPI"
+description = "Resilient US Equities Swing Quantitative Trading System powered by Charles Schwab Trader API & Alpaca Market Data"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -17,7 +17,7 @@ dependencies = [
     "numpy>=2.0.0",
     "httpx>=0.27.0",
     "yfinance>=0.2.50",
-    "futu-api>=9.0.0",
+    "python-dotenv>=1.0.1",
 ]
 
 [project.optional-dependencies]

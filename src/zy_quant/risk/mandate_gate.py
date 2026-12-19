@@ -107,6 +107,8 @@ def evaluate_pure_portfolio_risk(
     buys_today: int = 0,
     buys_7d: int = 0,
     raw_settled_cash_usd: Optional[float] = None,
+    account_mode: str = "CASH",
+    rolling_5d_day_trades: int = 0,
     daily_bars_map: Optional[Mapping[str, Sequence[Bar]]] = None,
     as_of_date: Optional[date] = None,
     enforce_swing_heat: bool = False,
@@ -129,7 +131,7 @@ def evaluate_pure_portfolio_risk(
                 f"Daily loss circuit breaker active (${daily_pnl_usd:.2f} <= ${max_loss_usd:.2f})",
             )
 
-    # 2. Daily & Weekly Trade Frequency Caps
+    # 2. Daily & Weekly Trade Frequency Caps + Margin <$25k FINRA PDT Guard
     if buys_today >= tier.max_trades_per_day:
         return RiskDecision(
             False,
@@ -139,6 +141,11 @@ def evaluate_pure_portfolio_risk(
         return RiskDecision(
             False,
             f"Weekly trade frequency cap reached ({buys_7d}/{tier.max_trades_per_week}) to preserve fee budget",
+        )
+    if (account_mode or "CASH").strip().upper() == "MARGIN" and eq < 25_000.0 and rolling_5d_day_trades >= 3:
+        return RiskDecision(
+            False,
+            f"FINRA PDT guard (<$25k MARGIN): {rolling_5d_day_trades}/3 day trades used in rolling 5 trading days",
         )
 
     # 3. Cash-Account T+1 Settled-Cash GFV Guard (includes limit cushion, est entry fee & open BUY reservations)
@@ -262,7 +269,9 @@ class MandateRiskGate:
         self.store = store
         self.daemon_cfg = daemon_cfg
 
-    def evaluate_stoploss_guard(self, ref_now: datetime) -> tuple[bool, str, Dict[str, Any]]:
+    def evaluate_stoploss_guard(
+        self, ref_now: datetime, persist: bool = True
+    ) -> tuple[bool, str, Dict[str, Any]]:
         cfg = self.daemon_cfg.stoploss_guard
         if not cfg.enabled:
             return True, "DISABLED", {"active": False}
@@ -306,7 +315,8 @@ class MandateRiskGate:
                 "cooldown_triggered_at": new_watermark,
                 "triggered_episodes": len(recent_eps),
             }
-            self.store.set_flag("stoploss_guard_state", new_state)
+            if persist:
+                self.store.set_flag("stoploss_guard_state", new_state)
             return (
                 False,
                 f"StoplossGuard triggered ({len(recent_eps)} distinct stops in {cfg.lookback_trading_days}td) "
@@ -323,6 +333,32 @@ class MandateRiskGate:
                 "cooldown_triggered_at": watermark_iso,
             },
         )
+
+    def count_rolling_5td_day_trades(self, ref_now: datetime) -> int:
+        """
+        Counts distinct `(symbol, entry_time)` round-trip day trades (`entry_date == exit_date` in `ET_TZ`)
+        within the inclusive 5-trading-day FINRA PDT window `[add_trading_days(today_et, -4) .. today_et]`.
+        """
+        today_et = ref_now.astimezone(ET_TZ).date()
+        win_start_d = add_trading_days(today_et, -4)
+        since_utc = datetime.combine(win_start_d, time(0, 0), tzinfo=ET_TZ).astimezone(timezone.utc)
+        episodes = self.store.list_closed_episodes_since(since_utc.isoformat())
+        count = 0
+        for ep in episodes:
+            try:
+                en_dt = datetime.fromisoformat(str(ep["entry_time"]))
+                ex_dt = datetime.fromisoformat(str(ep["exit_time"]))
+                if en_dt.tzinfo is None:
+                    en_dt = en_dt.replace(tzinfo=timezone.utc)
+                if ex_dt.tzinfo is None:
+                    ex_dt = ex_dt.replace(tzinfo=timezone.utc)
+                en_d = en_dt.astimezone(ET_TZ).date()
+                ex_d = ex_dt.astimezone(ET_TZ).date()
+                if en_d == ex_d and win_start_d <= ex_d <= today_et:
+                    count += 1
+            except Exception:
+                continue
+        return count
 
     def get_portfolio_heat_snapshot(
         self,
@@ -345,6 +381,7 @@ class MandateRiskGate:
         enforce_swing_heat: bool = False,
         corr_lookback_days: int = 60,
         raw_settled_cash_usd: Optional[float] = None,
+        account_mode: str = "CASH",
     ) -> RiskDecision:
         ref_now = now or datetime.now(timezone.utc)
         if ref_now.tzinfo is None:
@@ -377,6 +414,12 @@ class MandateRiskGate:
         week_start = (ref_now - timedelta(days=7)).isoformat()
         buys_week = self.store.count_trade_budget_orders_since(week_start, side=OrderSide.BUY)
         active_buys = self.store.get_active_orders(side=OrderSide.BUY)
+        mode_norm = (account_mode or "CASH").strip().upper()
+        day_trades_5d = (
+            self.count_rolling_5td_day_trades(ref_now)
+            if mode_norm == "MARGIN" and account_equity_usd < 25_000.0
+            else 0
+        )
 
         return evaluate_pure_portfolio_risk(
             plan=plan,
@@ -389,6 +432,8 @@ class MandateRiskGate:
             buys_today=buys_today,
             buys_7d=buys_week,
             raw_settled_cash_usd=raw_settled_cash_usd,
+            account_mode=mode_norm,
+            rolling_5d_day_trades=day_trades_5d,
             daily_bars_map=daily_bars_map,
             as_of_date=as_of_date or et_today,
             enforce_swing_heat=enforce_swing_heat,

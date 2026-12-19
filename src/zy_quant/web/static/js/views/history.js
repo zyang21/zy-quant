@@ -59,7 +59,7 @@ export class TradeHistoryView {
             <option value="">All Exit Rules</option>
             <option value="CHANDELIER_TRAIL">Chandelier Trailing Profit</option>
             <option value="SCALE_OUT_2R">Scale-Out Profit Lock</option>
-            <option value="EOD_T0_FLATTEN">Futu HK T+0 EOD Shield</option>
+            <option value="EOD_T0_FLATTEN">T+0 Closing Window Shield</option>
             <option value="BREAKEVEN_STOP">Breakeven Guard</option>
             <option value="INITIAL_ATR_STOP">Initial ATR Stop</option>
             <option value="TIME_BARRIER">4h Time Barrier</option>
@@ -140,7 +140,7 @@ export class TradeHistoryView {
         value: fmtUsd(s.net_pnl_usd, true),
         valueClass: s.net_pnl_usd >= 0 ? 'txt-up' : 'txt-down',
         hint: `${s.trades_count || 0} Closed Trades`,
-        tooltip: 'Net profit/loss over the selected date range after all Futu fees.',
+        tooltip: 'Net profit/loss over the selected date range after all broker fees and regulatory pass-throughs.',
       }),
       metricTile({
         label: 'Gross PnL',

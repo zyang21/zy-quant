@@ -8,11 +8,14 @@ from typing import Any, Callable, Dict, List, Optional
 import pandas as pd
 
 from zy_quant.config import AppSettings
+from zy_quant.gateway.alpaca_paper_adapter import (
+    map_alpaca_order_status,
+    parse_alpaca_order_dict,
+)
 from zy_quant.gateway.base import BrokerExecutionAdapter, MarketDataAdapter
-from zy_quant.gateway.futu_adapter import (
-    FutuGatewayAdapter,
-    map_futu_order_status,
-    parse_futu_order_row,
+from zy_quant.gateway.schwab_adapter import (
+    map_schwab_order_status,
+    parse_schwab_order_dict,
 )
 from zy_quant.models import (
     Bar,
@@ -32,7 +35,7 @@ from zy_quant.storage.state_store import StateStore
 
 
 class FakeAsyncBrokerGateway(MarketDataAdapter, BrokerExecutionAdapter):
-    """Deterministic test double for Futu SIMULATE/REAL async order push & polling."""
+    """Deterministic test double for broker async order push & polling."""
 
     def __init__(self, has_account: bool = True, trd_env: str = "SIMULATE") -> None:
         self._has_account = has_account
@@ -379,7 +382,7 @@ def test_async_buy_submitted_partial_filled_and_idempotent_poll(tmp_path: Path) 
     final_ord = store.get_order(nvda_ord["client_order_id"])
     assert final_ord is not None
     assert final_ord["status"] == OrderStatus.FILLED.value
-    assert float(final_ord["fee_usd"]) > 0.0
+    assert float(final_ord["fee_usd"]) == 0.0  # Exact $0.00 Schwab BUY hard fee!
 
 
 def test_in_flight_slot_lock_and_unfilled_ttl_expiry_releases_budget(tmp_path: Path) -> None:
@@ -473,7 +476,7 @@ def test_partial_fill_ttl_timeout_cancels_remainder_and_locks_partial_position(
     assert updated is not None
     assert updated["status"] == OrderStatus.CANCELLED.value
     assert float(updated["filled_shares"]) == 3.0
-    assert float(updated["fee_usd"]) > 0.0
+    assert float(updated["fee_usd"]) == 0.0
 
     # OpenPosition retains exact 3.0 shares with matching 3.0-share protective stop!
     pos = store.get_positions()["NVDA"]
@@ -524,74 +527,43 @@ def test_fast_push_before_place_order_returns_and_server_side_stop_fill(tmp_path
     closed = store.query_closed_trades(symbol="NVDA")
     assert len(closed) == 1
     assert closed[0]["exit_reason"] == "INITIAL_ATR_STOP"
-    # Round-trip fee = buy_fee + exact REAL sell_fee ($2.37)
-    assert float(closed[0]["fee_usd"]) > 2.37
+    # Round-trip fee = $0.00 Schwab BUY fee + exact REAL sell_fee ($2.37)
+    assert round(float(closed[0]["fee_usd"]), 2) == 2.37
 
 
-def test_futu_order_fee_query_protocol_fallback_and_row_parser() -> None:
-    assert map_futu_order_status("FILLED_ALL", 10) == OrderStatus.FILLED
-    assert map_futu_order_status("FILLED_PART", 4) == OrderStatus.PARTIAL_FILLED
-    assert map_futu_order_status("CANCELLED_PART", 4) == OrderStatus.CANCELLED
-    assert map_futu_order_status("TIMEOUT", 0) == OrderStatus.EXPIRED
-    assert map_futu_order_status("SUBMIT_FAILED", 0) == OrderStatus.FAILED
+def test_schwab_and_alpaca_order_status_mappers_and_row_parsers() -> None:
+    assert map_schwab_order_status("FILLED", 10) == OrderStatus.FILLED
+    assert map_schwab_order_status("WORKING", 4) == OrderStatus.PARTIAL_FILLED
+    assert map_schwab_order_status("CANCELED", 4) == OrderStatus.CANCELLED
+    assert map_schwab_order_status("EXPIRED", 0) == OrderStatus.EXPIRED
+    assert map_schwab_order_status("REJECTED", 0) == OrderStatus.FAILED
 
-    df = pd.DataFrame(
-        [
-            {
-                "order_id": "998877",
-                "code": "US.NVDA",
-                "trd_side": "BUY",
-                "order_type": "NORMAL",
-                "order_status": "FILLED_PART",
-                "qty": 10.0,
-                "price": 141.0,
-                "dealt_qty": 6.0,
-                "dealt_avg_price": 140.88,
-                "remark": "BUY-NVDA-202611251500",
-                "last_err_msg": "N/A",
-                "updated_time": "2026-11-25 10:01:02",
-            }
-        ]
+    parsed = parse_schwab_order_dict(
+        {
+            "orderId": "998877",
+            "orderType": "LIMIT",
+            "status": "WORKING",
+            "quantity": 10.0,
+            "price": 141.0,
+            "filledQuantity": 6.0,
+            "orderLegCollection": [
+                {"instruction": "BUY", "quantity": 10.0, "instrument": {"symbol": "NVDA", "assetType": "EQUITY"}}
+            ],
+            "orderActivityCollection": [
+                {"activityType": "EXECUTION", "executionLegs": [{"quantity": 6.0, "price": 140.88}]}
+            ],
+        },
+        remark_lookup={"998877": "BUY-NVDA-202611251500"},
     )
-    parsed = parse_futu_order_row(df.iloc[0])
+    assert parsed is not None
     assert parsed.symbol == "NVDA"
     assert parsed.status == OrderStatus.PARTIAL_FILLED
     assert parsed.filled_shares == 6.0
     assert parsed.avg_fill_price == 140.88
-    assert parsed.last_err_msg == ""
+    assert parsed.remark == "BUY-NVDA-202611251500"
 
-    # Verify Built-In OpenAPIHost 'Unknown protocol ID' gracefully disables order_fee_query
-    adapter = FutuGatewayAdapter(trd_env="REAL")
-
-    class DummyFutuMod:
-        RET_OK = 0
-        RET_ERROR = -1
-
-        class TrdEnv:
-            REAL = "REAL"
-            SIMULATE = "SIMULATE"
-
-    class DummyTradeCtx:
-        def __init__(self) -> None:
-            self.fee_calls = 0
-
-        def get_acc_list(self) -> tuple[int, pd.DataFrame]:
-            return 0, pd.DataFrame([{"acc_id": 12345, "trd_env": "REAL", "acc_type": "MARGIN"}])
-
-        def order_fee_query(self, **kwargs: Any) -> tuple[int, Any]:
-            self.fee_calls += 1
-            return -1, "Unknown protocol ID: 2225"
-
-    dummy_ctx = DummyTradeCtx()
-    adapter._futu_mod = DummyFutuMod
-    adapter._trade_ctx = dummy_ctx
-    adapter.is_connected = lambda: True  # type: ignore[method-assign]
-
-    assert adapter.query_order_fee("998877") is None
-    assert adapter._order_fee_supported is False
-    # Second call short-circuits without repeating unsupported RPC
-    assert adapter.query_order_fee("998878") is None
-    assert dummy_ctx.fee_calls == 1
+    assert map_alpaca_order_status("filled", 5) == OrderStatus.FILLED
+    assert parse_alpaca_order_dict({"id": "R1", "status": "replaced", "filled_qty": "0"}) is None
 
 
 def test_paper_local_mode_preserves_immediate_virtual_execution(tmp_path: Path) -> None:

@@ -13,7 +13,7 @@ class QuantWorkspaceApp {
     this.lastDashboard = null;
 
     this.views = {
-      overview: new OverviewView(document.getElementById('view-overview')),
+      overview: new OverviewView(document.getElementById('view-overview'), this.api, () => this.syncDashboard()),
       history: new TradeHistoryView(document.getElementById('view-history'), this.api),
       backtest: new BacktestLabView(document.getElementById('view-backtest'), this.api),
     };

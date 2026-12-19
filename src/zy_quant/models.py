@@ -107,7 +107,7 @@ class QuoteSnapshot:
 
 @dataclass
 class CapitalFlowSnapshot:
-    """Real-time institutional capital flow from Futu get_capital_distribution()."""
+    """Institutional block capital flow snapshot."""
 
     symbol: str
     super_large_inflow: float
@@ -215,7 +215,7 @@ class PositionPlan:
 
 @dataclass
 class BrokerOrderUpdate:
-    """Normalized broker order status snapshot from Futu push handler or order_list_query()."""
+    """Normalized broker order status snapshot from real-time push callbacks or REST order polling."""
 
     broker_order_id: str
     symbol: str

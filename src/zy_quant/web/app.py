@@ -10,15 +10,22 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from zy_quant.backtest.engine import BacktestEngine
 from zy_quant.config import AppSettings
+from zy_quant.fees import build_fee_model_for_provider
+from zy_quant.gateway.factory import create_broker_gateway
+from zy_quant.gateway.manual_adapter import (
+    build_next_open_action_sheet,
+    record_manual_execution_fill,
+)
 from zy_quant.intel.market_hours import ET_TZ, get_us_market_session
 from zy_quant.intel.watchlist_scorer import SwingWatchlistScorer
+from zy_quant.models import OrderSide
 from zy_quant.runtime.daemon import TradingDaemon
 from zy_quant.services.analytics import HistoryQueryService, PortfolioAnalyticsService
 from zy_quant.services.log_stream import RingBufferLogHandler
@@ -47,19 +54,34 @@ class ControlCenterApplication:
         self.logger = logging.getLogger("zy_quant.server")
 
         self.logger.info(
-            "zy-quant initialized (profile=%s, env=%s)",
+            "zy-quant initialized (profile=%s, broker=%s, env=%s)",
             self.settings.active_tier_key,
+            self.settings.runtime_cfg.broker_provider,
             self.daemon.gateway.trd_env_name,
         )
-        if self.daemon.gateway.api_token or self.daemon.gateway._tcp_reachable(timeout=0.4):
-            if self.daemon.gateway.connect():
-                self.daemon.startup_reconcile()
+        gw = self.daemon.gateway
+        should_probe = bool(
+            (
+                getattr(gw, "app_key", "")
+                and getattr(gw, "trd_env_name", "SIMULATE") == "REAL"
+                and getattr(gw, "token_path", Path("/nonexistent")).exists()
+            )
+            or (
+                self.settings.runtime_cfg.broker_provider == "alpaca_paper"
+                and hasattr(gw, "has_credentials")
+                and gw.has_credentials()
+            )
+        )
+        if should_probe and hasattr(gw, "connect") and gw.connect():
+            self.daemon.startup_reconcile()
 
     def _configure_logging(self) -> None:
         log_dir = self.settings.root_dir / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         root_logger = logging.getLogger()
         root_logger.setLevel(logging.INFO)
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
 
         if not any(isinstance(h, RingBufferLogHandler) for h in root_logger.handlers):
             root_logger.addHandler(self.log_buffer)
@@ -117,12 +139,17 @@ class ControlCenterApplication:
                 await asyncio.sleep(1)
 
     def refresh_config_if_needed(self) -> None:
-        """Hot-reloads config/settings.json & config/*.yaml, including live SIMULATE <-> REAL DB & gateway switches."""
+        """Hot-reloads config/settings.json & config/*.yaml, including live SIMULATE <-> REAL DB & broker switches."""
         fresh = AppSettings.load(self.settings.root_dir)
-        old_futu = self.settings.runtime_cfg.futu
-        new_futu = fresh.runtime_cfg.futu
+        old_cfg = self.settings.runtime_cfg
+        new_cfg = fresh.runtime_cfg
+        old_env = self.settings.effective_trd_env
+        new_env = fresh.effective_trd_env
+
         self.settings = fresh
         self.daemon.settings = fresh
+        self.daemon.fee_model = build_fee_model_for_provider(new_cfg.broker_provider)
+        self.daemon.exit_engine.fee_model = self.daemon.fee_model
         self.daemon.watchlist_scorer.cfg = fresh.watchlist_cfg
         self.daemon.exit_engine.cfg = fresh.strategy_cfg.exit_models
         self.daemon.risk_gate.daemon_cfg = fresh.strategy_cfg.daemon
@@ -154,65 +181,94 @@ class ControlCenterApplication:
             self.history_svc.store = new_store
             self.logger.info("Switched active ledger database to %s", new_db_path.name)
 
-        if (
-            new_futu.trd_env.upper() != self.daemon.gateway.trd_env_name
-            or new_futu.host != old_futu.host
-            or new_futu.port != old_futu.port
-            or new_futu.trade_pwd_md5 != old_futu.trade_pwd_md5
-        ):
-            self.daemon.gateway.trade_pwd_md5 = new_futu.trade_pwd_md5
-            ok = self.daemon.gateway.reconfigure(
-                host=new_futu.host,
-                port=new_futu.port,
-                trd_env=new_futu.trd_env,
-                api_token=new_futu.api_token or self.daemon.gateway.api_token,
-            )
-            if ok:
-                self.daemon.startup_reconcile()
+        broker_changed = (
+            new_cfg.broker_provider != old_cfg.broker_provider
+            or new_env != old_env
+            or new_cfg.account_mode != old_cfg.account_mode
+            or new_cfg.schwab.model_dump() != old_cfg.schwab.model_dump()
+            or new_cfg.alpaca.model_dump() != old_cfg.alpaca.model_dump()
+            or new_cfg.alpaca_trading.model_dump() != old_cfg.alpaca_trading.model_dump()
+        )
+        if broker_changed:
+            if hasattr(self.daemon.gateway, "close"):
+                self.daemon.gateway.close()
+            self.daemon.gateway = create_broker_gateway(fresh)
+            self.daemon.gateway.register_order_callback(self.daemon.on_broker_order_update)
+            rec = self.daemon.startup_reconcile()
             self.logger.info(
-                "Hot-reloaded Futu gateway configuration (env=%s, connected=%s)",
-                new_futu.trd_env.upper(),
-                ok,
+                "Hot-reloaded broker gateway (provider=%s, env=%s, connected=%s)",
+                new_cfg.broker_provider,
+                new_env,
+                rec.get("broker_connected"),
             )
 
-    def get_sanitized_connection_status(self) -> Dict[str, Any]:
+    def get_sanitized_connection_status(
+        self, raw_broker: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         """Returns broker connection health & data integrity alerts without exposing secrets."""
-        raw = self.daemon.gateway.get_broker_status()
+        raw = raw_broker if raw_broker is not None else self.daemon.gateway.get_broker_status()
         connected = bool(raw.get("connected"))
-        env_mode = str(raw.get("trd_env", "SIMULATE"))
+        prov = str(raw.get("broker_provider") or self.settings.runtime_cfg.broker_provider or "schwab")
+        prov_label = {
+            "schwab": "Charles Schwab API",
+            "manual_zinvest": "Manual Zinvest Bridge",
+            "alpaca_paper": "Alpaca Cloud Paper",
+            "paper_local": "Local Paper Ledger",
+        }.get(prov.lower(), prov)
+        env_mode = str(raw.get("trd_env") or self.settings.effective_trd_env)
         is_simulated = env_mode != "REAL"
         acct = raw.get("account_summary") or {}
-        fb = self.daemon.gateway.fallback
+        tok_rem_h = raw.get("token_expires_in_hours")
+        tok_warn = bool(raw.get("token_renewal_needed"))
+
+        md_fb = getattr(self.daemon.market_data, "fallback", None)
+        sub_fb = getattr(md_fb, "fallback", md_fb)
+        used_synthetic = bool(getattr(sub_fb, "used_synthetic", False))
+        used_yahoo = bool(getattr(sub_fb, "used_yahoo_fallback", False))
+
         fallback_alert = ""
         if not connected:
-            if fb.used_synthetic:
-                fallback_alert = "SYNTHETIC FAKE DATA ACTIVE — Results are artificial! Connect Futu OpenAPI immediately."
-            elif fb.used_yahoo_fallback:
-                fallback_alert = "LOCAL FALLBACK ACTIVE — Futu OpenAPI is disconnected; reading delayed Yahoo Finance data."
+            if used_synthetic:
+                fallback_alert = f"SYNTHETIC FAKE DATA ACTIVE — Results are artificial! Connect {prov_label} / Alpaca."
+            elif used_yahoo:
+                fallback_alert = f"LOCAL FALLBACK ACTIVE — {prov_label} disconnected; reading delayed Yahoo Finance data."
             else:
-                fallback_alert = "Futu OpenAPI is disconnected — real-time market data unavailable."
+                fallback_alert = f"{prov_label} is not yet authenticated/connected."
+        if tok_warn and tok_rem_h is not None:
+            tok_msg = f"Schwab 7-day OAuth refresh token expires in {tok_rem_h:.1f}h — run `zy-quant auth schwab` soon."
+            fallback_alert = f"{fallback_alert} | {tok_msg}".strip(" |")
+
         alpaca_ready = hasattr(self.daemon.market_data, "has_credentials") and bool(
             getattr(self.daemon.market_data, "has_credentials")()
         )
         if alpaca_ready and connected:
-            feed_label = "Alpaca 100-Stock Scan + Futu Live Execution"
+            feed_label = f"Alpaca 100-Stock Scan + {prov_label}"
         elif alpaca_ready:
-            feed_label = "Alpaca Market Data v2 (Futu Execution Offline)"
+            feed_label = f"Alpaca Market Data v2 ({prov_label} Offline)"
         elif connected:
-            feed_label = "Futu Real-Time Feed"
-        elif fb.used_synthetic:
+            feed_label = f"{prov_label} Active"
+        elif used_synthetic:
             feed_label = "Synthetic Fake Data"
         else:
             feed_label = "Fallback / Offline"
 
         return {
+            "broker_provider": prov,
+            "broker_label": prov_label,
+            "account_mode": str(raw.get("account_mode") or self.settings.effective_account_mode),
+            "token_expires_in_hours": tok_rem_h,
+            "token_renewal_needed": tok_warn,
             "connected": connected,
             "alpaca_configured": alpaca_ready,
             "is_simulated": is_simulated,
             "execution_mode": "Paper Simulation" if is_simulated else "Live Execution",
             "data_feed": feed_label,
-            "is_fallback_or_fake": (not connected and not alpaca_ready) or fb.used_synthetic,
-            "fallback_alert": fallback_alert if not alpaca_ready else ("" if connected else "Futu OpenAPI disconnected — market scan active via Alpaca, live order execution paused."),
+            "is_fallback_or_fake": (not connected and not alpaca_ready) or used_synthetic,
+            "fallback_alert": (
+                fallback_alert
+                if (not alpaca_ready or tok_warn)
+                else ("" if connected else f"{prov_label} offline — market scan active via Alpaca, live execution paused.")
+            ),
             "linked_broker_equity_usd": 0.0 if is_simulated else round(float(acct.get("equity_usd", 0.0)), 2),
         }
 
@@ -269,7 +325,7 @@ class ControlCenterApplication:
                     f"{x.time_stop_trading_days} trading days if < +0.25R "
                     f"(Heat <= {t.max_portfolio_heat_pct*100:.1f}%, Corr <= {t.max_pair_corr:.2f})"
                 ),
-                "min_expectancy": f"+{x.min_expectancy_r}R net of 2026 Futu HK fees",
+                "min_expectancy": f"+{x.min_expectancy_r}R net of {self.settings.runtime_cfg.broker_provider} fees",
             }
         return {
             "profile": t.label,
@@ -279,7 +335,7 @@ class ControlCenterApplication:
             "initial_stop_rule": f"{x.atr_stop_multiplier}x Wilder ATR({e.atr_period}) (Max {x.max_hard_stop_pct*100:.1f}%)",
             "profit_protection": f"Breakeven @ +{x.breakeven_trigger_r}R -> Chandelier {x.chandelier_atr_multiplier}x ATR Trail",
             "time_barrier": f"{x.time_stop_bars_15m} bars ({x.time_stop_bars_15m * 0.25:.1f}h) if < +{x.time_stop_min_progress_r}R",
-            "min_expectancy": f"+{x.min_expectancy_r}R net of Futu fees",
+            "min_expectancy": f"+{x.min_expectancy_r}R net of {self.settings.runtime_cfg.broker_provider} fees",
         }
 
 
@@ -322,6 +378,20 @@ class BacktestRequest(BaseModel):
 
 class DaemonToggleRequest(BaseModel):
     running: bool
+
+
+class ManualFillRequest(BaseModel):
+    symbol: str
+    side: str
+    shares: float
+    fill_price: float
+    stop_price: Optional[float] = None
+    sector: Optional[str] = None
+    setup: str = "MANUAL_SWING"
+    exit_reason: str = "MANUAL_EXIT"
+    earnings_cushion_date: Optional[str] = None
+    fee_usd: Optional[float] = None
+    tier_key: Optional[str] = None
 
 
 @app.get("/")
@@ -395,7 +465,7 @@ def get_dashboard() -> Dict[str, Any]:
         broker_summary=raw_broker.get("account_summary")
     )
     session_status = asdict(get_us_market_session())
-    conn_status = ctx.get_sanitized_connection_status()
+    conn_status = ctx.get_sanitized_connection_status(raw_broker=raw_broker)
 
     return {
         "server_time_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -510,3 +580,34 @@ def toggle_kill_switch(req: HaltRequest) -> Dict[str, Any]:
     ctx.store.set_halted(req.halted, req.reason if req.halted else "")
     ctx.logger.warning("Kill-Switch toggled: halted=%s (%s)", req.halted, req.reason)
     return ctx.store.get_halt_state()
+
+
+@app.get("/api/action-sheet")
+def get_action_sheet(tier: Optional[str] = Query(default=None)) -> Dict[str, Any]:
+    ctx.refresh_config_if_needed()
+    return build_next_open_action_sheet(ctx.daemon, tier_key=tier)
+
+
+@app.post("/api/manual-fill")
+def submit_manual_fill(req: ManualFillRequest) -> Dict[str, Any]:
+    ctx.refresh_config_if_needed()
+    side_str = req.side.strip().upper()
+    if side_str not in ("BUY", "SELL"):
+        raise HTTPException(status_code=400, detail="side must be 'BUY' or 'SELL'")
+    try:
+        return record_manual_execution_fill(
+            daemon=ctx.daemon,
+            symbol=req.symbol,
+            side=OrderSide(side_str),
+            shares=req.shares,
+            fill_price=req.fill_price,
+            stop_price=req.stop_price,
+            sector=req.sector,
+            setup=req.setup,
+            exit_reason=req.exit_reason,
+            earnings_cushion_date=req.earnings_cushion_date,
+            fee_usd=req.fee_usd,
+            tier_key=req.tier_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

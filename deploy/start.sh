@@ -49,29 +49,31 @@ bootstrap_plist() {
     launchctl bootstrap "${DOMAIN}" "${PLIST_DST}"
 }
 
-read -r FUTU_HOST FUTU_PORT WEB_HOST WEB_PORT < <(
-    "${ROOT_DIR}/.venv/bin/python" - "${ROOT_DIR}/config/settings.json" <<'PY'
-import json, sys
+read -r BROKER_PROVIDER TRD_ENV WEB_HOST WEB_PORT < <(
+    "${ROOT_DIR}/.venv/bin/python" - "${ROOT_DIR}" <<'PY'
+import sys
 from pathlib import Path
+from zy_quant.config import AppSettings
 
-cfg_path = Path(sys.argv[1])
-cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
-futu = cfg.get("futu", {})
-web = cfg.get("web", {})
+s = AppSettings.load(Path(sys.argv[1]))
 print(
-    futu.get("host", "127.0.0.1"),
-    futu.get("port", 11111),
-    web.get("host", "127.0.0.1"),
-    web.get("port", 8088),
+    s.runtime_cfg.broker_provider,
+    s.effective_trd_env,
+    s.runtime_cfg.web.host,
+    s.runtime_cfg.web.port,
 )
 PY
 )
 
-echo "==> [1/4] Checking FutuOpenD gateway (${FUTU_HOST}:${FUTU_PORT})..."
-if nc -z -G 1 "${FUTU_HOST}" "${FUTU_PORT}" >/dev/null 2>&1; then
-    echo "    FutuOpenD port is reachable (${FUTU_HOST}:${FUTU_PORT})."
+echo "==> [1/4] Checking broker & market-data configuration (${BROKER_PROVIDER} / ${TRD_ENV})..."
+if [[ "${BROKER_PROVIDER}" == "schwab" && "${TRD_ENV}" == "REAL" ]]; then
+    if [[ -f "${ROOT_DIR}/data/.schwab_tokens.json" ]]; then
+        echo "    Schwab OAuth token file detected (${ROOT_DIR}/data/.schwab_tokens.json)."
+    else
+        echo "    NOTE: Missing ${ROOT_DIR}/data/.schwab_tokens.json; run '.venv/bin/zy-quant auth schwab' before live session."
+    fi
 else
-    echo "    NOTE: FutuOpenD not reachable at ${FUTU_HOST}:${FUTU_PORT}; service will auto-reconnect or use fallback."
+    echo "    Active execution mode: ${BROKER_PROVIDER} (${TRD_ENV}) — zero local desktop gateway needed."
 fi
 
 echo "==> [2/4] Syncing launchd plist and starting service (${LABEL})..."

@@ -6,7 +6,7 @@ from datetime import date
 from typing import Optional, Tuple
 
 from zy_quant.config import ExitModelsConfig, TierProfile
-from zy_quant.fees import FutuUSFeeModel
+from zy_quant.fees import FeeModelProtocol
 from zy_quant.intel.market_hours import ET_TZ, add_trading_days, daily_bar_session_date
 from zy_quant.models import (
     Bar,
@@ -43,7 +43,7 @@ class ScientificExitAndSizingEngine:
          E = p * R - (1 - p) * 1 - (RoundTripFriction / TotalRiskUSD) > min_expectancy_r
     """
 
-    def __init__(self, cfg: ExitModelsConfig, fee_model: FutuUSFeeModel) -> None:
+    def __init__(self, cfg: ExitModelsConfig, fee_model: FeeModelProtocol) -> None:
         self.cfg = cfg
         self.fee_model = fee_model
 
@@ -91,7 +91,7 @@ class ScientificExitAndSizingEngine:
         if raw_shares >= 1.0:
             shares = float(math.floor(raw_shares))
         elif tier.allow_fractional_shares and raw_shares * px >= tier.min_order_notional_usd:
-            # Futu <1 share fractional optimization for Tier 1 ($1,000 starter account on high-priced leaders)
+            # <1 share fractional optimization for Tier 1 ($1,000 starter account on high-priced leaders)
             shares = round(min(0.99, raw_shares), 4)
         else:
             return None, f"Insufficient buying power for >=1 share or min notional (${tier.min_order_notional_usd:.0f})"
@@ -103,7 +103,7 @@ class ScientificExitAndSizingEngine:
                 f"Order notional ${notional_usd:.2f} < tier floor ${tier.min_order_notional_usd:.2f}",
             )
 
-        # 3. Exact Futu Round-Trip Friction & Edge-to-Fee Ratio Check
+        # 3. Exact Broker Round-Trip Friction & Edge-to-Fee Ratio Check
         projected_target_px = px + expected_move_usd
         rt = self.fee_model.estimate_round_trip(
             shares=shares,
@@ -163,7 +163,7 @@ class ScientificExitAndSizingEngine:
         is_eod_window: bool = False,
     ) -> ExitAction:
         """
-        Updates ratcheted stop and checks all barriers + Futu HK T+0 EOD/Friday shield + partial scale-out.
+        Updates ratcheted stop and checks all barriers + conditional T+0 EOD/Friday shield + partial scale-out.
         Modifies `pos` in place and returns an `ExitAction`.
         """
         if is_new_bar:
@@ -197,7 +197,7 @@ class ScientificExitAndSizingEngine:
         peak_r = (pos.highest_price - pos.entry_price) / max(0.01, pos.risk_per_share)
         curr_r = (bar.close - pos.entry_price) / max(0.01, pos.risk_per_share)
 
-        # 2. Partial Scale-Out (Tier 2 $10k & Tier 3 $100k on Futu HK):
+        # 2. Partial Scale-Out (Tier 2 $10k & Tier 3 $100k):
         # Lock in 50% at scale_out_target_r when half-lot >= min_scale_out_notional_usd
         if (
             tier.enable_scale_out
@@ -249,7 +249,7 @@ class ScientificExitAndSizingEngine:
             if candidate_stop < bar.close:
                 pos.current_stop = max(pos.current_stop, candidate_stop)
 
-        # 5. Futu HK Infinite T+0 Conditional EOD & Weekend Shield (final 30m of session)
+        # 5. Conditional T+0 Closing Window & Weekend Shield (final 30m of session)
         if is_eod_window and tier.enable_t0_eod_exit and not pos.breakeven_armed:
             entry_d = (
                 pos.entry_time.date()
@@ -270,7 +270,7 @@ class ScientificExitAndSizingEngine:
                     reason=ExitReason.EOD_T0_FLATTEN,
                     updated_stop=pos.current_stop,
                     note=(
-                        f"Futu HK T+0 EOD exit: day-0 setup at {curr_r:+.2f}R "
+                        f"T+0 EOD exit: day-0 setup at {curr_r:+.2f}R "
                         f"(< {tier.eod_weak_exit_below_r:+.2f}R overnight threshold)"
                     ),
                 )
@@ -284,7 +284,7 @@ class ScientificExitAndSizingEngine:
                     reason=ExitReason.EOD_T0_FLATTEN,
                     updated_stop=pos.current_stop,
                     note=(
-                        f"Futu HK Friday weekend shield: {curr_r:+.2f}R "
+                        f"Friday weekend shield: {curr_r:+.2f}R "
                         f"(< {tier.friday_min_cushion_r:+.2f}R weekend cushion)"
                     ),
                 )
