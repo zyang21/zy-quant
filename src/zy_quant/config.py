@@ -51,7 +51,8 @@ def resolve_outbound_proxy_url(explicit_proxy: str = "") -> Optional[str]:
         or os.getenv("HTTP_PROXY", "").strip()
         or os.getenv("http_proxy", "").strip()
     )
-    if cand:
+    opt_port = os.getenv("OPTIMUS_PROXY_PORT", "").strip()
+    if cand and not (opt_port and cand.endswith(f":{opt_port}")):
         return cand
 
     if sys.platform != "darwin" or os.getenv("ZY_DISABLE_SYSTEM_PROXY", "").strip() in ("1", "true", "TRUE"):
@@ -84,7 +85,7 @@ class SchwabConnectionConfig(BaseModel):
     app_secret: str = ""
     callback_url: str = "https://127.0.0.1:8182"
     account_hash: str = ""
-    account_mode: str = "CASH"  # 'CASH' | 'MARGIN'
+    account_mode: str = "MARGIN"  # 'MARGIN' | 'CASH' (auto-synced from Schwab securitiesAccount.type)
     token_path: str = "data/.schwab_tokens.json"
     base_url: str = "https://api.schwabapi.com"
     proxy_url: str = ""
@@ -114,7 +115,7 @@ class RuntimeSettingsConfig(BaseModel):
     account_tier: Optional[str] = None
     trd_env: str = "SIMULATE"  # 'SIMULATE' | 'REAL'
     broker_provider: str = "schwab"  # 'schwab' | 'alpaca_paper' | 'paper_local'
-    account_mode: str = "CASH"  # 'CASH' | 'MARGIN' (used for GFV / PDT governance)
+    account_mode: str = "MARGIN"  # 'MARGIN' | 'CASH' (used for PDT / GFV governance)
     allow_synthetic_fallback: bool = False
     schwab: SchwabConnectionConfig = Field(default_factory=SchwabConnectionConfig)
     alpaca_trading: AlpacaTradingConfig = Field(default_factory=AlpacaTradingConfig)
@@ -325,12 +326,14 @@ class AppSettings(BaseModel):
 
     @property
     def effective_account_mode(self) -> str:
+        if "account_mode" in self.runtime_cfg.model_fields_set and self.runtime_cfg.account_mode:
+            return self.runtime_cfg.account_mode.strip().upper()
         prov = (self.runtime_cfg.broker_provider or "schwab").strip().lower()
         if prov == "schwab" and self.runtime_cfg.schwab.account_mode:
             return self.runtime_cfg.schwab.account_mode.strip().upper()
         if prov == "alpaca_paper" and self.runtime_cfg.alpaca_trading.account_mode:
             return self.runtime_cfg.alpaca_trading.account_mode.strip().upper()
-        return (self.runtime_cfg.account_mode or "CASH").strip().upper()
+        return (self.runtime_cfg.account_mode or "MARGIN").strip().upper()
 
     def resolve_db_path(self, trd_env_override: Optional[str] = None) -> Path:
         """Separates simulation ledger (`zy_quant_sim.db`) from live trading ledger (`zy_quant_real.db`)."""
