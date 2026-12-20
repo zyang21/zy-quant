@@ -24,6 +24,10 @@ from zy_quant.models import (
     QuoteSnapshot,
     RegimeLight,
 )
+from zy_quant.risk.mandate_gate import (
+    is_treasury_sweep_position,
+    is_treasury_sweep_symbol,
+)
 from zy_quant.strategy.indicators import compute_wilder_atr_series
 from zy_quant.strategy.signals_swing import (
     DailySwingSignalEngine,
@@ -149,7 +153,16 @@ class DailySwingPipeline:
                 broker_map[upd.broker_order_id] = upd
 
         daemon_cfg = d.settings.strategy_cfg.daemon
+        sweep_sym = d.settings.strategy_cfg.cash_sweep.symbol
         for sym, pos in d.store.get_positions().items():
+            if is_treasury_sweep_position(pos, sweep_sym):
+                if pos.stop_order_type != "TREASURY_SWEEP" or pos.broker_stop_order_id != "SWEEP-NO-STOP":
+                    pos.stop_order_type = "TREASURY_SWEEP"
+                    pos.broker_stop_order_id = "SWEEP-NO-STOP"
+                    pos.initial_stop = 0.0
+                    pos.current_stop = 0.0
+                    d.store.upsert_position(pos)
+                continue
             if pos.shares < 1.0:
                 expected_frac_id = f"SIM-CLIENT-FRAC-STOP-{sym}"
                 if pos.stop_order_type != "CLIENT_FRAC_RTH" or pos.broker_stop_order_id != expected_frac_id:
@@ -235,6 +248,8 @@ class DailySwingPipeline:
           - Unarmed whole-share positions (`not pos.broker_stop_order_id`)
           - `SIM-*` / `PAPER-*` non-exchange stop IDs
         """
+        if is_treasury_sweep_position(pos):
+            return False
         if pos.shares < 1.0:
             return True
         oid = str(pos.broker_stop_order_id or "")
@@ -255,11 +270,14 @@ class DailySwingPipeline:
         has_acc = d.gateway.has_target_account()
         trd_env_name = getattr(d.gateway, "trd_env_name", "SIMULATE")
         paper_gtc = self._server_paper_gtc_supported()
+        sweep_sym = d.settings.strategy_cfg.cash_sweep.symbol
         active_tier_key = d.settings.active_tier_key
         tier = d.settings.tiers_cfg.get_active(active_tier_key)
 
         today_et = now_utc.astimezone(ET_TZ).date()
         for sym, pos in list(d.store.get_positions().items()):
+            if is_treasury_sweep_position(pos, sweep_sym):
+                continue
             if not self._needs_client_stop_watch(pos, has_acc, trd_env_name, paper_gtc):
                 continue
             if d.store.get_active_orders(side=OrderSide.SELL, symbol=sym):
@@ -428,6 +446,7 @@ class DailySwingPipeline:
                 broker_pos = d.gateway.get_open_positions()
                 if getattr(d.gateway, "last_position_sync_ok", True):
                     summary["reconciliation"] = d.store.reconcile_broker_positions(broker_pos)
+                    d._normalize_sweep_positions_if_any()
             self._fetch_260d_universe(pool_syms)
             if hasattr(d.market_data, "calibrate_sip_iex_volume_ratios"):
                 d.market_data.calibrate_sip_iex_volume_ratios(pool_syms)  # type: ignore[attr-defined]
@@ -508,6 +527,7 @@ class DailySwingPipeline:
                 broker_pos = d.gateway.get_open_positions()
                 if getattr(d.gateway, "last_position_sync_ok", True):
                     summary["post_close_reconciliation"] = d.store.reconcile_broker_positions(broker_pos)
+                    d._normalize_sweep_positions_if_any()
             healed = self.heal_overnight_gtc_stops(now, already_reconciled=True)
 
             trd_env_name = getattr(d.gateway, "trd_env_name", "SIMULATE")
@@ -537,7 +557,8 @@ class DailySwingPipeline:
                 )
                 equity_usd = cash_usd + mkt_val
 
-            heat = d.risk_gate.get_portfolio_heat_snapshot(open_pos, equity_usd)
+            sweep_sym_cfg = d.settings.strategy_cfg.cash_sweep.symbol
+            heat = d.risk_gate.get_portfolio_heat_snapshot(open_pos, equity_usd, sweep_symbol=sweep_sym_cfg)
             d.store.record_daily_nav_snapshot(
                 trading_date_iso=trading_date_iso,
                 trd_env=trd_env_name,
@@ -550,7 +571,10 @@ class DailySwingPipeline:
                 open_positions_count=len(open_pos),
             )
             gtc_covered = all(
-                (p.shares < 1.0) or bool(p.broker_stop_order_id) for p in open_pos.values()
+                is_treasury_sweep_position(p, sweep_sym_cfg)
+                or (p.shares < 1.0)
+                or bool(p.broker_stop_order_id)
+                for p in open_pos.values()
             )
             d.notifier.send(
                 "Daily Swing Settlement Digest",
@@ -710,8 +734,16 @@ class DailySwingPipeline:
         # --- Step (b): Step Open Positions (Pre-Earnings Cushion, Time Stop, Chandelier GTC Ratchet) ---
         exits_triggered: List[str] = []
         has_unsettled_exits = False
+        sweep_cfg = d.settings.strategy_cfg.cash_sweep
+        sweep_sym = (sweep_cfg.symbol or "SGOV").strip().upper()
         open_positions = d.store.get_positions()
         for sym, pos in list(open_positions.items()):
+            if is_treasury_sweep_position(pos, sweep_sym):
+                q_sw = quotes.get(sym)
+                if q_sw is not None and q_sw.last_price > 0:
+                    pos.metadata["last_mark_price"] = q_sw.last_price
+                    d.store.upsert_position(pos)
+                continue
             if d.store.get_active_orders(side=OrderSide.SELL, symbol=sym):
                 has_unsettled_exits = True
                 continue
@@ -809,17 +841,34 @@ class DailySwingPipeline:
         entries_done_key = f"eod_entries_done_{session_date.isoformat()}"
         should_eval_entries = force_rerun or not bool(d.store.get_flag(entries_done_key))
         open_positions = d.store.get_positions()
-        if should_eval_entries and regime.light != RegimeLight.RED:
-            trd_env_name = getattr(d.gateway, "trd_env_name", "SIMULATE")
-            acct_mode = str(getattr(d.gateway, "account_mode", "") or d.settings.effective_account_mode).upper()
+        trd_env_name = getattr(d.gateway, "trd_env_name", "SIMULATE")
+        acct_mode = str(getattr(d.gateway, "account_mode", "") or d.settings.effective_account_mode).upper()
+        sweep_ref_px, sweep_bid_px, sweep_ask_px = self._resolve_sweep_quote_prices(
+            sweep_sym, quotes, daily_bars_map, session_date, open_positions
+        )
+        et_day_start_utc = datetime.combine(session_date, time(0, 0), tzinfo=ET_TZ).astimezone(timezone.utc)
+        sweep_sold_today = any(
+            r.get("status") not in ("REJECTED", "FAILED")
+            and not (
+                r.get("status") in ("CANCELLED", "EXPIRED")
+                and float(r.get("filled_shares") or 0.0) <= 0.0
+            )
+            for r in d.store.query_orders(
+                start_iso=et_day_start_utc.isoformat(), symbol=sweep_sym, side="SELL", limit=50
+            )
+        )
+        remote_raw_settled: Optional[float] = None
+        batch_filled_cost_usd = 0.0
+        equity = 0.0
+        cash = 0.0
+
+        if should_eval_entries:
             active_buys = d.store.get_active_orders(side=OrderSide.BUY)
             in_flight_cash = sum(
                 max(0.0, float(o.get("shares") or 0.0) - float(o.get("filled_shares") or 0.0))
                 * float(o.get("limit_price") or 0.0)
                 for o in active_buys
             )
-            remote_raw_settled: Optional[float] = None
-            batch_filled_cost_usd = 0.0
             if has_acc and trd_env_name == "REAL":
                 acct = d.gateway.get_account_summary()
                 equity = float(acct.get("equity_usd", 0.0))
@@ -836,16 +885,31 @@ class DailySwingPipeline:
                 equity = v_cash + mkt_val
                 cash = max(0.0, v_cash - in_flight_cash)
 
+        if should_eval_entries and regime.light != RegimeLight.RED:
             pos_scale = (
                 1.0
                 if regime.light == RegimeLight.GREEN
                 else d.settings.strategy_cfg.regime.yellow_position_scale
             )
-            pending_buy_syms = {str(o["symbol"]).upper() for o in active_buys}
+            pending_buy_syms = {
+                str(o["symbol"]).upper()
+                for o in active_buys
+                if o.get("symbol") and not is_treasury_sweep_symbol(str(o["symbol"]), sweep_sym)
+            }
+
+            sweep_pos = open_positions.get(sweep_sym)
+            liquidatable_sweep_shares = self._compute_liquidatable_sweep_shares(
+                sweep_pos=sweep_pos,
+                sweep_sym=sweep_sym,
+                session_date=session_date,
+                et_day_start_utc=et_day_start_utc,
+                acct_mode=acct_mode,
+                equity_usd=equity,
+            )
 
             for item in top_candidates:
                 sym = str(item["symbol"]).upper()
-                if sym in open_positions or sym in pending_buy_syms:
+                if is_treasury_sweep_symbol(sym, sweep_sym) or sym in open_positions or sym in pending_buy_syms:
                     continue
                 p_bar = _make_partial_bar(sym)
                 sig = self.swing_engine.evaluate_entry(
@@ -880,16 +944,26 @@ class DailySwingPipeline:
                     )
                     sizing_cash = min(sizing_cash, max(0.0, raw_settled_for_gate - cur_in_flight))
 
+                sweep_credit_usd = (
+                    round(liquidatable_sweep_shares * sweep_bid_px * 0.999, 2)
+                    if liquidatable_sweep_shares > 0
+                    else 0.0
+                )
                 plan, plan_status = d.exit_engine.build_swing_position_plan(
                     signal=sig,
                     account_equity_usd=equity,
-                    available_cash_usd=sizing_cash,
+                    available_cash_usd=sizing_cash + sweep_credit_usd,
                     tier=tier,
                     position_scale=pos_scale,
                 )
                 if plan is None or plan_status != "APPROVED":
                     continue
 
+                gate_settled_usd = (
+                    (raw_settled_for_gate + sweep_credit_usd)
+                    if raw_settled_for_gate is not None
+                    else None
+                )
                 gate = d.risk_gate.check_entry(
                     plan=plan,
                     tier=tier,
@@ -901,12 +975,50 @@ class DailySwingPipeline:
                     extra_pending_symbols=pending_buy_syms,
                     enforce_swing_heat=True,
                     corr_lookback_days=d.settings.strategy_cfg.swing.correlation_lookback_days,
-                    raw_settled_cash_usd=raw_settled_for_gate,
+                    raw_settled_cash_usd=gate_settled_usd,
                     account_mode=acct_mode,
+                    sweep_symbol=sweep_sym,
                 )
                 if not gate.allowed:
                     logger.info("Swing Risk Gate blocked %s: %s", sym, gate.reason)
                     continue
+
+                est_buy_fee = d.fee_model.estimate_leg(
+                    plan.shares, plan.entry_price, OrderSide.BUY
+                ).total_friction_usd
+                req_cash_usd = (
+                    plan.shares * plan.limit_price if has_acc else plan.notional_usd
+                ) + est_buy_fee
+
+                if req_cash_usd > cash + 1e-6:
+                    if liquidatable_sweep_shares <= 0 or sweep_pos is None:
+                        continue
+                    shortfall = req_cash_usd - cash
+                    sh_to_liq = min(
+                        liquidatable_sweep_shares,
+                        max(1, int(math.ceil(shortfall / max(0.01, sweep_bid_px * 0.999)))),
+                    )
+                    liq_ok, liq_net_usd, liq_msg = self._liquidate_treasury_sweep_shares(
+                        sweep_sym=sweep_sym,
+                        sweep_pos=sweep_pos,
+                        shares_to_sell=float(sh_to_liq),
+                        bid_price=sweep_bid_px,
+                        now_utc=now_utc,
+                        session_date=session_date,
+                        tier_key=tier_key,
+                        tier=tier,
+                        has_acc=has_acc,
+                    )
+                    if not liq_ok:
+                        continue
+                    cash += liq_net_usd
+                    if remote_raw_settled is not None:
+                        remote_raw_settled += liq_net_usd
+                    liquidatable_sweep_shares = max(0, liquidatable_sweep_shares - sh_to_liq)
+                    sweep_sold_today = True
+                    exits_triggered.append(liq_msg)
+                    open_positions = d.store.get_positions()
+                    sweep_pos = open_positions.get(sweep_sym)
 
                 cid = f"SWBUY-{sym}-{session_date.strftime('%Y%m%d')}"
                 entry_meta = {
@@ -927,10 +1039,6 @@ class DailySwingPipeline:
                     cid, sym, OrderSide.BUY, plan.shares, plan.limit_price, sig.rationale, plan_meta=entry_meta, created_at=now_utc
                 ):
                     continue
-
-                est_buy_fee = d.fee_model.estimate_leg(
-                    plan.shares, plan.entry_price, OrderSide.BUY
-                ).total_friction_usd
 
                 if has_acc:
                     b_oid = d.gateway.place_limit_order(
@@ -957,6 +1065,30 @@ class DailySwingPipeline:
                     cash -= plan.notional_usd + est_buy_fee
                     entries_placed.append(f"{sym} x{plan.shares} @ ${plan.entry_price:.2f}")
 
+        if (
+            should_eval_entries
+            and sweep_cfg.enabled
+            and not sweep_sold_today
+            and not has_unsettled_exits
+        ):
+            sweep_entry_msg = self._sweep_idle_cash_to_treasury(
+                sweep_sym=sweep_sym,
+                ask_price=sweep_ask_px,
+                equity_usd=equity,
+                cash_usd=cash,
+                acct_mode=acct_mode,
+                remote_raw_settled=remote_raw_settled,
+                batch_filled_cost_usd=batch_filled_cost_usd,
+                now_utc=now_utc,
+                session_date=session_date,
+                tier_key=tier_key,
+                tier=tier,
+                has_acc=has_acc,
+            )
+            if sweep_entry_msg:
+                entries_placed.append(sweep_entry_msg)
+                open_positions = d.store.get_positions()
+
         if should_eval_entries:
             d.store.set_flag(entries_done_key, {"done": True, "at": now_utc.isoformat()})
 
@@ -981,6 +1113,311 @@ class DailySwingPipeline:
                 now_utc.astimezone(ET_TZ), PipelinePhase.EOD_DECISION_WINDOW, in_flight, needs_watch
             ),
         }
+
+    def _resolve_sweep_quote_prices(
+        self,
+        sweep_sym: str,
+        quotes: Dict[str, QuoteSnapshot],
+        daily_bars_map: Dict[str, List[Bar]],
+        session_date: date,
+        open_positions: Dict[str, OpenPosition],
+    ) -> tuple[float, float, float]:
+        d = self.daemon
+        sweep_cfg = d.settings.strategy_cfg.cash_sweep
+        q = quotes.get(sweep_sym)
+        if q is None and hasattr(d.market_data, "get_quote"):
+            try:
+                q_cand = d.market_data.get_quote(sweep_sym)
+                if q_cand is not None and q_cand.symbol.strip().upper() == sweep_sym:
+                    q = q_cand
+            except Exception:
+                q = None
+        if q is not None and q.last_price > 0:
+            ref = float(q.last_price)
+            bid = float(q.bid) if q.bid and q.bid > 0 else ref
+            ask = float(q.ask) if q.ask and q.ask > 0 else ref
+            return ref, bid, ask
+
+        d_bars = build_strictly_causal_daily_series(
+            daily_bars_map.get(sweep_sym, []), as_of_date=session_date
+        )
+        if d_bars and d_bars[-1].close > 0:
+            ref = float(d_bars[-1].close)
+            return ref, round(ref - 0.01, 2), round(ref + 0.01, 2)
+
+        pos = open_positions.get(sweep_sym)
+        if pos is not None and pos.entry_price > 0:
+            ref = float(pos.metadata.get("last_mark_price") or pos.entry_price)
+            return ref, round(ref - 0.01, 2), round(ref + 0.01, 2)
+
+        ref = max(1.0, float(sweep_cfg.default_share_price_usd or 100.30))
+        return ref, round(ref - 0.01, 2), round(ref + 0.01, 2)
+
+    def _compute_liquidatable_sweep_shares(
+        self,
+        sweep_pos: Optional[OpenPosition],
+        sweep_sym: str,
+        session_date: date,
+        et_day_start_utc: datetime,
+        acct_mode: str,
+        equity_usd: float,
+    ) -> int:
+        d = self.daemon
+        sweep_cfg = d.settings.strategy_cfg.cash_sweep
+        if not sweep_cfg.enabled or sweep_pos is None or sweep_pos.shares < 1.0:
+            return 0
+        if sweep_cfg.require_settled_or_margin and not (acct_mode == "MARGIN" and equity_usd >= 2000.0):
+            return 0
+
+        en_dt = sweep_pos.entry_time
+        if en_dt.tzinfo is None:
+            en_dt = en_dt.replace(tzinfo=timezone.utc)
+        en_d = en_dt.astimezone(ET_TZ).date()
+        last_buy_iso = str(sweep_pos.metadata.get("last_sweep_buy_date") or "")
+        try:
+            last_buy_d = date.fromisoformat(last_buy_iso) if last_buy_iso else en_d
+        except ValueError:
+            last_buy_d = en_d
+
+        bought_today = any(
+            r.get("status") not in ("REJECTED", "FAILED")
+            and not (
+                r.get("status") in ("CANCELLED", "EXPIRED")
+                and float(r.get("filled_shares") or 0.0) <= 0.0
+            )
+            for r in d.store.query_orders(
+                start_iso=et_day_start_utc.isoformat(), symbol=sweep_sym, side="BUY", limit=50
+            )
+        )
+        if en_d >= session_date or last_buy_d >= session_date or bought_today:
+            return 0
+        return int(math.floor(sweep_pos.shares + 1e-6))
+
+    def _liquidate_treasury_sweep_shares(
+        self,
+        sweep_sym: str,
+        sweep_pos: OpenPosition,
+        shares_to_sell: float,
+        bid_price: float,
+        now_utc: datetime,
+        session_date: date,
+        tier_key: str,
+        tier: Any,
+        has_acc: bool,
+    ) -> tuple[bool, float, str]:
+        d = self.daemon
+        cid = f"SWEEP-SELL-{sweep_sym}-{session_date.strftime('%Y%m%d')}-{now_utc.strftime('%H%M%S')}"
+        sell_lim_px = round(bid_price * (1.0 - max(1.0, min(3.0, tier.order_protection_bps)) / 10000.0), 2)
+        exit_meta = {
+            "symbol": sweep_sym,
+            "sector": "Treasury_ETF",
+            "entry_price": sweep_pos.entry_price,
+            "risk_per_share": sweep_pos.risk_per_share,
+            "setup": "TREASURY_SWEEP",
+            "entry_time": sweep_pos.entry_time.isoformat(),
+            "exit_reason": "TREASURY_SWEEP_LIQUIDATION",
+            "is_scale_out": False,
+            "tier_key": tier_key,
+        }
+        if not d.store.record_order_intent(
+            cid,
+            sweep_sym,
+            OrderSide.SELL,
+            shares_to_sell,
+            sell_lim_px,
+            "Pre-buy Treasury sweep liquidation",
+            plan_meta=exit_meta,
+            created_at=now_utc,
+        ):
+            return False, 0.0, ""
+
+        est_sell_fee = d.fee_model.estimate_leg(
+            shares_to_sell, bid_price, OrderSide.SELL
+        ).total_friction_usd
+        net_proceeds_usd = max(0.0, round(shares_to_sell * bid_price - est_sell_fee, 2))
+
+        if has_acc:
+            b_oid = d.gateway.place_limit_order(
+                sweep_sym, OrderSide.SELL, shares_to_sell, sell_lim_px, remark=cid
+            )
+            if not d._mark_order_submitted_safely(
+                cid, b_oid, "Pre-buy Treasury sweep liquidation | Broker rejected SELL"
+            ):
+                return False, 0.0, ""
+            return (
+                True,
+                net_proceeds_usd,
+                f"{sweep_sym} SUBMITTED SELL x{shares_to_sell:.0f} @ ${sell_lim_px:.2f} (TREASURY_SWEEP_LIQUIDATION)",
+            )
+
+        d._settle_paper_local_sell(
+            cid,
+            sweep_sym,
+            sweep_pos,
+            shares_to_sell,
+            bid_price,
+            "TREASURY_SWEEP_LIQUIDATION",
+            tier_key,
+            tier,
+            now_utc=now_utc,
+        )
+        return (
+            True,
+            net_proceeds_usd,
+            f"{sweep_sym} SELL x{shares_to_sell:.0f} @ ${bid_price:.2f} (TREASURY_SWEEP_LIQUIDATION)",
+        )
+
+    def _sweep_idle_cash_to_treasury(
+        self,
+        sweep_sym: str,
+        ask_price: float,
+        equity_usd: float,
+        cash_usd: float,
+        acct_mode: str,
+        remote_raw_settled: Optional[float],
+        batch_filled_cost_usd: float,
+        now_utc: datetime,
+        session_date: date,
+        tier_key: str,
+        tier: Any,
+        has_acc: bool,
+    ) -> Optional[str]:
+        d = self.daemon
+        sweep_cfg = d.settings.strategy_cfg.cash_sweep
+        if not sweep_cfg.enabled or ask_price <= 0 or cash_usd < sweep_cfg.min_sweep_cash_usd:
+            return None
+        if d.store.get_active_orders(symbol=sweep_sym):
+            return None
+
+        reserve_usd = max(0.0, equity_usd * max(0.0, sweep_cfg.reserve_buffer_pct))
+        sweepable_cash = max(0.0, cash_usd - reserve_usd)
+        if acct_mode == "CASH":
+            settled_now = (
+                max(0.0, remote_raw_settled - batch_filled_cost_usd)
+                if remote_raw_settled is not None
+                else d.store.get_settled_virtual_cash(
+                    tier_key, tier.reference_equity_usd, session_date.isoformat()
+                )
+            )
+            cur_in_flight = sum(
+                max(0.0, float(o.get("shares") or 0.0) - float(o.get("filled_shares") or 0.0))
+                * float(o.get("limit_price") or 0.0)
+                for o in d.store.get_active_orders(side=OrderSide.BUY)
+            )
+            sweepable_cash = min(sweepable_cash, max(0.0, settled_now - cur_in_flight - reserve_usd))
+
+        if sweepable_cash < sweep_cfg.min_sweep_cash_usd:
+            return None
+
+        buy_lim_px = round(ask_price * (1.0 + max(1.0, min(3.0, tier.order_protection_bps)) / 10000.0), 2)
+        shares = int(math.floor(sweepable_cash / max(0.01, buy_lim_px)))
+        if shares < 1:
+            return None
+        est_fee = d.fee_model.estimate_leg(float(shares), ask_price, OrderSide.BUY).total_friction_usd
+        while shares > 0 and (shares * buy_lim_px + est_fee) > sweepable_cash + 1e-6:
+            shares -= 1
+            est_fee = (
+                d.fee_model.estimate_leg(float(shares), ask_price, OrderSide.BUY).total_friction_usd
+                if shares > 0
+                else 0.0
+            )
+        if shares < 1 or (shares * ask_price) < sweep_cfg.min_sweep_cash_usd:
+            return None
+
+        cid = f"SWEEP-BUY-{sweep_sym}-{session_date.strftime('%Y%m%d')}-{now_utc.strftime('%H%M%S')}"
+        sweep_meta = {
+            "symbol": sweep_sym,
+            "sector": "Treasury_ETF",
+            "planned_shares": float(shares),
+            "planned_entry_price": ask_price,
+            "limit_price": buy_lim_px,
+            "initial_stop": 0.0,
+            "risk_per_share": 0.01,
+            "entry_atr_1d": 0.05,
+            "setup": "TREASURY_SWEEP",
+            "expectancy_r": 0.0,
+            "last_bar_ts": now_utc.isoformat(),
+            "tier_key": tier_key,
+        }
+        if not d.store.record_order_intent(
+            cid,
+            sweep_sym,
+            OrderSide.BUY,
+            float(shares),
+            buy_lim_px,
+            f"Idle cash Treasury sweep ({sweep_sym})",
+            plan_meta=sweep_meta,
+            created_at=now_utc,
+        ):
+            return None
+
+        if has_acc:
+            b_oid = d.gateway.place_limit_order(
+                sweep_sym, OrderSide.BUY, float(shares), buy_lim_px, remark=cid
+            )
+            if not d._mark_order_submitted_safely(
+                cid, b_oid, "Idle cash Treasury sweep | Broker rejected BUY"
+            ):
+                return None
+            return f"{sweep_sym} SUBMITTED SWEEP BUY x{shares} @ limit ${buy_lim_px:.2f} (oid={b_oid})"
+
+        d._ensure_sim_virtual_cash_bootstrapped(tier_key)
+        d.store.update_order_status(
+            cid,
+            OrderStatus.FILLED,
+            broker_order_id="PAPER-LOCAL",
+            fill_price=ask_price,
+            avg_fill_price=ask_price,
+            fee_usd=est_fee,
+            filled_shares=float(shares),
+            reconciled_shares=float(shares),
+        )
+        existing_pos = d.store.get_positions().get(sweep_sym)
+        if existing_pos is None:
+            sw_pos = OpenPosition(
+                symbol=sweep_sym,
+                sector="Treasury_ETF",
+                shares=float(shares),
+                initial_shares=float(shares),
+                entry_price=ask_price,
+                entry_time=now_utc,
+                initial_stop=0.0,
+                current_stop=0.0,
+                highest_price=ask_price,
+                risk_per_share=0.01,
+                entry_atr_1d=0.05,
+                stop_order_type="TREASURY_SWEEP",
+                broker_stop_order_id="SWEEP-NO-STOP",
+                setup="TREASURY_SWEEP",
+                metadata={
+                    "buy_fee_usd": est_fee,
+                    "last_mark_price": ask_price,
+                    "tier_key": tier_key,
+                    "last_sweep_buy_date": session_date.isoformat(),
+                },
+            )
+        else:
+            prev_sh = existing_pos.shares
+            tot_sh = round(prev_sh + float(shares), 6)
+            avg_px = round((prev_sh * existing_pos.entry_price + float(shares) * ask_price) / tot_sh, 4)
+            existing_pos.shares = tot_sh
+            existing_pos.initial_shares = round(existing_pos.initial_shares + float(shares), 6)
+            existing_pos.entry_price = avg_px
+            existing_pos.highest_price = max(existing_pos.highest_price, ask_price)
+            existing_pos.initial_stop = 0.0
+            existing_pos.current_stop = 0.0
+            existing_pos.stop_order_type = "TREASURY_SWEEP"
+            existing_pos.broker_stop_order_id = "SWEEP-NO-STOP"
+            existing_pos.setup = "TREASURY_SWEEP"
+            existing_pos.metadata["buy_fee_usd"] = round(
+                float(existing_pos.metadata.get("buy_fee_usd") or 0.0) + est_fee, 4
+            )
+            existing_pos.metadata["last_mark_price"] = ask_price
+            existing_pos.metadata["last_sweep_buy_date"] = session_date.isoformat()
+            sw_pos = existing_pos
+        d.store.upsert_position(sw_pos)
+        d._sync_sim_virtual_cash(-(float(shares) * ask_price + est_fee), tier_key, now_utc=now_utc)
+        return f"{sweep_sym} SWEEP BUY x{shares} @ ${ask_price:.2f}"
 
     def run_readonly_scan(
         self,

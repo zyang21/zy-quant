@@ -78,7 +78,9 @@ class PortfolioAnalyticsService:
             )
             stop_id_str = str(p.broker_stop_order_id or "")
             gtc_healthy = (
-                (p.shares < 1.0 and p.stop_order_type == "CLIENT_FRAC_RTH")
+                p.stop_order_type == "TREASURY_SWEEP"
+                or stop_id_str == "SWEEP-NO-STOP"
+                or (p.shares < 1.0 and p.stop_order_type == "CLIENT_FRAC_RTH")
                 or (
                     bool(stop_id_str)
                     and (
