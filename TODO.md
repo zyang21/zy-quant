@@ -6,9 +6,27 @@ Active engineering backlog for `zy-quant`. Completed milestones (`[P0]`, `[P1]` 
 
 ## Priority Legend
 
-- **`[P2]` Multi-Cycle (`2021–2026`) Swing Validation, Setup Ablation & Legacy De-Bloat (Next Up)** — Enforces `G8` anti-over-engineering across `2021` Bull, `2022` Bear, and `2023–2026` cycles: ablates entry setups & challenger adaptive indicators against fixed baselines (keeping only net-positive math), calibrates `tier_3k` / `tier_10k` / `tier_25k` / `tier_100k` under `Schwab` (`$0`) friction, and prunes superseded `intraday_15m` code paths if confirmed unused.
+- **`[P1.8]` `SGOV` / `BIL` Idle Cash Treasury Sweep for `Schwab` Margin (Next Up)** — Replaces Schwab's near-zero (`~0.05%`) cash sweep with automated `SGOV` (`0–3 Month US Treasury ETF`, `~3.9%–4.5%` yield, `$0` commission, `$0.01` spread) cash parking during `RED` defensive regimes and unallocated cash slots, with `T+0` pre-entry liquidation on the operator's verified `MARGIN` account (zero `GFV` and zero `PDT` hit when held `>= T+1`), directly feeding realistic risk-free carry into `[P2]`'s `2021–2026` multi-cycle validation.
+- **`[P2]` Multi-Cycle (`2021–2026`) Swing Validation, Setup Ablation & Legacy De-Bloat** — Enforces `G8` anti-over-engineering across `2021` Bull, `2022` Bear, and `2023–2026` cycles: ablates entry setups & challenger adaptive indicators against fixed baselines (keeping only net-positive math), calibrates `tier_3k` / `tier_10k` / `tier_25k` / `tier_100k` under `Schwab` (`$0`) friction + `SGOV` carry, and removes `~1,500+` lines of superseded `intraday_15m` / Futu-era code paths.
 - **`[P3]` Cross-Project SQLite Intel Contract** — Read-only schema consumption for the standalone Pre/Post-Market LLM Intel Agent project.
 - **`[P5]` Dev / Prod Split Architecture (`MacBook-Air.local`), Pure-Cloud Broker HTTPS & Mesh Networking** — Separates local development/backtesting from lightweight zero-GUI 24/5 production execution (`Schwab` REST/WS + `Alpaca`) on `zyang@MacBook-Air.local` with automated GitHub Actions deployment and private remote access.
+
+---
+
+## `[P1.8]` `SGOV` / `BIL` Idle Cash Treasury Sweep for `Schwab` Margin
+**Target Branch:** `feat/sgov-cash-sweep-p1-8`
+
+Unlocks `~3.9%–4.5%` annualized US Treasury yield on idle cash in Charles Schwab International (`type: "MARGIN"`, where default cash sweep pays `~0.05%` and `SWVXX` mutual fund cannot be traded intraday via API). Placed **ahead of `[P2]`** so that both live funding and `[P2]`'s `2021–2026` 6-year multi-cycle backtest (especially across multi-month `2022` Bear Market `RED` cash locks) capture true risk-free Treasury carry.
+
+### Functions & Tasks
+- [ ] **1. Treasury Cash-Sweep Config & Risk/Slot Isolation (`config/strategy.yaml`, `src/zy_quant/config.py`, `risk/mandate_gate.py`)**
+  - [ ] Add `CashSweepConfig` (`enabled: bool = true`, `symbol: str = "SGOV"`, `min_sweep_cash_usd: float = 500.0`, `reserve_buffer_pct: float = 0.02`, `require_settled_or_margin: bool = true`).
+  - [ ] Exclude `sweep_symbol` (`SGOV` / `BIL`) from equity `max_concurrent_positions` slot count, GICS sector concentration caps, `60d` pairwise correlation checks, portfolio drawdown heat (`0R` principal risk), and server-side `GTC STOP` placement.
+- [ ] **2. Deterministic EOD Sweep & `T+0` Pre-Buy Liquidation (`src/zy_quant/runtime/pipeline.py`, `runtime/daemon.py`)**
+  - [ ] **Pre-Buy Liquidation (`EOD_DECISION_WINDOW` Step A):** When approved swing `BUY` candidates require cash exceeding uninvested `cash_usd` and an open `SGOV` sweep position exists (held `>= T+1` trading day so selling `SGOV` incurs **0 FINRA `PDT` day trades**), submit a marketable `LIMIT SELL` on the required whole shares of `SGOV` first; on `MARGIN` accounts (`equity >= $2,000`), sold `SGOV` proceeds immediately credit `availableFunds` / `buyingPower` for `T+0` equity `BUY` execution with zero `GFV`.
+  - [ ] **Post-Decision Idle Cash Parking (`EOD_DECISION_WINDOW` Step B):** After all equity exits and entries are processed, if residual idle cash (or `100%` cash during `RED` defensive regime) exceeds `min_sweep_cash_usd` (`$500`) and no `SGOV` sale occurred today (preventing same-day `SGOV` buy+sell `PDT` round trips), sweep residual whole shares into `SGOV` via marketable `LIMIT BUY`.
+- [ ] **3. Historical `SGOV` / Risk-Free Carry in `BacktestEngine` (`src/zy_quant/backtest/engine.py`, `tests/`)**
+  - [ ] Model idle-cash `SGOV` sweep in `BacktestEngine.run_swing()` (using cached `SGOV` `1d` bars when present or historical Fed Funds / 3M T-Bill rate schedule across `2021–2026`) and add deterministic unit tests verifying `0` `PDT` round-trip increments, `0` slot starvation for alpha equity setups, and accurate `MARGIN` vs. `CASH` `T+1` settlement handling.
 
 ---
 
@@ -29,9 +47,12 @@ Validates and simplifies `zy-quant`'s swing math across full multi-regime US mar
 - [ ] **3. `G8` Multi-Cycle Ablation Study & Challenger Indicator Gate (`src/zy_quant/strategy/signals_swing.py`, `adaptive.py`)**
   - [ ] **Entry Setup Subtraction Ablation (`2021–2026`):** Benchmark each of the 4 setups (`VCP_PIVOT_BREAKOUT`, `DAILY_PULLBACK_EMA21`, `DONCHIAN_20D_RS`, `PEAD_CONTINUATION`) individually and in minimal pairs across `2021–2026`; **delete** any setup or threshold branch that fails to improve multi-cycle `PF` / `MaxDD` net of complexity.
   - [ ] **Challenger vs. Fixed Baseline Gate (`adaptive.py`):** Evaluate candidate `compute_adaptive_vol_thresholds()` (252d rolling 80th/95th vol quantiles) and `compute_daily_efficiency_atr_mult()` (20d daily Kaufman ER Chandelier scaling) strictly as **challenger hypotheses** against fixed `SMA50/SMA200 + Breadth` and fixed `4.0x 1d ATR` Chandelier across `2021–2026`. Adopt **only** if a challenger achieves materially higher multi-cycle risk-adjusted return (`PF` & `MaxDD`); otherwise reject and keep the closed-form fixed baseline.
-  - [ ] **Legacy `intraday_15m` De-Bloat Evaluation:** Confirm with operator whether legacy `intraday_15m` (`signals.py`, `daemon.run_cycle`, `BacktestEngine` 15m loop) can be retired after `[P2]` benchmark archival, further shrinking runtime/test surface.
+  - [ ] **Legacy `intraday_15m` & Futu-Era De-Bloat (`~1,500+` lines removal):**
+    - [ ] Retire the superseded `15m` intraday strategy stack: delete `src/zy_quant/strategy/signals.py` (`IntradaySignalEngine`), remove `TradingDaemon.run_cycle()` & `refresh_watchlist()` 15m polling loop (`src/zy_quant/runtime/daemon.py`), remove the 15m bar loop in `BacktestEngine` (`src/zy_quant/backtest/engine.py`), remove 15m `build_position_plan()` / `step_position()` (`src/zy_quant/strategy/exit_models.py`), remove `MarketRegimeDetector` (`src/zy_quant/intel/regime.py`) and `ConservativeWatchlistScorer` (`src/zy_quant/intel/watchlist_scorer.py`), and strip `intraday_15m` branches from CLI, Web UI (`overview.js`), and `deploy/run_daemon.sh`.
+    - [ ] Delete dead Futu-era `CapitalFlowSnapshot` model and `get_capital_flow()` no-op methods across `src/zy_quant/models.py`, `src/zy_quant/gateway/base.py`, `alpaca_adapter.py`, and `yfinance_adapter.py`.
+    - [ ] Remove obsolete Futu HK `T+0` intraday config fields (`enable_t0_eod_exit`, `eod_weak_exit_below_r`, `friday_min_cushion_r` in `config/tiers.yaml` & `src/zy_quant/config.py`) and unused `src/zy_quant/intel/edgar_form4.py` (`SecEdgarForm4Scanner`).
 - [ ] **4. Walk-Forward Validation & Risk X-Ray Diagnostics (`src/zy_quant/backtest/walk_forward.py`)**
-  - [ ] Validate across **2021 Bull**, **2022 Nasdaq `-33%` Bear**, **2023–2024 Recovery**, and **2025–2026 AI Cycle** under `SchwabZeroFeeModel` + `T+1` Cash `settled_cash_usd` rules.
+  - [ ] Validate across **2021 Bull**, **2022 Nasdaq `-33%` Bear**, **2023–2024 Recovery**, and **2025–2026 AI Cycle** under `SchwabZeroFeeModel` + `MARGIN` (`PDT` / `SGOV` sweep) and `CASH` (`T+1` `settled_cash_usd`) rules.
   - [ ] Output **Top 5 Drawdown Episodes** (`peak_date -> trough_date -> recovery_date`, `depth_pct`, and `max_underwater_trading_days` including unrecovered end-of-window drawdowns) + per-holding volatility contribution, anchoring `QQQ / SPY` returns strictly to the first evaluated session open.
   - [ ] Run **2x Realized Slippage & Fee Stress Replay** across Frozen Train -> Out-of-Sample -> Holdout folds (applying `2x` friction strictly to realized fill deductions while holding ex-ante `edge_to_fee_multiple` constant to isolate pure cost sensitivity).
 
@@ -64,7 +85,7 @@ Validates and simplifies `zy-quant`'s swing math across full multi-regime US mar
   - `action TEXT NOT NULL` (`BLOCK_NEW_ENTRIES` or `TIGHTEN_STOPS`)
   - `updated_at TEXT NOT NULL`
 - [ ] **Read-Side Hooks in `zy-quant`**
-  - [ ] `ConservativeWatchlistScorer`: Apply `veto_entry` and clamped `catalyst_score_adj` when `expires_at > now`.
+  - [ ] `SwingWatchlistScorer`: Apply `veto_entry` and clamped `catalyst_score_adj` when `expires_at > now`.
   - [ ] `MandateRiskGate.check_entry()`: Reject new entries during active `macro_blackout_windows`.
   - [ ] Web Dashboard (`overview.js`): Display active Macro Blackout badges and Agent Veto reasons next to watchlist tickers.
 

@@ -141,7 +141,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
         self.app_secret = (cfg.app_secret or "").strip()
         self.callback_url = (cfg.callback_url or "https://127.0.0.1:8182").strip()
         self.account_hash = (cfg.account_hash or "").strip()
-        self.account_mode = (cfg.account_mode or "CASH").strip().upper()
+        self.account_mode = (cfg.account_mode or "MARGIN").strip().upper()
         self.base_url = (cfg.base_url or "https://api.schwabapi.com").rstrip("/")
         self.proxy_url = (cfg.proxy_url or "").strip()
         self.trd_env_name = (trd_env or "SIMULATE").strip().upper()
@@ -191,6 +191,8 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                     self._tokens_mtime_ns = st.st_mtime_ns
                     if not self.account_hash and data.get("account_hash"):
                         self.account_hash = str(data["account_hash"]).strip()
+                    if data.get("account_mode") in ("MARGIN", "CASH"):
+                        self.account_mode = str(data["account_mode"]).strip().upper()
                     saved_remarks = data.get("order_remarks")
                     if isinstance(saved_remarks, dict):
                         merged_rem = {str(k): str(v) for k, v in saved_remarks.items()}
@@ -309,6 +311,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                 "refresh_issued_at": ref_now,
                 "refresh_expires_at": ref_now + self.REFRESH_TOKEN_LIFETIME_SEC,
                 "account_hash": self.account_hash,
+                "account_mode": self.account_mode,
                 "order_remarks": dict(list(self._order_remarks.items())[-500:]),
                 "updated_at": datetime.fromtimestamp(ref_now, tz=timezone.utc).isoformat(),
             }
@@ -443,8 +446,16 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
             resp.raise_for_status()
             body = resp.json() or {}
             sec = body.get("securitiesAccount") or body
-            acct_type = str(sec.get("type") or self.account_mode or "CASH").strip().upper()
-            self.account_mode = acct_type
+            acct_type = str(sec.get("type") or self.account_mode or "MARGIN").strip().upper()
+            if acct_type in ("MARGIN", "CASH") and (
+                acct_type != self.account_mode or self._tokens.get("account_mode") != acct_type
+            ):
+                self.account_mode = acct_type
+                with self._token_lock:
+                    self._tokens["account_mode"] = acct_type
+                    self._save_tokens_to_disk()
+            else:
+                self.account_mode = acct_type
             cur = sec.get("currentBalances") or {}
             init = sec.get("initialBalances") or {}
 

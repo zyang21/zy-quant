@@ -2,7 +2,7 @@
   "account_tier": "tier_3k",
   "trd_env": "SIMULATE",
   "broker_provider": "schwab",
-  "account_mode": "CASH",
+  "account_mode": "MARGIN",
   "allow_synthetic_fallback": false,
   "schwab": {
     "callback_url": "https://127.0.0.1:8182"
