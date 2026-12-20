@@ -233,12 +233,12 @@ class DailySwingPipeline:
         True whenever a position lacks a live broker-hosted server-side GTC STOP:
           - `< 1.0 sh` fractional lots (unsupported by US server-side GTC STOP)
           - Unarmed whole-share positions (`not pos.broker_stop_order_id`)
-          - `SIM-*` / `PAPER-*` / `MANUAL-*` non-exchange stop IDs
+          - `SIM-*` / `PAPER-*` non-exchange stop IDs
         """
         if pos.shares < 1.0:
             return True
         oid = str(pos.broker_stop_order_id or "")
-        if not oid or oid.startswith(("SIM-", "PAPER-", "MANUAL-")):
+        if not oid or oid.startswith(("SIM-", "PAPER-")):
             return True
         return not (has_acc and (trd_env_name == "REAL" or supports_paper_gtc_stops))
 
@@ -356,8 +356,6 @@ class DailySwingPipeline:
         now = now_utc or datetime.now(timezone.utc)
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
-        if bool(getattr(d.gateway, "is_manual_execution_only", False)):
-            return self.run_readonly_scan(now_utc=now, check_edgar=check_edgar)
         now_et = now.astimezone(ET_TZ)
         trading_date_iso = now_et.date().isoformat()
         tier_key = tier_override or d.settings.active_tier_key

@@ -13,7 +13,7 @@ import pandas as pd
 from zy_quant.backtest.engine import BacktestEngine
 from zy_quant.cli import QuantCLI
 from zy_quant.config import AlpacaDataConfig, AppSettings, SchwabConnectionConfig
-from zy_quant.fees import SchwabZeroFeeModel, ZinvestUSFeeModel
+from zy_quant.fees import SchwabZeroFeeModel
 from zy_quant.gateway.alpaca_adapter import (
     AlpacaMarketDataAdapter,
     build_causal_partial_1d_bar,
@@ -391,7 +391,7 @@ def test_bmo_vs_amc_pre_earnings_3_tier_house_money_rule() -> None:
     assert normalize_nasdaq_earnings_timing("time-not-supplied") == "UNKNOWN"
 
     settings = AppSettings.load()
-    exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, ZinvestUSFeeModel())
+    exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, SchwabZeroFeeModel())
     tier_10k = settings.tiers_cfg.get_active("tier_10k")
     wed = date(2026, 11, 18)  # T-1 before Thursday Nov 19
     thu = date(2026, 11, 19)  # T-0 report date
@@ -880,7 +880,7 @@ def test_earnings_cache_resilience_amc_pead_yellow_sizing_and_web_swing_mode(tmp
     assert pead_sig is not None and pead_sig.setup == SetupType.PEAD_CONTINUATION
 
     # Un-splittable 1-share lot at +1.8R (< +2.5R) exits 100% before earnings!
-    exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, ZinvestUSFeeModel())
+    exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, SchwabZeroFeeModel())
     tier_10k = settings.tiers_cfg.get_active("tier_10k")
     pos_1sh = OpenPosition("COST", "Consumer", 1.0, 1.0, 900.0, datetime(2026, 11, 5, 15, 0, tzinfo=timezone.utc), 850.0, 850.0, 995.0, 50.0)
     act_1sh = exit_eng.step_daily_position(
@@ -958,7 +958,7 @@ def test_round2_rpc_failure_safety_phase_sleep_tier1k_and_hkd_isolation(tmp_path
     assert _compute_phase_aware_sleep_minutes(datetime(2026, 11, 25, 9, 27, tzinfo=ET_TZ), PipelinePhase.PRE_OPEN_SYNC, 0, False) == 3
 
     # 3. `tier_1k` (`$1,000`) sizing + MandateRiskGate + BacktestEngine non-deadlock verification!
-    exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, ZinvestUSFeeModel())
+    exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, SchwabZeroFeeModel())
     tier_1k = settings.tiers_cfg.get_active("tier_1k")
     sig_1k = EntrySignal("COST", "Consumer", SetupType.VCP_PIVOT_BREAKOUT, now_pre, 520.0, 8.5, 512.0, 1.7, 84.0, "test")
     plan_1k, st_1k = exit_eng.build_swing_position_plan(sig_1k, 1000.0, 1000.0, tier_1k, position_scale=1.0)

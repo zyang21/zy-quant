@@ -52,23 +52,4 @@ export class QuantApiClient {
     });
     return res.json();
   }
-
-  async getActionSheet() {
-    const res = await fetch('/api/action-sheet');
-    if (!res.ok) throw new Error(`ActionSheet HTTP ${res.status}`);
-    return res.json();
-  }
-
-  async submitManualFill(payload) {
-    const res = await fetch('/api/manual-fill', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || `ManualFill HTTP ${res.status}`);
-    }
-    return res.json();
-  }
 }

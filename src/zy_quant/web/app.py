@@ -19,13 +19,8 @@ from zy_quant.backtest.engine import BacktestEngine
 from zy_quant.config import AppSettings
 from zy_quant.fees import build_fee_model_for_provider
 from zy_quant.gateway.factory import create_broker_gateway
-from zy_quant.gateway.manual_adapter import (
-    build_next_open_action_sheet,
-    record_manual_execution_fill,
-)
 from zy_quant.intel.market_hours import ET_TZ, get_us_market_session
 from zy_quant.intel.watchlist_scorer import SwingWatchlistScorer
-from zy_quant.models import OrderSide
 from zy_quant.runtime.daemon import TradingDaemon
 from zy_quant.services.analytics import HistoryQueryService, PortfolioAnalyticsService
 from zy_quant.services.log_stream import RingBufferLogHandler
@@ -211,7 +206,6 @@ class ControlCenterApplication:
         prov = str(raw.get("broker_provider") or self.settings.runtime_cfg.broker_provider or "schwab")
         prov_label = {
             "schwab": "Charles Schwab API",
-            "manual_zinvest": "Manual Zinvest Bridge",
             "alpaca_paper": "Alpaca Cloud Paper",
             "paper_local": "Local Paper Ledger",
         }.get(prov.lower(), prov)
@@ -378,20 +372,6 @@ class BacktestRequest(BaseModel):
 
 class DaemonToggleRequest(BaseModel):
     running: bool
-
-
-class ManualFillRequest(BaseModel):
-    symbol: str
-    side: str
-    shares: float
-    fill_price: float
-    stop_price: Optional[float] = None
-    sector: Optional[str] = None
-    setup: str = "MANUAL_SWING"
-    exit_reason: str = "MANUAL_EXIT"
-    earnings_cushion_date: Optional[str] = None
-    fee_usd: Optional[float] = None
-    tier_key: Optional[str] = None
 
 
 @app.get("/")
@@ -580,34 +560,3 @@ def toggle_kill_switch(req: HaltRequest) -> Dict[str, Any]:
     ctx.store.set_halted(req.halted, req.reason if req.halted else "")
     ctx.logger.warning("Kill-Switch toggled: halted=%s (%s)", req.halted, req.reason)
     return ctx.store.get_halt_state()
-
-
-@app.get("/api/action-sheet")
-def get_action_sheet(tier: Optional[str] = Query(default=None)) -> Dict[str, Any]:
-    ctx.refresh_config_if_needed()
-    return build_next_open_action_sheet(ctx.daemon, tier_key=tier)
-
-
-@app.post("/api/manual-fill")
-def submit_manual_fill(req: ManualFillRequest) -> Dict[str, Any]:
-    ctx.refresh_config_if_needed()
-    side_str = req.side.strip().upper()
-    if side_str not in ("BUY", "SELL"):
-        raise HTTPException(status_code=400, detail="side must be 'BUY' or 'SELL'")
-    try:
-        return record_manual_execution_fill(
-            daemon=ctx.daemon,
-            symbol=req.symbol,
-            side=OrderSide(side_str),
-            shares=req.shares,
-            fill_price=req.fill_price,
-            stop_price=req.stop_price,
-            sector=req.sector,
-            setup=req.setup,
-            exit_reason=req.exit_reason,
-            earnings_cushion_date=req.earnings_cushion_date,
-            fee_usd=req.fee_usd,
-            tier_key=req.tier_key,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc

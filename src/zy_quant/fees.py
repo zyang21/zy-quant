@@ -151,62 +151,12 @@ class SchwabZeroFeeModel:
 AlpacaZeroFeeModel = SchwabZeroFeeModel
 
 
-class ZinvestUSFeeModel:
-    """
-    2026 Zinvest Global (`尊嘉金融`, HK SFC-regulated) US Equities Schedule:
-      - Commission: $0.00/order
-      - Platform Fee: $1.00/order flat
-      - Third-Party Settlement Fee: $0.0030/share
-      - SELL-side Regulatory Pass-Throughs: SEC (0.0000206 * notional, min $0.01) + FINRA TAF ($0.000166/sh, min $0.01, max $8.30)
-    """
-
-    def __init__(self, default_slippage_bps: float = 1.5) -> None:
-        self.default_slippage_bps = default_slippage_bps
-
-    def estimate_leg(
-        self,
-        shares: float,
-        price: float,
-        side: OrderSide,
-        slippage_bps: Optional[float] = None,
-    ) -> FeeBreakdown:
-        if shares <= 0 or price <= 0:
-            return FeeBreakdown(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-        notional = shares * price
-        bps = self.default_slippage_bps if slippage_bps is None else slippage_bps
-        slippage = notional * (bps / 10000.0)
-        sec_fee, taf_fee = _us_regulatory_sell_fees(shares, notional, side)
-        settlement = 0.0030 * shares + taf_fee
-        return FeeBreakdown(
-            commission_usd=0.0,
-            platform_fee_usd=1.00,
-            settlement_fee_usd=settlement,
-            regulatory_sec_fee_usd=sec_fee,
-            cat_fee_usd=0.0,
-            slippage_usd=slippage,
-        )
-
-    def estimate_round_trip(
-        self,
-        shares: float,
-        entry_price: float,
-        exit_price: Optional[float] = None,
-        slippage_bps: Optional[float] = None,
-        scale_out: bool = False,
-    ) -> Dict[str, float]:
-        return _estimate_round_trip_common(
-            self, shares, entry_price, exit_price, slippage_bps, scale_out
-        )
-
-
 def build_fee_model_for_provider(
     broker_provider: str, default_slippage_bps: float = 1.5
 ) -> FeeModelProtocol:
     provider = normalize_broker_provider(broker_provider)
     if provider in ("schwab", "alpaca_paper", "paper_local", "alpaca"):
         return SchwabZeroFeeModel(default_slippage_bps=default_slippage_bps)
-    if provider == "manual_zinvest":
-        return ZinvestUSFeeModel(default_slippage_bps=default_slippage_bps)
     raise ValueError(
         f"Unsupported broker_provider '{broker_provider}' for fee model. "
         f"Expected one of: {', '.join(VALID_BROKER_PROVIDERS)}."

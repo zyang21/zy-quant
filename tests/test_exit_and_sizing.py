@@ -1,14 +1,14 @@
 from datetime import datetime, timezone
 
 from zy_quant.config import AppSettings
-from zy_quant.fees import SchwabZeroFeeModel, ZinvestUSFeeModel
+from zy_quant.fees import SchwabZeroFeeModel
 from zy_quant.models import Bar, EntrySignal, ExitReason, OpenPosition, SetupType
 from zy_quant.strategy.exit_models import ScientificExitAndSizingEngine
 
 
 def test_tier_1k_blocks_tiny_edge_and_approves_wide_swing() -> None:
     settings = AppSettings.load()
-    engine = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, ZinvestUSFeeModel())
+    engine = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, SchwabZeroFeeModel())
     tier_1k = settings.tiers_cfg.get_active("tier_1k")
 
     # Tiny ATR ($0.50 on $200 stock -> expected move ~1.05% < 3.2% Tier 1k floor) -> REJECTED
@@ -49,7 +49,7 @@ def test_tier_1k_blocks_tiny_edge_and_approves_wide_swing() -> None:
 
 def test_chandelier_ratchet_and_tier_100k_scale_out() -> None:
     settings = AppSettings.load()
-    engine = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, ZinvestUSFeeModel())
+    engine = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, SchwabZeroFeeModel())
     tier_100k = settings.tiers_cfg.get_active("tier_100k")
     now = datetime.now(timezone.utc)
 
@@ -85,7 +85,7 @@ def test_chandelier_ratchet_and_tier_100k_scale_out() -> None:
 
 def test_triple_barrier_time_stop_exits_dead_trade() -> None:
     settings = AppSettings.load()
-    engine = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, ZinvestUSFeeModel())
+    engine = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, SchwabZeroFeeModel())
     tier_10k = settings.tiers_cfg.get_active("tier_10k")
     now = datetime.now(timezone.utc)
 

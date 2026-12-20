@@ -30,14 +30,11 @@ def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any
     return merged
 
 
-VALID_BROKER_PROVIDERS = ("schwab", "manual_zinvest", "alpaca_paper", "paper_local")
+VALID_BROKER_PROVIDERS = ("schwab", "alpaca_paper", "paper_local")
 
 
 def normalize_broker_provider(raw: str) -> str:
-    val = (raw or "schwab").strip().lower()
-    if val == "zinvest":
-        return "manual_zinvest"
-    return val
+    return (raw or "schwab").strip().lower()
 
 
 def resolve_outbound_proxy_url(explicit_proxy: str = "") -> Optional[str]:
@@ -116,7 +113,7 @@ class WebServerConfig(BaseModel):
 class RuntimeSettingsConfig(BaseModel):
     account_tier: Optional[str] = None
     trd_env: str = "SIMULATE"  # 'SIMULATE' | 'REAL'
-    broker_provider: str = "schwab"  # 'schwab' | 'manual_zinvest' | 'alpaca_paper' | 'paper_local'
+    broker_provider: str = "schwab"  # 'schwab' | 'alpaca_paper' | 'paper_local'
     account_mode: str = "CASH"  # 'CASH' | 'MARGIN' (used for GFV / PDT governance)
     allow_synthetic_fallback: bool = False
     schwab: SchwabConnectionConfig = Field(default_factory=SchwabConnectionConfig)

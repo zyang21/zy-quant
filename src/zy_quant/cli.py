@@ -16,10 +16,6 @@ from zy_quant.config import VALID_BROKER_PROVIDERS, AppSettings
 from zy_quant.fees import build_fee_model_for_provider
 from zy_quant.gateway.alpaca_adapter import AlpacaMarketDataAdapter
 from zy_quant.gateway.factory import create_broker_gateway
-from zy_quant.gateway.manual_adapter import (
-    build_next_open_action_sheet,
-    record_manual_execution_fill,
-)
 from zy_quant.gateway.schwab_adapter import SchwabGatewayAdapter
 from zy_quant.gateway.yfinance_adapter import YahooMarketDataAdapter
 from zy_quant.intel.earnings_calendar import EarningsCalendarFeed
@@ -29,7 +25,6 @@ from zy_quant.intel.universe_manager import (
     rebalance_universe_with_buffer,
     save_universe_yaml,
 )
-from zy_quant.models import OrderSide
 from zy_quant.runtime.daemon import TradingDaemon
 from zy_quant.services.analytics import HistoryQueryService, PortfolioAnalyticsService
 from zy_quant.storage.bar_cache import HistoricalBarCache
@@ -503,23 +498,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth.add_argument("--no-browser", action="store_true", help="Print authorization URL without opening browser")
     p_auth.add_argument("--timeout", type=int, default=180, help="Seconds to wait for local HTTPS callback")
 
-    p_sheet = sub.add_parser("action-sheet", help="Generate UTC+8-friendly completed-1d -> T+1 Open manual action sheet")
-    p_sheet.add_argument("--tier", default=None)
-    p_sheet.add_argument("--notify", action="store_true", help="Push action-sheet summary via configured webhook")
-    p_sheet.add_argument("--json", action="store_true")
-
-    p_mfill = sub.add_parser("manual-fill", help="Record a manual live/paper broker fill (e.g. Zinvest Global)")
-    p_mfill.add_argument("--symbol", required=True)
-    p_mfill.add_argument("--side", required=True, choices=["BUY", "SELL", "buy", "sell"])
-    p_mfill.add_argument("--shares", type=float, required=True)
-    p_mfill.add_argument("--price", type=float, required=True)
-    p_mfill.add_argument("--stop", type=float, default=None, help="Initial or updated protective GTC stop price")
-    p_mfill.add_argument("--fee", type=float, default=None, help="Exact realized broker fee in USD (defaults to Zinvest schedule)")
-    p_mfill.add_argument("--sector", default="Technology")
-    p_mfill.add_argument("--setup", default="MANUAL_SWING")
-    p_mfill.add_argument("--reason", default="MANUAL_EXIT")
-    p_mfill.add_argument("--tier", default=None)
-
     p_alpaca = sub.add_parser("test-alpaca", help="Verify Alpaca Market Data API v2 connection, batch latency & earnings feed")
     p_alpaca.add_argument("--full", action="store_true", help="Benchmark full 110-symbol batch snapshot scan")
 
@@ -623,34 +601,6 @@ def main() -> None:
             )
         finally:
             ad.close()
-    elif args.cmd == "action-sheet":
-        daemon = TradingDaemon(cli.settings)
-        try:
-            sheet = build_next_open_action_sheet(daemon, tier_key=args.tier, notify=args.notify)
-            print(json.dumps(sheet, indent=2, ensure_ascii=False))
-        finally:
-            if hasattr(daemon.gateway, "close"):
-                daemon.gateway.close()
-    elif args.cmd == "manual-fill":
-        daemon = TradingDaemon(cli.settings)
-        try:
-            res_fill = record_manual_execution_fill(
-                daemon=daemon,
-                symbol=args.symbol,
-                side=OrderSide(args.side.strip().upper()),
-                shares=args.shares,
-                fill_price=args.price,
-                stop_price=args.stop,
-                sector=args.sector,
-                setup=args.setup,
-                exit_reason=args.reason,
-                fee_usd=args.fee,
-                tier_key=args.tier,
-            )
-            print(json.dumps(res_fill, indent=2, ensure_ascii=False))
-        finally:
-            if hasattr(daemon.gateway, "close"):
-                daemon.gateway.close()
     elif args.cmd == "test-alpaca":
         cli.run_test_alpaca(full_universe=args.full)
     elif args.cmd == "refresh-universe":
