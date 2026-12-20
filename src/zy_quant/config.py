@@ -296,6 +296,16 @@ class SwingPipelineConfig(BaseModel):
     min_watch_score: float = 67.5  # Normalized equivalent of 62.0 (`(62.0 - 18.20) / 0.65 = 67.38`)
 
 
+class CashSweepConfig(BaseModel):
+    enabled: bool = True
+    symbol: str = "SGOV"
+    min_sweep_cash_usd: float = 500.0
+    reserve_buffer_pct: float = 0.02
+    require_settled_or_margin: bool = True
+    fallback_annual_yield_pct: float = 0.042
+    default_share_price_usd: float = 100.30
+
+
 class StrategyConfig(BaseModel):
     mode: str = "swing_1d"  # 'swing_1d' | 'intraday_15m'
     regime: RegimeConfig
@@ -303,6 +313,7 @@ class StrategyConfig(BaseModel):
     exit_models: ExitModelsConfig
     daemon: DaemonConfig
     swing: SwingPipelineConfig = Field(default_factory=SwingPipelineConfig)
+    cash_sweep: CashSweepConfig = Field(default_factory=CashSweepConfig)
 
 
 class AppSettings(BaseModel):

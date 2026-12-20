@@ -236,7 +236,7 @@ class DailyRegimeDetector:
             above_50 = 0
             counted = 0
             for sym, ubars in universe_daily.items():
-                if sym in ("QQQ", "SPY"):
+                if sym in ("QQQ", "SPY", "SGOV", "BIL"):
                     continue
                 u_part = universe_partial_bars.get(sym) if universe_partial_bars else None
                 u_slice = self._slice_causal(ubars, as_of_date, u_part, include_completed_as_of)

@@ -14,6 +14,16 @@ swing:
   min_daily_history_bars: 260
   min_watch_score: 67.5                 # Normalized 100-pt threshold (`(62.0 - 18.20) / 0.65 = 67.38`)
 
+# [P1.8] Idle Cash Treasury Sweep (`SGOV` / `BIL` for Charles Schwab Margin & Multi-Cycle Carry)
+cash_sweep:
+  enabled: true
+  symbol: "SGOV"                        # 0-3 Month US Treasury ETF ($0 comm, ~$0.01 spread, ~3.9%-4.5% yield)
+  min_sweep_cash_usd: 500.0             # Minimum idle cash required to sweep into whole shares of SGOV
+  reserve_buffer_pct: 0.02              # Keep 2% of account equity in raw cash buffer for fees/slippage
+  require_settled_or_margin: true       # Require >= T+1 held SGOV and MARGIN (>= $2,000) for T+0 pre-buy liquidation
+  fallback_annual_yield_pct: 0.042      # Fallback annualized T-Bill rate when SGOV bars are absent
+  default_share_price_usd: 100.30       # Reference SGOV share price when market quote is offline
+
 # Step 1: Graduated Market Regime Traffic Light (SPY / QQQ + Realized Vol)
 regime:
   primary_benchmark: "QQQ"

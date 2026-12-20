@@ -22,7 +22,10 @@ from zy_quant.intel.regime import MarketRegimeDetector
 from zy_quant.intel.universe_manager import PointInTimeUniverseFilter
 from zy_quant.intel.watchlist_scorer import SwingWatchlistScorer
 from zy_quant.models import Bar, EarningsEvent, OpenPosition, OrderSide, RegimeLight
-from zy_quant.risk.mandate_gate import evaluate_pure_portfolio_risk
+from zy_quant.risk.mandate_gate import (
+    evaluate_pure_portfolio_risk,
+    is_treasury_sweep_symbol,
+)
 from zy_quant.strategy.exit_models import ScientificExitAndSizingEngine
 from zy_quant.strategy.indicators import compute_wilder_atr_series
 from zy_quant.strategy.signals import IntradaySignalEngine
@@ -58,6 +61,21 @@ class BacktestResult:
     data_warnings: List[str] = field(default_factory=list)
     equity_curve: List[Dict[str, Any]] = field(default_factory=list)
     trades: List[Dict[str, Any]] = field(default_factory=list)
+    sweep_carry_usd: float = 0.0
+
+
+def _historical_tbill_annual_rate(d_val: date, fallback_rate: float = 0.042) -> float:
+    """
+    Deterministic 3-Month US Treasury annualized yield schedule across 2021-2026
+    for modeling `SGOV` / `BIL` cash-sweep carry when `SGOV` bars are not in `batch_1d`.
+    """
+    if d_val.year <= 2021:
+        return 0.0005
+    if d_val.year == 2022:
+        return 0.0085 if d_val.month <= 6 else 0.0320
+    if d_val.year in (2023, 2024):
+        return 0.0515
+    return max(0.0, float(fallback_rate or 0.042))
 
 
 class BacktestEngine:
@@ -111,6 +129,29 @@ class BacktestEngine:
             if len(picked) >= 12:
                 break
         return picked
+
+    def run_swing(
+        self,
+        tier_key: Optional[str] = None,
+        symbols: List[str] | None = None,
+        days: int = 30,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        pit_filter: Optional[PointInTimeUniverseFilter] = None,
+        clock_mode: str = "1d",
+        earnings_events: Optional[Dict[str, EarningsEvent]] = None,
+    ) -> BacktestResult:
+        eff_clock = "hybrid_1545" if clock_mode == "hybrid_1545" else "1d"
+        return self._run_swing_backtest(
+            tier_key=tier_key,
+            symbols=symbols,
+            days=days,
+            start_date=start_date,
+            end_date=end_date,
+            pit_filter=pit_filter,
+            clock_mode=eff_clock,
+            earnings_events=earnings_events,
+        )
 
     def run(
         self,
@@ -733,8 +774,13 @@ class BacktestEngine:
 
         qqq_1d = batch_1d.get("QQQ", [])
         spy_1d = batch_1d.get("SPY", [])
+        sweep_cfg = self.settings.strategy_cfg.cash_sweep
+        sweep_sym = (sweep_cfg.symbol or "SGOV").strip().upper()
+        sweep_1d_bars: List[Bar] = list(batch_1d.get(sweep_sym, []))
         symbol_daily: Dict[str, List[Bar]] = {
-            s: batch_1d[s] for s in target_symbols if len(batch_1d.get(s, [])) >= 20
+            s: batch_1d[s]
+            for s in target_symbols
+            if not is_treasury_sweep_symbol(s, sweep_sym) and len(batch_1d.get(s, [])) >= 20
         }
 
         fb = getattr(self.data, "fallback", self.data)
@@ -831,12 +877,40 @@ class BacktestEngine:
 
         total_fees = 0.0
         gross_pnl_total = 0.0
+        sweep_carry_total = 0.0
+        swept_shares = 0
+        swept_px = max(1.0, float(sweep_cfg.default_share_price_usd or 100.30))
+        prev_sweep_px: Optional[float] = None
+        swept_last_buy_d: Optional[date] = None
         peak_equity = initial_eq
         max_dd_pct = 0.0
         green_days = 0
         rest_days = 0
         equity_curve: List[Dict[str, Any]] = []
         eval_days: List[date] = []
+
+        def _causal_sweep_price_for_day(d_val: date, dec_ts_utc: datetime) -> Optional[float]:
+            if not sweep_1d_bars:
+                return None
+            if clock_mode == "hybrid_1545":
+                part_sw = build_causal_partial_1d_bar(
+                    sweep_sym,
+                    intraday_by_day.get(sweep_sym, {}).get(d_val, []),
+                    decision_ts_utc=dec_ts_utc,
+                )
+                c_sw = build_strictly_causal_daily_series(
+                    sweep_1d_bars,
+                    as_of_date=d_val,
+                    partial_today_bar=part_sw,
+                    include_completed_as_of=False,
+                )
+            else:
+                c_sw = build_strictly_causal_daily_series(
+                    sweep_1d_bars,
+                    as_of_date=d_val,
+                    include_completed_as_of=True,
+                )
+            return float(c_sw[-1].close) if c_sw and c_sw[-1].close > 0 else None
 
         def _decision_cutoff_utc(d_val: date) -> datetime:
             close_t = session_close_time(d_val)
@@ -895,6 +969,23 @@ class BacktestEngine:
                 continue
             eval_days.append(cur_d)
             dec_utc = _decision_cutoff_utc(cur_d)
+            swept_sold_today = False
+            acct_mode = self.settings.effective_account_mode
+
+            # Accrue causal overnight Treasury cash-sweep yield on `swept_shares` held from prior trading day
+            cur_bar_sw_px = _causal_sweep_price_for_day(cur_d, dec_utc)
+            if cur_bar_sw_px is not None:
+                swept_px = cur_bar_sw_px
+            if sweep_cfg.enabled and swept_shares > 0 and swept_last_buy_d is not None and swept_last_buy_d < cur_d:
+                if cur_bar_sw_px is not None and prev_sweep_px is not None and prev_sweep_px > 0:
+                    daily_sw_ret = (cur_bar_sw_px - prev_sweep_px) / prev_sweep_px
+                else:
+                    daily_sw_ret = _historical_tbill_annual_rate(cur_d, sweep_cfg.fallback_annual_yield_pct) / 252.0
+                day_carry = round(swept_shares * swept_px * daily_sw_ret, 6)
+                cash += day_carry
+                gross_pnl_total += day_carry
+                sweep_carry_total += day_carry
+            prev_sweep_px = cur_bar_sw_px if cur_bar_sw_px is not None else swept_px
 
             # 0. In pure `1d` mode, execute T-1 queued entries at `cur_d` Open (09:30 ET)
             if clock_mode == "1d" and queued_next_open:
@@ -912,6 +1003,14 @@ class BacktestEngine:
                     fill_px = round(open_px, 2)
                     buy_fee = self.fee_model.estimate_leg(q_plan.shares, fill_px, OrderSide.BUY).total_friction_usd
                     cost = q_plan.shares * fill_px + buy_fee
+                    uninvested_cash = max(0.0, cash - swept_shares * swept_px)
+                    if cost > uninvested_cash + 1e-6 and swept_shares > 0 and (swept_last_buy_d is None or swept_last_buy_d < cur_d):
+                        sh_liq = min(swept_shares, max(1, int(math.ceil((cost - uninvested_cash) / max(0.01, swept_px)))))
+                        sw_sell_fee = self.fee_model.estimate_leg(float(sh_liq), swept_px, OrderSide.SELL, slippage_bps=0.0).hard_fee_usd
+                        cash -= sw_sell_fee
+                        total_fees += sw_sell_fee
+                        swept_shares -= sh_liq
+                        swept_sold_today = True
                     if cost > cash:
                         continue
                     cash -= cost
@@ -1035,204 +1134,244 @@ class BacktestEngine:
             )
 
             # 3. Entry Evaluation (SwingWatchlistScorer + Daily Loss Breaker + StoplossGuard + Heat + Correlation)
-            if regime.light == RegimeLight.RED:
-                continue
-            if daily_realized_pnl.get(cur_d, 0.0) <= -abs(curr_eq * tier.max_daily_loss_pct):
-                continue
-            if cooldown_until_d is not None and cur_d <= cooldown_until_d:
-                continue
-            if len(positions) >= tier.max_concurrent_positions:
-                continue
-
-            eligible_syms = [
-                s for s in symbol_daily.keys() if pit_filter is None or pit_filter.is_member_on(s, cur_d)
-            ]
-            pit_universe = [
-                universe_map[s]
-                if s in universe_map
-                else UniverseSecurity(
-                    symbol=s,
-                    sector="Technology",
-                    cik="",
-                    etf_core_score=0.82,
-                    baseline_inst_pct=0.72,
-                )
-                for s in eligible_syms
-            ]
-            scored_list = self.swing_scorer.rank_swing_universe(
-                quotes={},
-                daily_bars_map=symbol_daily,
-                qqq_daily_bars=qqq_1d,
-                regime_light=regime.light,
-                as_of_date=cur_d,
-                earnings_events=earn_map,
-                qqq_partial_bar=qqq_partial,
-                partial_bars_map=uni_partials,
-                include_completed_as_of=include_today_1d,
-                universe_override=pit_universe,
+            can_eval_entries = (
+                regime.light != RegimeLight.RED
+                and daily_realized_pnl.get(cur_d, 0.0) > -abs(curr_eq * tier.max_daily_loss_pct)
+                and (cooldown_until_d is None or cur_d > cooldown_until_d)
+                and len(positions) < tier.max_concurrent_positions
             )
-            scored_rows = [
-                {
-                    "symbol": c.symbol,
-                    "sector": c.sector,
-                    "price": c.price,
-                    "total_score": c.total_score,
-                    "passed_hard_filters": c.passed_hard_filters,
-                    "filter_reason": c.filter_reason,
-                }
-                for c in scored_list
-            ]
-            top_candidates = self.swing_scorer.select_active_top_n(scored_rows)
-
-            pos_scale = (
-                1.0
-                if regime.light == RegimeLight.GREEN
-                else self.settings.strategy_cfg.regime.yellow_position_scale
-            )
-            batch_pending_syms = set(positions.keys()) | {qp.symbol for qp, _ in queued_next_open}
-            avail_cash = cash - sum(qp.notional_usd for qp, _ in queued_next_open)
-            queued_active_buys: List[Dict[str, Any]] = [
-                {
-                    "symbol": qp.symbol,
-                    "shares": qp.shares,
-                    "filled_shares": 0.0,
-                    "limit_price": qp.limit_price,
-                    "plan_json": json.dumps(
-                        {
-                            "risk_per_share": qp.risk_per_share,
-                            "initial_stop": qp.initial_stop,
-                            "sector": qp.sector,
-                        }
-                    ),
-                }
-                for qp, _ in queued_next_open
-            ]
-
-            for cand_row in top_candidates:
-                sym = str(cand_row["symbol"])
-                if sym in batch_pending_syms:
-                    continue
-                buys_today = sum(1 for bd in buy_dates if bd == cur_d) + len(queued_next_open)
-                buys_7d = sum(1 for bd in buy_dates if (cur_d - bd).days <= 7) + len(queued_next_open)
-                if buys_today >= tier.max_trades_per_day or buys_7d >= tier.max_trades_per_week:
-                    break
-
-                sector = str(cand_row["sector"])
-                wl_score = float(cand_row["total_score"])
-                part_bar = uni_partials.get(sym) if uni_partials is not None else None
-                if clock_mode == "hybrid_1545" and part_bar is None:
-                    continue
-
-                sig = self.swing_engine.evaluate_entry(
-                    symbol=sym,
-                    sector=sector,
-                    regime_light=regime.light,
-                    watchlist_score=wl_score,
-                    stock_daily_bars=symbol_daily[sym],
-                    qqq_daily_bars=qqq_1d,
-                    as_of_date=cur_d,
-                    partial_today_bar=part_bar,
-                    qqq_partial_bar=qqq_partial,
-                    recent_earnings=earn_map.get(sym),
-                    include_completed_as_of=include_today_1d,
-                )
-                if sig is None:
-                    continue
-
-                acct_mode = self.settings.effective_account_mode
-                # In `1d` mode, entries execute on `T+1` open (when `cur_d` sales have already settled T+1);
-                # in `hybrid_1545` mode, entries execute at `15:45 ET` on `cur_d` (same-day `cur_d` sales unsettled!).
-                raw_settled: Optional[float] = None
-                sizing_avail_cash = max(0.0, avail_cash)
-                if acct_mode == "CASH":
-                    unsettled_now = 0.0 if clock_mode == "1d" else unsettled_sell_proceeds_by_date.get(cur_d, 0.0)
-                    raw_settled = max(0.0, cash - unsettled_now)
-                    queued_cost = sum(float(o["shares"]) * float(o["limit_price"]) for o in queued_active_buys)
-                    sizing_avail_cash = min(sizing_avail_cash, max(0.0, raw_settled - queued_cost))
-
-                plan, st = self.exit_engine.build_swing_position_plan(
-                    signal=sig,
-                    account_equity_usd=curr_eq,
-                    available_cash_usd=sizing_avail_cash * 0.992,
-                    tier=tier,
-                    position_scale=pos_scale,
-                )
-                if plan is None or st != "APPROVED":
-                    continue
-
-                # Delegate all portfolio risk & correlation checks to the single shared pure kernel!
-                corr_ref_d = add_trading_days(cur_d, 1) if include_today_1d else cur_d
-                win_5d_start = add_trading_days(cur_d, -4)
-                dt_5d = sum(1 for d_dt in day_trade_dates if win_5d_start <= d_dt <= cur_d) if acct_mode == "MARGIN" else 0
-                risk_dec = evaluate_pure_portfolio_risk(
-                    plan=plan,
-                    tier=tier,
-                    account_equity_usd=curr_eq,
-                    open_positions=positions,
-                    active_buys=queued_active_buys,
-                    extra_pending_symbols=batch_pending_syms,
-                    daily_pnl_usd=daily_realized_pnl.get(cur_d, 0.0),
-                    buys_today=buys_today,
-                    buys_7d=buys_7d,
-                    raw_settled_cash_usd=raw_settled,
-                    account_mode=acct_mode,
-                    rolling_5d_day_trades=dt_5d,
-                    daily_bars_map=symbol_daily,
-                    as_of_date=corr_ref_d,
-                    enforce_swing_heat=True,
-                    corr_lookback_days=self.settings.strategy_cfg.swing.correlation_lookback_days,
-                )
-                if not risk_dec.allowed:
-                    continue
-
-                if clock_mode == "1d":
-                    queued_next_open.append((plan, sig))
-                    queued_active_buys.append(
-                        {
-                            "symbol": plan.symbol,
-                            "shares": plan.shares,
-                            "filled_shares": 0.0,
-                            "limit_price": plan.limit_price,
-                            "plan_json": json.dumps(
-                                {
-                                    "risk_per_share": plan.risk_per_share,
-                                    "initial_stop": plan.initial_stop,
-                                    "sector": plan.sector,
-                                }
-                            ),
-                        }
+            queued_notional_today = 0.0
+            if can_eval_entries:
+                eligible_syms = [
+                    s for s in symbol_daily.keys() if pit_filter is None or pit_filter.is_member_on(s, cur_d)
+                ]
+                pit_universe = [
+                    universe_map[s]
+                    if s in universe_map
+                    else UniverseSecurity(
+                        symbol=s,
+                        sector="Technology",
+                        cik="",
+                        etf_core_score=0.82,
+                        baseline_inst_pct=0.72,
                     )
-                    batch_pending_syms.add(sym)
-                    avail_cash -= plan.notional_usd
-                    if len(batch_pending_syms) >= tier.max_concurrent_positions:
-                        break
-                else:
-                    buy_fee = self.fee_model.estimate_leg(plan.shares, plan.entry_price, OrderSide.BUY).total_friction_usd
-                    cost = plan.shares * plan.entry_price + buy_fee
-                    if cost > cash:
+                    for s in eligible_syms
+                ]
+                scored_list = self.swing_scorer.rank_swing_universe(
+                    quotes={},
+                    daily_bars_map=symbol_daily,
+                    qqq_daily_bars=qqq_1d,
+                    regime_light=regime.light,
+                    as_of_date=cur_d,
+                    earnings_events=earn_map,
+                    qqq_partial_bar=qqq_partial,
+                    partial_bars_map=uni_partials,
+                    include_completed_as_of=include_today_1d,
+                    universe_override=pit_universe,
+                )
+                scored_rows = [
+                    {
+                        "symbol": c.symbol,
+                        "sector": c.sector,
+                        "price": c.price,
+                        "total_score": c.total_score,
+                        "passed_hard_filters": c.passed_hard_filters,
+                        "filter_reason": c.filter_reason,
+                    }
+                    for c in scored_list
+                ]
+                top_candidates = self.swing_scorer.select_active_top_n(scored_rows)
+
+                pos_scale = (
+                    1.0
+                    if regime.light == RegimeLight.GREEN
+                    else self.settings.strategy_cfg.regime.yellow_position_scale
+                )
+                batch_pending_syms = set(positions.keys()) | {qp.symbol for qp, _ in queued_next_open}
+                avail_cash = cash - sum(qp.notional_usd for qp, _ in queued_next_open)
+                queued_active_buys: List[Dict[str, Any]] = [
+                    {
+                        "symbol": qp.symbol,
+                        "shares": qp.shares,
+                        "filled_shares": 0.0,
+                        "limit_price": qp.limit_price,
+                        "plan_json": json.dumps(
+                            {
+                                "risk_per_share": qp.risk_per_share,
+                                "initial_stop": qp.initial_stop,
+                                "sector": qp.sector,
+                            }
+                        ),
+                    }
+                    for qp, _ in queued_next_open
+                ]
+
+                for cand_row in top_candidates:
+                    sym = str(cand_row["symbol"])
+                    if sym in batch_pending_syms:
                         continue
-                    cash -= cost
-                    avail_cash = cash
-                    total_fees += buy_fee
-                    buy_dates.append(cur_d)
-                    positions[sym] = OpenPosition(
+                    buys_today = sum(1 for bd in buy_dates if bd == cur_d) + len(queued_next_open)
+                    buys_7d = sum(1 for bd in buy_dates if (cur_d - bd).days <= 7) + len(queued_next_open)
+                    if buys_today >= tier.max_trades_per_day or buys_7d >= tier.max_trades_per_week:
+                        break
+
+                    sector = str(cand_row["sector"])
+                    wl_score = float(cand_row["total_score"])
+                    part_bar = uni_partials.get(sym) if uni_partials is not None else None
+                    if clock_mode == "hybrid_1545" and part_bar is None:
+                        continue
+
+                    sig = self.swing_engine.evaluate_entry(
                         symbol=sym,
                         sector=sector,
-                        shares=plan.shares,
-                        initial_shares=plan.shares,
-                        entry_price=plan.entry_price,
-                        entry_time=dec_utc,
-                        initial_stop=plan.initial_stop,
-                        current_stop=plan.initial_stop,
-                        highest_price=plan.entry_price,
-                        risk_per_share=plan.risk_per_share,
-                        entry_atr_1d=sig.atr_14,
-                        setup=plan.setup.value,
-                        metadata={"buy_fee_usd": buy_fee, "last_mark_price": plan.entry_price},
+                        regime_light=regime.light,
+                        watchlist_score=wl_score,
+                        stock_daily_bars=symbol_daily[sym],
+                        qqq_daily_bars=qqq_1d,
+                        as_of_date=cur_d,
+                        partial_today_bar=part_bar,
+                        qqq_partial_bar=qqq_partial,
+                        recent_earnings=earn_map.get(sym),
+                        include_completed_as_of=include_today_1d,
                     )
-                    batch_pending_syms.add(sym)
-                    if len(positions) >= tier.max_concurrent_positions:
-                        break
+                    if sig is None:
+                        continue
+
+                    # In `1d` mode, entries execute on `T+1` open (when `cur_d` sales have already settled T+1);
+                    # in `hybrid_1545` mode, entries execute at `15:45 ET` on `cur_d` (same-day `cur_d` sales unsettled!).
+                    raw_settled: Optional[float] = None
+                    can_liq_sweep_today = (
+                        swept_shares > 0
+                        and (swept_last_buy_d is None or swept_last_buy_d < cur_d)
+                        and (
+                            clock_mode == "1d"
+                            or (acct_mode == "MARGIN" and curr_eq >= 2000.0)
+                            or not sweep_cfg.require_settled_or_margin
+                        )
+                    )
+                    uninvested_avail = max(0.0, avail_cash - swept_shares * swept_px)
+                    sizing_avail_cash = (
+                        avail_cash if can_liq_sweep_today else uninvested_avail
+                    )
+                    if acct_mode == "CASH":
+                        unsettled_now = 0.0 if clock_mode == "1d" else unsettled_sell_proceeds_by_date.get(cur_d, 0.0)
+                        base_cash_for_settled = cash if can_liq_sweep_today else max(0.0, cash - swept_shares * swept_px)
+                        raw_settled = max(0.0, base_cash_for_settled - unsettled_now)
+                        queued_cost = sum(float(o["shares"]) * float(o["limit_price"]) for o in queued_active_buys)
+                        sizing_avail_cash = min(sizing_avail_cash, max(0.0, raw_settled - queued_cost))
+
+                    plan, st = self.exit_engine.build_swing_position_plan(
+                        signal=sig,
+                        account_equity_usd=curr_eq,
+                        available_cash_usd=sizing_avail_cash * 0.992,
+                        tier=tier,
+                        position_scale=pos_scale,
+                    )
+                    if plan is None or st != "APPROVED":
+                        continue
+
+                    # Delegate all portfolio risk & correlation checks to the single shared pure kernel!
+                    corr_ref_d = add_trading_days(cur_d, 1) if include_today_1d else cur_d
+                    win_5d_start = add_trading_days(cur_d, -4)
+                    dt_5d = sum(1 for d_dt in day_trade_dates if win_5d_start <= d_dt <= cur_d) if acct_mode == "MARGIN" else 0
+                    risk_dec = evaluate_pure_portfolio_risk(
+                        plan=plan,
+                        tier=tier,
+                        account_equity_usd=curr_eq,
+                        open_positions=positions,
+                        active_buys=queued_active_buys,
+                        extra_pending_symbols=batch_pending_syms,
+                        daily_pnl_usd=daily_realized_pnl.get(cur_d, 0.0),
+                        buys_today=buys_today,
+                        buys_7d=buys_7d,
+                        raw_settled_cash_usd=raw_settled,
+                        account_mode=acct_mode,
+                        rolling_5d_day_trades=dt_5d,
+                        daily_bars_map=symbol_daily,
+                        as_of_date=corr_ref_d,
+                        enforce_swing_heat=True,
+                        corr_lookback_days=self.settings.strategy_cfg.swing.correlation_lookback_days,
+                        sweep_symbol=sweep_sym,
+                    )
+                    if not risk_dec.allowed:
+                        continue
+
+                    if clock_mode == "1d":
+                        queued_next_open.append((plan, sig))
+                        queued_active_buys.append(
+                            {
+                                "symbol": plan.symbol,
+                                "shares": plan.shares,
+                                "filled_shares": 0.0,
+                                "limit_price": plan.limit_price,
+                                "plan_json": json.dumps(
+                                    {
+                                        "risk_per_share": plan.risk_per_share,
+                                        "initial_stop": plan.initial_stop,
+                                        "sector": plan.sector,
+                                    }
+                                ),
+                            }
+                        )
+                        batch_pending_syms.add(sym)
+                        avail_cash -= plan.notional_usd
+                        queued_notional_today += plan.notional_usd
+                        if len(batch_pending_syms) >= tier.max_concurrent_positions:
+                            break
+                    else:
+                        buy_fee = self.fee_model.estimate_leg(plan.shares, plan.entry_price, OrderSide.BUY).total_friction_usd
+                        cost = plan.shares * plan.entry_price + buy_fee
+                        uninvested_now = max(0.0, cash - swept_shares * swept_px)
+                        if cost > uninvested_now + 1e-6:
+                            if not can_liq_sweep_today:
+                                continue
+                            sh_liq = min(swept_shares, max(1, int(math.ceil((cost - uninvested_now) / max(0.01, swept_px)))))
+                            sw_sell_fee = self.fee_model.estimate_leg(float(sh_liq), swept_px, OrderSide.SELL, slippage_bps=0.0).hard_fee_usd
+                            cash -= sw_sell_fee
+                            total_fees += sw_sell_fee
+                            swept_shares -= sh_liq
+                            swept_sold_today = True
+                        if cost > cash:
+                            continue
+                        cash -= cost
+                        avail_cash = cash
+                        total_fees += buy_fee
+                        buy_dates.append(cur_d)
+                        positions[sym] = OpenPosition(
+                            symbol=sym,
+                            sector=sector,
+                            shares=plan.shares,
+                            initial_shares=plan.shares,
+                            entry_price=plan.entry_price,
+                            entry_time=dec_utc,
+                            initial_stop=plan.initial_stop,
+                            current_stop=plan.initial_stop,
+                            highest_price=plan.entry_price,
+                            risk_per_share=plan.risk_per_share,
+                            entry_atr_1d=sig.atr_14,
+                            setup=plan.setup.value,
+                            metadata={"buy_fee_usd": buy_fee, "last_mark_price": plan.entry_price},
+                        )
+                        batch_pending_syms.add(sym)
+                        if len(positions) >= tier.max_concurrent_positions:
+                            break
+
+            # 4. Post-Decision Idle Cash Treasury Sweep (`SGOV` / `BIL`, zero same-day round-trip PDT churn)
+            if sweep_cfg.enabled and not swept_sold_today:
+                uninvested_eod = max(0.0, cash - queued_notional_today - swept_shares * swept_px)
+                reserve_eod = curr_eq * max(0.0, sweep_cfg.reserve_buffer_pct)
+                sweepable_eod = max(0.0, uninvested_eod - reserve_eod)
+                if acct_mode == "CASH":
+                    unsettled_eod = unsettled_sell_proceeds_by_date.get(cur_d, 0.0)
+                    sweepable_eod = min(
+                        sweepable_eod,
+                        max(0.0, uninvested_eod - unsettled_eod - reserve_eod),
+                    )
+                if sweepable_eod >= sweep_cfg.min_sweep_cash_usd:
+                    add_sw_sh = int(math.floor(sweepable_eod / max(0.01, swept_px)))
+                    if add_sw_sh >= 1:
+                        swept_shares += add_sw_sh
+                        swept_last_buy_d = cur_d
 
         final_pos_val = sum(
             p.shares * float(p.metadata.get("last_mark_price") or p.entry_price)
@@ -1275,4 +1414,5 @@ class BacktestEngine:
             data_warnings=warnings_list,
             equity_curve=equity_curve,
             trades=closed_trades,
+            sweep_carry_usd=round(sweep_carry_total, 2),
         )

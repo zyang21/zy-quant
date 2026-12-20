@@ -31,7 +31,11 @@ from zy_quant.models import (
     RegimeLight,
     RegimeSnapshot,
 )
-from zy_quant.risk.mandate_gate import MandateRiskGate
+from zy_quant.risk.mandate_gate import (
+    MandateRiskGate,
+    is_treasury_sweep_position,
+    is_treasury_sweep_symbol,
+)
 from zy_quant.runtime.alerts import AlertNotifier
 from zy_quant.runtime.pipeline import DailySwingPipeline
 from zy_quant.storage.bar_cache import HistoricalBarCache
@@ -307,6 +311,12 @@ class TradingDaemon:
         pos.shares = round(pos.shares - shares_to_sell, 6)
         if pos.shares <= 1e-5:
             self.store.remove_position(sym)
+        elif is_treasury_sweep_position(pos, self.settings.strategy_cfg.cash_sweep.symbol):
+            pos.stop_order_type = "TREASURY_SWEEP"
+            pos.broker_stop_order_id = "SWEEP-NO-STOP"
+            pos.initial_stop = 0.0
+            pos.current_stop = 0.0
+            self.store.upsert_position(pos)
         else:
             if self.settings.strategy_cfg.daemon.place_server_side_stop:
                 pos.broker_stop_order_id = self._place_stop_order(
@@ -317,6 +327,23 @@ class TradingDaemon:
             shares_to_sell * exit_price - sell_fee, tier_key, now_utc=ref_now
         )
         self.notifier.send("Position Exit", f"{sym}: {exit_reason} @ ${exit_price:.2f}", level="WARN")
+
+    def _normalize_sweep_positions_if_any(self) -> None:
+        sweep_sym = self.settings.strategy_cfg.cash_sweep.symbol
+        for p in self.store.get_positions().values():
+            if is_treasury_sweep_position(p, sweep_sym):
+                if (
+                    p.stop_order_type != "TREASURY_SWEEP"
+                    or p.broker_stop_order_id != "SWEEP-NO-STOP"
+                    or p.setup != "TREASURY_SWEEP"
+                ):
+                    p.sector = "Treasury_ETF"
+                    p.setup = "TREASURY_SWEEP"
+                    p.stop_order_type = "TREASURY_SWEEP"
+                    p.broker_stop_order_id = "SWEEP-NO-STOP"
+                    p.initial_stop = 0.0
+                    p.current_stop = 0.0
+                    self.store.upsert_position(p)
 
     def startup_reconcile(self) -> Dict[str, Any]:
         connected = self.gateway.is_connected() or (
@@ -337,6 +364,7 @@ class TradingDaemon:
             broker_pos = self.gateway.get_open_positions()
             if getattr(self.gateway, "last_position_sync_ok", True):
                 rec = self.store.reconcile_broker_positions(broker_pos)
+                self._normalize_sweep_positions_if_any()
                 summary["reconciliation"] = rec
                 if any(rec.values()):
                     self.notifier.send(
@@ -457,50 +485,102 @@ class TradingDaemon:
 
                 if side == OrderSide.BUY:
                     pos = open_positions.get(sym)
-                    planned_stop = float(
-                        plan_meta.get("initial_stop") or round(eff_fill_px * 0.975, 2)
+                    sweep_sym_cfg = self.settings.strategy_cfg.cash_sweep.symbol
+                    is_sweep_buy = (
+                        is_treasury_sweep_symbol(sym, sweep_sym_cfg)
+                        or str(plan_meta.get("setup") or "").upper() == "TREASURY_SWEEP"
                     )
-                    safe_stop = min(planned_stop, round(eff_fill_px * 0.995, 2))
-                    risk_ps = max(0.01, round(eff_fill_px - safe_stop, 4))
-                    stop_type = "CLIENT_FRAC_RTH" if delta_shares < 1.0 and pos is None else f"GTC_{self.settings.strategy_cfg.daemon.server_stop_order_type}"
+                    ord_created_str = str(order_row.get("created_at") or "")
+                    try:
+                        ord_created_dt = (
+                            datetime.fromisoformat(ord_created_str)
+                            if ord_created_str
+                            else datetime.now(timezone.utc)
+                        )
+                        if ord_created_dt.tzinfo is None:
+                            ord_created_dt = ord_created_dt.replace(tzinfo=timezone.utc)
+                    except ValueError:
+                        ord_created_dt = datetime.now(timezone.utc)
+
+                    if is_sweep_buy:
+                        safe_stop = 0.0
+                        risk_ps = 0.01
+                        stop_type = "TREASURY_SWEEP"
+                    else:
+                        planned_stop = float(
+                            plan_meta.get("initial_stop") or round(eff_fill_px * 0.975, 2)
+                        )
+                        safe_stop = min(planned_stop, round(eff_fill_px * 0.995, 2))
+                        risk_ps = max(0.01, round(eff_fill_px - safe_stop, 4))
+                        stop_type = (
+                            "CLIENT_FRAC_RTH"
+                            if delta_shares < 1.0 and pos is None
+                            else f"GTC_{self.settings.strategy_cfg.daemon.server_stop_order_type}"
+                        )
 
                     if pos is None:
+                        meta_dict: Dict[str, Any] = {
+                            "buy_fee_usd": round(total_fee, 4),
+                            "expectancy_r": float(plan_meta.get("expectancy_r") or 0.0),
+                            "last_bar_ts": str(plan_meta.get("last_bar_ts") or ""),
+                            "last_mark_price": round(eff_fill_px, 4),
+                            "tier_key": tier_hint,
+                        }
+                        if is_sweep_buy:
+                            meta_dict["last_sweep_buy_date"] = (
+                                ord_created_dt.astimezone(ET_TZ).date().isoformat()
+                            )
                         pos = OpenPosition(
                             symbol=sym,
-                            sector=str(plan_meta.get("sector") or "Technology"),
+                            sector=str(plan_meta.get("sector") or ("Treasury_ETF" if is_sweep_buy else "Technology")),
                             shares=delta_shares,
                             initial_shares=delta_shares,
                             entry_price=round(eff_fill_px, 4),
-                            entry_time=datetime.now(timezone.utc),
+                            entry_time=ord_created_dt,
                             initial_stop=safe_stop,
                             current_stop=safe_stop,
                             highest_price=round(eff_fill_px, 4),
                             risk_per_share=risk_ps,
                             entry_atr_1d=float(plan_meta.get("entry_atr_1d") or 0.0),
                             stop_order_type=stop_type,
-                            setup=str(plan_meta.get("setup") or "VWAP_PULLBACK"),
-                            metadata={
-                                "buy_fee_usd": round(total_fee, 4),
-                                "expectancy_r": float(plan_meta.get("expectancy_r") or 0.0),
-                                "last_bar_ts": str(plan_meta.get("last_bar_ts") or ""),
-                                "last_mark_price": round(eff_fill_px, 4),
-                                "tier_key": tier_hint,
-                            },
+                            broker_stop_order_id="SWEEP-NO-STOP" if is_sweep_buy else None,
+                            setup="TREASURY_SWEEP" if is_sweep_buy else str(plan_meta.get("setup") or "VWAP_PULLBACK"),
+                            metadata=meta_dict,
                         )
                     else:
+                        prev_sh = pos.shares
                         new_total_sh = round(pos.shares + delta_shares, 6)
                         pos.shares = new_total_sh
                         pos.initial_shares = round(pos.initial_shares + delta_shares, 6)
-                        pos.entry_price = round(eff_fill_px, 4)
+                        if is_sweep_buy and new_total_sh > 0:
+                            pos.entry_price = round(
+                                (prev_sh * pos.entry_price + delta_shares * eff_fill_px) / new_total_sh,
+                                4,
+                            )
+                            pos.initial_stop = 0.0
+                            pos.current_stop = 0.0
+                            pos.risk_per_share = 0.01
+                            pos.stop_order_type = "TREASURY_SWEEP"
+                            pos.broker_stop_order_id = "SWEEP-NO-STOP"
+                            pos.setup = "TREASURY_SWEEP"
+                            pos.metadata["last_sweep_buy_date"] = (
+                                ord_created_dt.astimezone(ET_TZ).date().isoformat()
+                            )
+                        else:
+                            pos.entry_price = round(eff_fill_px, 4)
+                            pos.risk_per_share = max(0.01, round(pos.entry_price - pos.initial_stop, 4))
+                            pos.stop_order_type = (
+                                "CLIENT_FRAC_RTH"
+                                if pos.shares < 1.0
+                                else f"GTC_{self.settings.strategy_cfg.daemon.server_stop_order_type}"
+                            )
                         pos.highest_price = max(pos.highest_price, round(eff_fill_px, 4))
-                        pos.risk_per_share = max(0.01, round(pos.entry_price - pos.initial_stop, 4))
-                        pos.stop_order_type = "CLIENT_FRAC_RTH" if pos.shares < 1.0 else f"GTC_{self.settings.strategy_cfg.daemon.server_stop_order_type}"
                         pos.metadata["buy_fee_usd"] = round(
                             float(pos.metadata.get("buy_fee_usd") or 0.0) + delta_fee, 4
                         )
 
                     self.store.upsert_position(pos)
-                    if self.settings.strategy_cfg.daemon.place_server_side_stop:
+                    if self.settings.strategy_cfg.daemon.place_server_side_stop and not is_sweep_buy:
                         prev_st_buy = pos.broker_stop_order_id
                         new_buy_st = self._place_stop_order(
                             sym, pos.shares, pos.current_stop, prev_st_buy
@@ -590,12 +670,19 @@ class TradingDaemon:
                                 pos.earnings_cushion_applied_date = str(plan_meta["earnings_cushion_date"])
 
                         if pos.shares <= 1e-5:
-                            if pos.broker_stop_order_id:
+                            if (
+                                pos.broker_stop_order_id
+                                and pos.broker_stop_order_id != "SWEEP-NO-STOP"
+                                and not is_treasury_sweep_position(pos, self.settings.strategy_cfg.cash_sweep.symbol)
+                            ):
                                 self.gateway.cancel_order(pos.broker_stop_order_id)
                             self.store.remove_position(sym)
                         else:
                             self.store.upsert_position(pos)
-                            if self.settings.strategy_cfg.daemon.place_server_side_stop:
+                            if (
+                                self.settings.strategy_cfg.daemon.place_server_side_stop
+                                and not is_treasury_sweep_position(pos, self.settings.strategy_cfg.cash_sweep.symbol)
+                            ):
                                 prev_st_id = pos.broker_stop_order_id
                                 new_st_oid = self._place_stop_order(
                                     sym,
@@ -1016,7 +1103,11 @@ class TradingDaemon:
                     # re-arm the server-side protective stop immediately so the position is never naked!
                     if side_str == "SELL" and self.settings.strategy_cfg.daemon.place_server_side_stop:
                         rem_pos = self.store.get_positions().get(str(fresh["symbol"]))
-                        if rem_pos is not None and rem_pos.shares > 1e-5:
+                        if (
+                            rem_pos is not None
+                            and rem_pos.shares > 1e-5
+                            and not is_treasury_sweep_position(rem_pos, self.settings.strategy_cfg.cash_sweep.symbol)
+                        ):
                             prev_ttl_stop = rem_pos.broker_stop_order_id
                             rearmed_ttl = self._place_stop_order(
                                 rem_pos.symbol,

@@ -31,6 +31,38 @@ class PortfolioHeatSnapshot:
     in_flight_risk_usd: float
 
 
+TREASURY_SWEEP_SYMBOLS = frozenset({"SGOV", "BIL"})
+
+
+def is_treasury_sweep_symbol(symbol: str, configured_sweep_symbol: str = "SGOV") -> bool:
+    """Returns True if `symbol` is a short-term US Treasury cash-sweep ETF (`SGOV` / `BIL` / configured symbol)."""
+    sym_u = (symbol or "").strip().upper()
+    cfg_u = (configured_sweep_symbol or "SGOV").strip().upper()
+    return bool(sym_u) and (sym_u in TREASURY_SWEEP_SYMBOLS or sym_u == cfg_u)
+
+
+def is_treasury_sweep_position(pos: OpenPosition, configured_sweep_symbol: str = "SGOV") -> bool:
+    """Returns True if `pos` is a parked Treasury cash-sweep position (`SGOV`/`BIL` or `TREASURY_SWEEP`)."""
+    return (
+        is_treasury_sweep_symbol(pos.symbol, configured_sweep_symbol)
+        or pos.setup == "TREASURY_SWEEP"
+        or pos.stop_order_type == "TREASURY_SWEEP"
+        or str(pos.broker_stop_order_id or "") == "SWEEP-NO-STOP"
+    )
+
+
+def _is_sweep_order_row(row: Mapping[str, Any], configured_sweep_symbol: str = "SGOV") -> bool:
+    sym = str(row.get("symbol") or "").strip().upper()
+    cid = str(row.get("client_order_id") or "").strip().upper()
+    if is_treasury_sweep_symbol(sym, configured_sweep_symbol) or cid.startswith("SWEEP-"):
+        return True
+    try:
+        p_meta = json.loads(row.get("plan_json") or "{}")
+    except (TypeError, ValueError):
+        p_meta = {}
+    return str(p_meta.get("setup") or "").upper() == "TREASURY_SWEEP"
+
+
 def resolve_single_asset_cap_pct(tier: TierProfile, sector: str) -> float:
     """
     Single source of truth for per-position notional concentration cap across
@@ -52,6 +84,7 @@ def compute_portfolio_heat(
     open_positions: Dict[str, OpenPosition],
     active_buys: Sequence[Dict[str, Any]],
     account_equity_usd: float,
+    sweep_symbol: str = "SGOV",
 ) -> PortfolioHeatSnapshot:
     """
     Computes dual Portfolio Heat metrics:
@@ -59,18 +92,23 @@ def compute_portfolio_heat(
          Once a winning position ratchets `current_stop >= entry_price` (breakeven armed),
          its Principal Heat drops to $0.00 (0%), freeing risk budget for new trend leaders!
       2. Open-Equity Drawdown Heat: `sum(max(0, mark_price - current_stop) * shares)` + in-flight risk.
+      * Treasury cash-sweep positions (`SGOV` / `BIL`) carry 0R equity stop risk and are excluded.
     """
     eq = max(1.0, account_equity_usd)
     principal_usd = 0.0
     drawdown_usd = 0.0
 
     for p in open_positions.values():
+        if is_treasury_sweep_position(p, sweep_symbol):
+            continue
         principal_usd += max(0.0, (p.entry_price - p.current_stop) * p.shares)
         mark_px = float(p.metadata.get("last_mark_price") or p.highest_price or p.entry_price)
         drawdown_usd += max(0.0, (mark_px - p.current_stop) * p.shares)
 
     in_flight_risk = 0.0
     for o in active_buys:
+        if _is_sweep_order_row(o, sweep_symbol):
+            continue
         rem_sh = max(0.0, float(o.get("shares") or 0.0) - float(o.get("filled_shares") or 0.0))
         if rem_sh <= 0:
             continue
@@ -113,6 +151,7 @@ def evaluate_pure_portfolio_risk(
     as_of_date: Optional[date] = None,
     enforce_swing_heat: bool = False,
     corr_lookback_days: int = 60,
+    sweep_symbol: str = "SGOV",
 ) -> RiskDecision:
     """
     Stateless, zero-I/O portfolio risk kernel shared identically by `MandateRiskGate` (live/paper)
@@ -165,11 +204,23 @@ def evaluate_pure_portfolio_risk(
                 f"Unsettled cash GFV guard: required ${required_settled_usd:.2f} > settled cash ${raw_settled_cash_usd:.2f}",
             )
 
-    # 4. Position Slot & Duplicate Symbol Check (including in-flight / queued BUY orders)
-    open_upper = {s.upper() for s in open_positions.keys()}
-    pending_buy_symbols = {str(o["symbol"]).upper() for o in active_buys if o.get("symbol")}
+    # 4. Position Slot & Duplicate Symbol Check (excluding Treasury cash-sweep positions/orders)
+    open_upper = {
+        s.upper()
+        for s, p in open_positions.items()
+        if not is_treasury_sweep_position(p, sweep_symbol)
+    }
+    pending_buy_symbols = {
+        str(o["symbol"]).upper()
+        for o in active_buys
+        if o.get("symbol") and not _is_sweep_order_row(o, sweep_symbol)
+    }
     if extra_pending_symbols:
-        pending_buy_symbols |= {s.upper() for s in extra_pending_symbols}
+        pending_buy_symbols |= {
+            s.upper()
+            for s in extra_pending_symbols
+            if not is_treasury_sweep_symbol(s, sweep_symbol)
+        }
 
     sym_u = plan.symbol.upper()
     if sym_u in open_upper:
@@ -195,7 +246,7 @@ def evaluate_pure_portfolio_risk(
                 f"Single-asset cap exceeded for {plan.symbol} ({plan.notional_usd/eq*100:.1f}% > {single_cap*100:.0f}%)",
             )
 
-        heat = compute_portfolio_heat(open_positions, active_buys, eq)
+        heat = compute_portfolio_heat(open_positions, active_buys, eq, sweep_symbol=sweep_symbol)
         proj_principal_pct = (heat.principal_heat_usd + plan.total_risk_usd) / eq
         if proj_principal_pct > tier.max_portfolio_heat_pct + 1e-6:
             return RiskDecision(
@@ -209,13 +260,15 @@ def evaluate_pure_portfolio_risk(
                 f"Portfolio Open-Equity Heat cap exceeded ({proj_dd_pct*100:.2f}% > {tier.max_drawdown_heat_pct*100:.1f}%)",
             )
 
-    # 6. GICS Sector Concentration Cap
+    # 6. GICS Sector Concentration Cap (excluding Treasury cash-sweep positions)
     sector_notional = sum(
         p.shares * p.entry_price
         for p in open_positions.values()
-        if p.sector == plan.sector
+        if p.sector == plan.sector and not is_treasury_sweep_position(p, sweep_symbol)
     )
     for o in active_buys:
+        if _is_sweep_order_row(o, sweep_symbol):
+            continue
         try:
             p_meta = json.loads(o.get("plan_json") or "{}")
         except (TypeError, ValueError):
@@ -364,9 +417,12 @@ class MandateRiskGate:
         self,
         open_positions: Dict[str, OpenPosition],
         account_equity_usd: float,
+        sweep_symbol: str = "SGOV",
     ) -> PortfolioHeatSnapshot:
         active_buys = self.store.get_active_orders(side=OrderSide.BUY)
-        return compute_portfolio_heat(open_positions, active_buys, account_equity_usd)
+        return compute_portfolio_heat(
+            open_positions, active_buys, account_equity_usd, sweep_symbol=sweep_symbol
+        )
 
     def check_entry(
         self,
@@ -382,6 +438,7 @@ class MandateRiskGate:
         corr_lookback_days: int = 60,
         raw_settled_cash_usd: Optional[float] = None,
         account_mode: str = "CASH",
+        sweep_symbol: str = "SGOV",
     ) -> RiskDecision:
         ref_now = now or datetime.now(timezone.utc)
         if ref_now.tzinfo is None:
@@ -392,9 +449,14 @@ class MandateRiskGate:
         if halt.get("halted"):
             return RiskDecision(False, f"Global Kill-Switch HALTED: {halt.get('reason')}")
 
-        # 2. Runaway Order Burst Circuit Breaker (1-minute window)
+        # 2. Runaway Order Burst Circuit Breaker (1-minute window, excluding cash-sweep orders)
         one_min_ago = (ref_now - timedelta(seconds=60)).isoformat()
-        recent_burst = self.store.count_orders_since(one_min_ago)
+        recent_rows = self.store.query_orders(start_iso=one_min_ago, limit=100)
+        recent_burst = sum(
+            1
+            for r in recent_rows
+            if r.get("status") != "REJECTED" and not _is_sweep_order_row(r, sweep_symbol)
+        )
         if recent_burst >= self.daemon_cfg.max_orders_per_minute:
             msg = f"Auto-HALT: {recent_burst} orders within 60s exceeded limit ({self.daemon_cfg.max_orders_per_minute})"
             self.store.set_halted(True, msg)
@@ -410,9 +472,23 @@ class MandateRiskGate:
         et_day_start_utc = datetime.combine(et_today, time(0, 0), tzinfo=ET_TZ).astimezone(timezone.utc)
         day_start = et_day_start_utc.isoformat()
         daily_pnl = self.store.realized_pnl_since(day_start)
-        buys_today = self.store.count_trade_budget_orders_since(day_start, side=OrderSide.BUY)
+
+        def _count_non_sweep_buys(since_iso: str) -> int:
+            rows = self.store.query_orders(start_iso=since_iso, side="BUY", limit=500)
+            return sum(
+                1
+                for r in rows
+                if r.get("status") not in ("REJECTED", "FAILED")
+                and not (
+                    r.get("status") in ("CANCELLED", "EXPIRED")
+                    and float(r.get("filled_shares") or 0.0) <= 0.0
+                )
+                and not _is_sweep_order_row(r, sweep_symbol)
+            )
+
+        buys_today = _count_non_sweep_buys(day_start)
         week_start = (ref_now - timedelta(days=7)).isoformat()
-        buys_week = self.store.count_trade_budget_orders_since(week_start, side=OrderSide.BUY)
+        buys_week = _count_non_sweep_buys(week_start)
         active_buys = self.store.get_active_orders(side=OrderSide.BUY)
         mode_norm = (account_mode or "CASH").strip().upper()
         day_trades_5d = (
@@ -438,4 +514,5 @@ class MandateRiskGate:
             as_of_date=as_of_date or et_today,
             enforce_swing_heat=enforce_swing_heat,
             corr_lookback_days=corr_lookback_days,
+            sweep_symbol=sweep_symbol,
         )
