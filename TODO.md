@@ -1,26 +1,26 @@
 # zy-quant Active Roadmap & Engineering TODO
 
-Active engineering backlog for `zy-quant`. Completed milestones (`[P0]`, `[P1]` Alpaca/Universe, `[P1]` Swing Pipeline Redesign, `[P1.5]` Schwab/Alpaca/Zinvest Broker Migration, `[P4]`) are archived in [`HISTORY.md`](HISTORY.md).
+Active engineering backlog for `zy-quant`. Completed milestones (`[P0]`, `[P1]` Alpaca/Universe, `[P1]` Swing Pipeline Redesign, `[P1.5]` Schwab/Alpaca Broker Migration, `[P4]`) are archived in [`HISTORY.md`](HISTORY.md).
 
 ---
 
 ## Priority Legend
 
-- **`[P2]` Multi-Cycle (`2021–2026`) Swing Validation, Setup Ablation & Legacy De-Bloat (Next Up)** — Enforces `G8` anti-over-engineering across `2021` Bull, `2022` Bear, and `2023–2026` cycles: ablates entry setups & challenger adaptive indicators against fixed baselines (keeping only net-positive math), calibrates `tier_3k` / `tier_10k` / `tier_25k` / `tier_100k` under `Schwab` (`$0`) & `Zinvest` (`$1/order`) friction, and prunes superseded `intraday_15m` code paths if confirmed unused.
+- **`[P2]` Multi-Cycle (`2021–2026`) Swing Validation, Setup Ablation & Legacy De-Bloat (Next Up)** — Enforces `G8` anti-over-engineering across `2021` Bull, `2022` Bear, and `2023–2026` cycles: ablates entry setups & challenger adaptive indicators against fixed baselines (keeping only net-positive math), calibrates `tier_3k` / `tier_10k` / `tier_25k` / `tier_100k` under `Schwab` (`$0`) friction, and prunes superseded `intraday_15m` code paths if confirmed unused.
 - **`[P3]` Cross-Project SQLite Intel Contract** — Read-only schema consumption for the standalone Pre/Post-Market LLM Intel Agent project.
-- **`[P5]` Dev / Prod Split Architecture (`MacBook-Air.local`), Pure-Cloud Broker HTTPS & Mesh Networking** — Separates local development/backtesting from lightweight zero-GUI 24/5 production execution (`Schwab` REST/WS + `Alpaca` / `ManualZinvest`) on `zyang@MacBook-Air.local` with automated GitHub Actions deployment and private remote access.
+- **`[P5]` Dev / Prod Split Architecture (`MacBook-Air.local`), Pure-Cloud Broker HTTPS & Mesh Networking** — Separates local development/backtesting from lightweight zero-GUI 24/5 production execution (`Schwab` REST/WS + `Alpaca`) on `zyang@MacBook-Air.local` with automated GitHub Actions deployment and private remote access.
 
 ---
 
 ## `[P2]` Multi-Cycle (`2021–2026`) Swing Validation, `G8` Setup/Formula Ablation & Legacy De-Bloat
 **Target Branch:** `feat/low-freq-swing-p2`
 
-Validates and simplifies `zy-quant`'s swing math across full multi-regime US market cycles (**`2021` Bull, `2022` `-33%` Nasdaq Bear, `2023–2024` Recovery, and `2025–2026` AI Cycle**) on top of `[P1]`'s 4-Phase EOD pipeline and `[P1.5]`'s `Schwab` (`$0`) / `Zinvest` (`$1/order`) execution stack, strictly enforcing `SKILL.md` Gate **`G8` (Anti-Over-Engineering & Multi-Cycle A/B Gate)**.  
+Validates and simplifies `zy-quant`'s swing math across full multi-regime US market cycles (**`2021` Bull, `2022` `-33%` Nasdaq Bear, `2023–2024` Recovery, and `2025–2026` AI Cycle**) on top of `[P1]`'s 4-Phase EOD pipeline and `[P1.5]`'s `Schwab` (`$0`) / `Alpaca Paper` execution stack, strictly enforcing `SKILL.md` Gate **`G8` (Anti-Over-Engineering & Multi-Cycle A/B Gate)**.  
 *(Note: Initial `2.2x 1d ATR` / `9.0%` stop decoupling, `14d` time stop, Nasdaq `BMO`/`AMC` parsing, `+14d` entry buffer, and 3-tier `PRE_EARNINGS_CUSHION` + `GTC` qty sync were already delivered in `[P1]`. While `15:45 ET` EOD-only stop ratcheting outperformed `15m` intraday ratcheting `+22.81% / PF 2.11` vs. `+17.12% / PF 1.69` on the `1.55Y` `2025–2026` window due to intraday wick choking, across the full 6-year `2021–2026` multi-cycle window (`1,483` days including `2022` Bear & `2023` Recovery) `EOD-only` (`+14.53%, PF 1.15, MaxDD 20.27%, 555 RPCs`) and `15m` (`+15.15%..+17.48%, PF 1.15..1.18, MaxDD 20.55%..20.85%, 1,456 RPCs`) are near-equal—confirming Two-Window `EOD-only` via **`G8` Occam's Reliability Tie-Breaker** for `-62%` broker modify RPCs and minimal active wake surface.)*
 
 ### Functions & Tasks
-- [ ] **1. Tier Calibration & Universe Hygiene under `Schwab` (`$0`) & `Zinvest` (`$1/order`) Economics (`config/tiers.yaml`, `config/strategy.yaml`, `config/universe_100.yaml`)**
-  - [ ] Re-scope `tier_1k` explicitly as **`Smoke-Test / Plumbing Tier`**; finalize `tier_3k` (`$3,000` Zinvest manual bridge tier), `tier_10k`, `tier_25k` (`$25,000` Schwab International tier), and `tier_100k` (`4–5` slots, `risk_per_trade_pct: 0.015`, `max_trades_per_week: 5`); disable legacy intraday `friday_min_cushion_r: null` in `swing_1d`.
+- [ ] **1. Tier Calibration & Universe Hygiene under `Schwab` (`$0`) Economics (`config/tiers.yaml`, `config/strategy.yaml`, `config/universe_100.yaml`)**
+  - [ ] Re-scope `tier_1k` explicitly as **`Smoke-Test / Plumbing Tier`**; finalize `tier_3k` (`$3,000` starter swing tier), `tier_10k`, `tier_25k` (`$25,000` Schwab International tier), and `tier_100k` (`4–5` slots, `risk_per_trade_pct: 0.015`, `max_trades_per_week: 5`); disable legacy intraday `friday_min_cushion_r: null` in `swing_1d`.
   - [ ] Replace post-split `< $50` equities (`CMG`, `BSX`) in `config/universe_100.yaml` via objective `rebalance_universe_with_buffer()`.
 - [ ] **2. Survivorship-Free `2021–2026` Data Backfill, PIT Constituents & Historical Earnings (`config/pit_universe_2021_2026.csv`, `data/cache/historical_earnings_2021_2026.json`)**
   - [ ] Cache `2021-01-01 -> 2026-11-30` split-adjusted Alpaca `1d` bars into `data/cache/market_bars.db`.
@@ -31,7 +31,7 @@ Validates and simplifies `zy-quant`'s swing math across full multi-regime US mar
   - [ ] **Challenger vs. Fixed Baseline Gate (`adaptive.py`):** Evaluate candidate `compute_adaptive_vol_thresholds()` (252d rolling 80th/95th vol quantiles) and `compute_daily_efficiency_atr_mult()` (20d daily Kaufman ER Chandelier scaling) strictly as **challenger hypotheses** against fixed `SMA50/SMA200 + Breadth` and fixed `4.0x 1d ATR` Chandelier across `2021–2026`. Adopt **only** if a challenger achieves materially higher multi-cycle risk-adjusted return (`PF` & `MaxDD`); otherwise reject and keep the closed-form fixed baseline.
   - [ ] **Legacy `intraday_15m` De-Bloat Evaluation:** Confirm with operator whether legacy `intraday_15m` (`signals.py`, `daemon.run_cycle`, `BacktestEngine` 15m loop) can be retired after `[P2]` benchmark archival, further shrinking runtime/test surface.
 - [ ] **4. Walk-Forward Validation & Risk X-Ray Diagnostics (`src/zy_quant/backtest/walk_forward.py`)**
-  - [ ] Validate across **2021 Bull**, **2022 Nasdaq `-33%` Bear**, **2023–2024 Recovery**, and **2025–2026 AI Cycle** under `SchwabZeroFeeModel` and `ZinvestUSFeeModel` + `T+1` Cash `settled_cash_usd` rules.
+  - [ ] Validate across **2021 Bull**, **2022 Nasdaq `-33%` Bear**, **2023–2024 Recovery**, and **2025–2026 AI Cycle** under `SchwabZeroFeeModel` + `T+1` Cash `settled_cash_usd` rules.
   - [ ] Output **Top 5 Drawdown Episodes** (`peak_date -> trough_date -> recovery_date`, `depth_pct`, and `max_underwater_trading_days` including unrecovered end-of-window drawdowns) + per-holding volatility contribution, anchoring `QQQ / SPY` returns strictly to the first evaluated session open.
   - [ ] Run **2x Realized Slippage & Fee Stress Replay** across Frozen Train -> Out-of-Sample -> Holdout folds (applying `2x` friction strictly to realized fill deductions while holding ex-ante `edge_to_fee_multiple` constant to isolate pure cost sensitivity).
 
@@ -82,7 +82,7 @@ Decouple portable strategy development & backtesting (Dev Mac, on or off home Wi
   - [ ] Configure SSH public-key auth (`ssh-copy-id zyang@MacBook-Air.local`) for frictionless LAN bootstrap and diagnostics.
 - [ ] **Prod Machine Responsibilities (`zyang@MacBook-Air.local` Zero-GUI Native macOS Runtime)**
   - [ ] Add idempotent `deploy/bootstrap_prod.sh` to provision Python 3.12 `.venv`, directory layout, `config/settings.local.json` (`chmod 600`), and `launchd` pre-market `StartCalendarInterval` on `MacBook-Air.local`.
-  - [ ] Host `zy-quant dashboard` + `TradingDaemon` directly over pure HTTPS (`SchwabGatewayAdapter` + `data/.schwab_tokens.json` with weekly 7-day OAuth renewal alert, or `ManualZinvestAdapter` / `AlpacaPaperExecutionAdapter` during interim bridge) and authoritative SQLite WAL ledgers (`data/zy_quant_sim.db`, `data/zy_quant_real.db`)—**zero `FutuOpenD` or `IB Gateway` desktop app needed**.
+  - [ ] Host `zy-quant dashboard` + `TradingDaemon` directly over pure HTTPS (`SchwabGatewayAdapter` + `data/.schwab_tokens.json` with weekly 7-day OAuth renewal alert, or `AlpacaPaperExecutionAdapter` for cloud `SIMULATE`) and authoritative SQLite WAL ledgers (`data/zy_quant_sim.db`, `data/zy_quant_real.db`)—**zero `FutuOpenD` or `IB Gateway` desktop app needed**.
   - [ ] Configure `pmset repeat wakeorpoweron` and `deploy/start.sh` / `deploy/stop.sh` so Prod sleeps cleanly off-hours and wakes reliably before `09:20 ET`.
 - [ ] **Automated Deployment via GitHub Actions Self-Hosted Runner (`.github/workflows/deploy-prod.yml`)**
   - [ ] Install and register the official GitHub Actions Self-Hosted Runner as a background `launchd` service on `zyang@MacBook-Air.local`.

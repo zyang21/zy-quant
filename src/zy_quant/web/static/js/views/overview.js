@@ -16,7 +16,6 @@ export class OverviewView {
     this.api = api;
     this.onRefresh = onRefresh;
     this._mounted = false;
-    this._lastSheet = null;
   }
 
   mount() {
@@ -134,122 +133,8 @@ export class OverviewView {
           </table>
         </div>
       </section>
-
-      <!-- Next-Open Swing Action Sheet & 1-Click Manual Fill Sync -->
-      <section class="panel" style="margin-bottom:0;">
-        <div class="panel-header">
-          <div>
-            <div class="panel-title">Next-Open Swing Action Sheet &amp; Manual Fill Sync</div>
-            <div class="panel-subtitle">UTC+8 daytime/evening completed-1d tickets &amp; 1-click ledger confirmation (Zinvest / Manual Bridge)</div>
-          </div>
-          <button class="btn btn-accent" id="ovLoadSheetBtn" style="font-size:12px;padding:6px 12px;">Load Action Sheet</button>
-        </div>
-        <div id="ovSheetTickets" style="margin-bottom:12px;font-size:12.5px;color:var(--text-secondary);">
-          Click <strong>Load Action Sheet</strong> to evaluate strictly completed daily bars for next-open BUY / SELL / GTC STOP ratchet tickets.
-        </div>
-        <div class="filter-bar" style="gap:8px;flex-wrap:wrap;">
-          <input type="text" id="mfSymbol" placeholder="Symbol (NVDA)" style="width:110px;" />
-          <select id="mfSide">
-            <option value="BUY">BUY</option>
-            <option value="SELL">SELL</option>
-          </select>
-          <input type="number" step="any" id="mfShares" placeholder="Shares" style="width:95px;" />
-          <input type="number" step="any" id="mfPrice" placeholder="Fill $" style="width:105px;" />
-          <input type="number" step="any" id="mfStop" placeholder="GTC Stop $" style="width:115px;" />
-          <button class="btn btn-accent" id="mfSubmitBtn" style="font-size:12px;">Confirm Manual Fill</button>
-          <span id="mfStatusMsg" class="txt-muted" style="font-size:12px;"></span>
-        </div>
-      </section>
     `;
     this._mounted = true;
-    this._bindActionSheetEvents();
-  }
-
-  _bindActionSheetEvents() {
-    if (!this.api) return;
-    const loadBtn = document.getElementById('ovLoadSheetBtn');
-    const ticketsEl = document.getElementById('ovSheetTickets');
-    const submitBtn = document.getElementById('mfSubmitBtn');
-    const statusEl = document.getElementById('mfStatusMsg');
-
-    loadBtn.addEventListener('click', async () => {
-      loadBtn.disabled = true;
-      loadBtn.textContent = 'Loading...';
-      try {
-        const sheet = await this.api.getActionSheet();
-        this._lastSheet = sheet;
-        const rows = [];
-        (sheet.sell_tickets || []).forEach((t, idx) => {
-          const earnTxt = t.earnings_countdown_td != null ? ` · Earn T-${t.earnings_countdown_td}d` : '';
-          rows.push(`<div style="padding:6px 0;border-bottom:1px solid var(--border-subtle);display:flex;justify-content:space-between;align-items:center;">
-            <span><strong>${esc(t.action)}</strong> ${esc(t.symbol)} x${t.shares_to_sell} @ ~${fmtUsd(t.ref_close_price)} (${t.r_multiple >= 0 ? '+' : ''}${t.r_multiple}R · ${esc(t.reason)}${earnTxt})</span>
-            <button class="preset-btn mf-quick-btn" data-kind="sell" data-idx="${idx}">1-Click Fill</button>
-          </div>`);
-        });
-        (sheet.stop_ratchet_tickets || []).forEach((t) => {
-          rows.push(`<div style="padding:6px 0;border-bottom:1px solid var(--border-subtle);">
-            <strong>MODIFY GTC STOP</strong> ${esc(t.symbol)} x${t.shares}: ${fmtUsd(t.old_stop)} → <strong>${fmtUsd(t.new_stop)}</strong> (${t.r_multiple >= 0 ? '+' : ''}${t.r_multiple}R)
-          </div>`);
-        });
-        (sheet.buy_tickets || []).forEach((t, idx) => {
-          const earnTxt = t.earnings_countdown_td != null ? ` · Earn T-${t.earnings_countdown_td}d` : '';
-          rows.push(`<div style="padding:6px 0;border-bottom:1px solid var(--border-subtle);display:flex;justify-content:space-between;align-items:center;">
-            <span><strong>BUY NEXT OPEN</strong> ${esc(t.symbol)} x${t.shares} ≤ ${fmtUsd(t.max_limit_price)} · GTC Stop ${fmtUsd(t.gtc_stop_price)} (+${t.expectancy_r}R${earnTxt})</span>
-            <button class="preset-btn mf-quick-btn" data-kind="buy" data-idx="${idx}">1-Click Fill</button>
-          </div>`);
-        });
-        ticketsEl.innerHTML = `<div style="margin-bottom:6px;font-family:var(--font-mono);font-size:11.5px;">Session ${esc(sheet.completed_session_date_et)} → Next Open ${esc(sheet.next_open_execution_date_et || '')} · Regime ${esc(sheet.regime)} · ${esc(sheet.generated_at_beijing)}</div>` +
-          (rows.length ? rows.join('') : '<div>No actionable BUY / SELL / RATCHET tickets for next open.</div>');
-
-        ticketsEl.querySelectorAll('.mf-quick-btn').forEach((btn) => {
-          btn.addEventListener('click', async () => {
-            const isBuy = btn.dataset.kind === 'buy';
-            const t = (isBuy ? sheet.buy_tickets : sheet.sell_tickets)[Number(btn.dataset.idx)];
-            if (!t) return;
-            document.getElementById('mfSymbol').value = t.symbol;
-            document.getElementById('mfSide').value = isBuy ? 'BUY' : 'SELL';
-            document.getElementById('mfShares').value = isBuy ? t.shares : t.shares_to_sell;
-            document.getElementById('mfPrice').value = t.ref_close_price;
-            document.getElementById('mfStop').value = isBuy ? t.gtc_stop_price : (t.new_gtc_stop_for_remaining || '');
-            this._pendingTicketMeta = isBuy
-              ? { sector: t.sector, setup: t.setup }
-              : { exit_reason: t.reason, earnings_cushion_date: t.earnings_cushion_date || null };
-            submitBtn.click();
-          });
-        });
-      } catch (err) {
-        ticketsEl.textContent = `Action sheet error: ${err.message}`;
-      } finally {
-        loadBtn.disabled = false;
-        loadBtn.textContent = 'Load Action Sheet';
-      }
-    });
-
-    submitBtn.addEventListener('click', async () => {
-      const symbol = document.getElementById('mfSymbol').value.trim().toUpperCase();
-      const side = document.getElementById('mfSide').value;
-      const shares = Number(document.getElementById('mfShares').value);
-      const fill_price = Number(document.getElementById('mfPrice').value);
-      const stopVal = document.getElementById('mfStop').value.trim();
-      const meta = this._pendingTicketMeta || {};
-      this._pendingTicketMeta = null;
-      if (!symbol || !(shares > 0) || !(fill_price > 0)) {
-        statusEl.textContent = 'Enter valid symbol, shares & price';
-        return;
-      }
-      submitBtn.disabled = true;
-      try {
-        const payload = { symbol, side, shares, fill_price, ...meta };
-        if (stopVal && Number(stopVal) > 0) payload.stop_price = Number(stopVal);
-        const out = await this.api.submitManualFill(payload);
-        statusEl.textContent = `${out.status}: ${out.symbol} Cash=${fmtUsd(out.cash_usd)}`;
-        if (this.onRefresh) await this.onRefresh();
-      } catch (err) {
-        statusEl.textContent = `Error: ${err.message}`;
-      } finally {
-        submitBtn.disabled = false;
-      }
-    });
   }
 
   render(data) {
@@ -386,9 +271,7 @@ export class OverviewView {
     document.getElementById('ovSessionSummary').textContent = ms.message || '';
     document.getElementById('ovLinkedAcct').textContent = isSim
       ? 'Execution Mode: Paper Simulation (Real Brokerage Funds Isolated)'
-      : (conn.broker_provider === 'manual_zinvest'
-          ? `Live Manual Ledger (${conn.broker_label || 'Zinvest'}): ${fmtUsd(p.equity_usd)}`
-          : `Live Brokerage Account NAV: ${fmtUsd(conn.linked_broker_equity_usd)}`);
+      : `Live Brokerage Account NAV: ${fmtUsd(conn.linked_broker_equity_usd)}`;
 
     // Watchlist Table
     const minWatchScore = Number(p.min_watch_score || (isSwingMode ? 67.5 : 62.0));

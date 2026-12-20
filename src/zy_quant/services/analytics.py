@@ -32,7 +32,6 @@ class PortfolioAnalyticsService:
         tier = self.settings.active_tier_profile
         eff_env = (trd_env_override or self.settings.effective_trd_env).strip().upper()
         is_real = eff_env == "REAL"
-        is_manual_broker = self.settings.runtime_cfg.broker_provider == "manual_zinvest"
 
         watchlist_rows = self.store.get_watchlist_scores()
         wl_prices = {w["symbol"]: float(w["price"]) for w in watchlist_rows}
@@ -84,8 +83,7 @@ class PortfolioAnalyticsService:
                     bool(stop_id_str)
                     and (
                         not is_real
-                        or is_manual_broker
-                        or not stop_id_str.startswith(("SIM-", "PAPER-", "MANUAL-"))
+                        or not stop_id_str.startswith(("SIM-", "PAPER-"))
                     )
                 )
             )
@@ -132,7 +130,6 @@ class PortfolioAnalyticsService:
 
         has_live_broker_acct = bool(
             is_real
-            and not is_manual_broker
             and broker_summary is not None
             and "equity_usd" in broker_summary
             and float(broker_summary.get("sync_ok", 1.0)) > 0.0

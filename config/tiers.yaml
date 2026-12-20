@@ -33,7 +33,7 @@ tiers:
     max_position_pct: 0.36             # Up to ~$1,080 per slot across 3 uncorrelated positions
     max_single_equity_pct: 0.36        # Aligned with max_position_pct to prevent silent 25% clamping on $3k
     max_sector_etf_pct: 0.36
-    min_order_notional_usd: 450.0      # Sizes 1-2 whole shares cleanly while keeping $1 Zinvest fee <= 22 bps
+    min_order_notional_usd: 450.0      # Sizes 1-2 whole shares cleanly across $150-$450 leaders
     allow_fractional_shares: false     # Whole-share default guarantees 100% server-side GTC STOP coverage
     risk_per_trade_pct: 0.015          # Max 1.5% ($45) equity risk per swing trade
     max_daily_loss_pct: 0.025          # -2.5% ($75) daily hard circuit breaker

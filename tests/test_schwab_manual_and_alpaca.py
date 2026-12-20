@@ -15,15 +15,10 @@ from fastapi.testclient import TestClient
 from zy_quant.backtest.engine import BacktestEngine
 from zy_quant.cli import QuantCLI
 from zy_quant.config import AlpacaDataConfig, AlpacaTradingConfig, AppSettings, SchwabConnectionConfig
-from zy_quant.fees import SchwabZeroFeeModel, ZinvestUSFeeModel, build_fee_model_for_provider
+from zy_quant.fees import SchwabZeroFeeModel, build_fee_model_for_provider
 from zy_quant.gateway.alpaca_paper_adapter import AlpacaPaperExecutionAdapter
 from zy_quant.gateway.base import MarketDataAdapter
-from zy_quant.gateway.factory import create_broker_gateway
-from zy_quant.gateway.manual_adapter import (
-    ManualZinvestAdapter,
-    build_next_open_action_sheet,
-    record_manual_execution_fill,
-)
+from zy_quant.gateway.factory import PaperLocalExecutionAdapter, create_broker_gateway
 from zy_quant.gateway.schwab_adapter import SchwabGatewayAdapter
 from zy_quant.intel.market_hours import ET_TZ, add_trading_days
 from zy_quant.models import (
@@ -101,7 +96,7 @@ def _make_uptrend_universe_1d(end_session_d: datetime, num_days: int = 270) -> D
     return out
 
 
-def test_schwab_and_zinvest_fee_models_and_security_environment_guards(
+def test_schwab_fee_model_and_security_environment_guards(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     schwab_fm = SchwabZeroFeeModel(default_slippage_bps=0.0)
@@ -116,16 +111,11 @@ def test_schwab_and_zinvest_fee_models_and_security_environment_guards(
     huge_sell = schwab_fm.estimate_leg(100_000, 10.0, OrderSide.SELL)
     assert round(huge_sell.settlement_fee_usd, 2) == 8.30
 
-    zinvest_fm = ZinvestUSFeeModel(default_slippage_bps=0.0)
-    z_buy = zinvest_fm.estimate_leg(10, 100.0, OrderSide.BUY)
-    z_sell = zinvest_fm.estimate_leg(10, 100.0, OrderSide.SELL)
-    assert z_buy.platform_fee_usd == 1.00
-    assert round(z_buy.hard_fee_usd, 4) == 1.03  # $1.00 platform + $0.03 settlement
-    assert z_sell.hard_fee_usd > z_buy.hard_fee_usd  # Includes SELL SEC + TAF
-
     assert isinstance(build_fee_model_for_provider("schwab"), SchwabZeroFeeModel)
     assert isinstance(build_fee_model_for_provider("alpaca_paper"), SchwabZeroFeeModel)
-    assert isinstance(build_fee_model_for_provider("manual_zinvest"), ZinvestUSFeeModel)
+    assert isinstance(build_fee_model_for_provider("paper_local"), SchwabZeroFeeModel)
+    with pytest.raises(ValueError, match="Unsupported broker_provider"):
+        build_fee_model_for_provider("manual_zinvest")
 
     # Verify tier_3k and tier_25k calibration
     root_settings = AppSettings.load()
@@ -404,85 +394,38 @@ def test_alpaca_paper_patch_replacement_id_replaced_ignore_and_held_for_orders_s
     assert ad.cancel_order("AP-STOP-2") is True
 
 
-def test_manual_zinvest_action_sheet_causality_poison_bar_and_manual_fill_reconciliation(
+def test_paper_local_gateway_and_dashboard_connection_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import sys
+
     root_settings = AppSettings.load()
     cfg_dir = tmp_path / "config"
     shutil.copytree(root_settings.root_dir / "config", cfg_dir)
     (cfg_dir / "settings.local.json").write_text(
-        json.dumps({"trd_env": "SIMULATE", "broker_provider": "manual_zinvest", "account_tier": "tier_3k"}),
+        json.dumps({"trd_env": "SIMULATE", "broker_provider": "paper_local", "account_tier": "tier_3k"}),
         encoding="utf-8",
     )
     settings = AppSettings.load(tmp_path)
     gw = create_broker_gateway(settings)
-    assert isinstance(gw, ManualZinvestAdapter)
+    assert isinstance(gw, PaperLocalExecutionAdapter)
+    assert gw.is_connected() is True
+    assert gw.has_target_account() is False
+    assert gw.place_or_update_protective_stop("NVDA", 5.0, 140.0) == "SIM-GTC-STOP-NVDA-5"
+    assert gw.place_or_update_protective_stop("NVDA", 0.5, 140.0) == "SIM-CLIENT-FRAC-STOP-NVDA"
 
-    # Mandatory G1 Poison-Bar Test on `build_next_open_action_sheet()` during US RTH (`14:00 ET`):
-    # Mutating today's (`2026-12-18`) 16:00 ET daily close to $0.01 MUST produce 100% identical tickets!
     session_rth_utc = datetime(2026, 12, 18, 14, 0, tzinfo=ET_TZ).astimezone(timezone.utc)
     clean_bars = _make_uptrend_universe_1d(session_rth_utc)
-    poison_bars = {
-        s: [
-            Bar(b.symbol, b.timestamp, 0.01, 0.02, 0.01, 0.01, 100.0) if idx == len(blist) - 1 else b
-            for idx, b in enumerate(blist)
-        ]
-        for s, blist in clean_bars.items()
-    }
-
-    d_clean = TradingDaemon(settings, store=StateStore(tmp_path / "clean.db"), market_data=_StaticDailyAdapter(clean_bars))
-    d_poison = TradingDaemon(settings, store=StateStore(tmp_path / "poison.db"), market_data=_StaticDailyAdapter(poison_bars))
-    # Seed an open profitable MSFT position opened prior to 2026-12-17 so RTH poison-bar check is non-vacuous!
-    prior_ent = datetime(2026, 12, 10, 15, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
-    for st_db in (d_clean.store, d_poison.store):
-        st_db.upsert_position(
-            OpenPosition("MSFT", "Technology", 2.0, 2.0, 460.0, prior_ent, 445.0, 445.0, 462.0, 15.0, stop_order_type="GTC_STOP", broker_stop_order_id="MANUAL-GTC-STOP-MSFT-2")
-        )
-    sheet_clean = build_next_open_action_sheet(d_clean, now_utc=session_rth_utc)
-    sheet_poison = build_next_open_action_sheet(d_poison, now_utc=session_rth_utc)
-    assert sheet_clean["completed_session_date_et"] == "2026-12-17"
-    assert len(sheet_clean["stop_ratchet_tickets"]) >= 1  # Non-vacuous RTH position evaluation!
-    assert "r_multiple" in sheet_clean["stop_ratchet_tickets"][0]
-    assert sheet_clean["regime"] == sheet_poison["regime"]
-    assert sheet_clean["stop_ratchet_tickets"] == sheet_poison["stop_ratchet_tickets"]
-    assert sheet_clean["buy_tickets"] == sheet_poison["buy_tickets"]
-
-    # Post-close (`16:10 ET` = Beijing morning): today's completed 1d bar (`2026-12-18`) IS admitted!
-    d_fresh = TradingDaemon(settings, store=StateStore(tmp_path / "manual_ledger.db"), market_data=_StaticDailyAdapter(clean_bars))
-    post_close_utc = datetime(2026, 12, 18, 16, 10, tzinfo=ET_TZ).astimezone(timezone.utc)
-    sheet_post = build_next_open_action_sheet(d_fresh, now_utc=post_close_utc, notify=True)
-    assert sheet_post["completed_session_date_et"] == "2026-12-18"
-    assert len(sheet_post["buy_tickets"]) >= 1
-    assert "r_multiple" in sheet_post["buy_tickets"][0] and "earnings_countdown_td" in sheet_post["buy_tickets"][0]
-
-    # Manual Zinvest BUY -> partial SELL -> full SELL stateful ledger identity ($0.0000 drift!)
-    b_res = record_manual_execution_fill(
-        d_fresh, "NVDA", OrderSide.BUY, shares=6.0, fill_price=150.0, stop_price=141.0, now_utc=post_close_utc
-    )
-    assert b_res["status"] == "RECORDED_BUY" and b_res["fee_usd"] == 1.018
-    s1_res = record_manual_execution_fill(
-        d_fresh, "NVDA", OrderSide.SELL, shares=3.0, fill_price=165.0, stop_price=151.0, exit_reason="SCALE_OUT", now_utc=post_close_utc + timedelta(days=3)
-    )
-    assert s1_res["remaining_shares"] == 3.0
-    s2_res = record_manual_execution_fill(
-        d_fresh, "NVDA", OrderSide.SELL, shares=3.0, fill_price=172.0, exit_reason="CHANDELIER_TRAIL", now_utc=post_close_utc + timedelta(days=5)
-    )
-    assert s2_res["remaining_shares"] == 0.0
-    ledger = d_fresh.store.reconcile_stateful_ledger("tier_3k", 3000.0)
-    assert ledger["ok"] is True and abs(ledger["drift_usd"]) < 1e-3
-
-    # Web API sanity check (`/api/dashboard` & `/api/manual-fill` with execution-only Schwab/Manual gateway)
-    import sys
-
     web_ctx = ControlCenterApplication(settings)
     web_ctx.daemon.market_data = _StaticDailyAdapter(clean_bars)
     monkeypatch.setattr(sys.modules["zy_quant.web.app"], "ctx", web_ctx)
     client = TestClient(app)
     dash = client.get("/api/dashboard")
     assert dash.status_code == 200
-    assert dash.json()["connection"]["broker_provider"] == "manual_zinvest"
-    mf_resp = client.post("/api/manual-fill", json={"symbol": "MSFT", "side": "BUY", "shares": 2, "fill_price": 400.0, "stop_price": 376.0})
-    assert mf_resp.status_code == 200 and mf_resp.json()["shares"] == 2.0
+    assert dash.json()["connection"]["broker_provider"] == "paper_local"
+    assert client.get("/api/action-sheet").status_code == 404
+    assert client.post("/api/manual-fill", json={}).status_code == 404
+    assert not (root_settings.root_dir / "src" / "zy_quant" / "gateway" / "manual_adapter.py").exists()
 
 
 def test_cash_t1_gfv_vs_settled_t0_stop_freedom_and_margin_pdt_guard(tmp_path: Path) -> None:
@@ -718,87 +661,27 @@ def test_review_round1_all_findings_regression_suite(tmp_path: Path) -> None:
     )
     assert snap_real["portfolio"]["equity_usd"] == 28450.0
 
-    # #7: Empty QQQ bars during intraday RTH (`14:00 ET`) falls back to `T-1` (`2026-12-17`), never leaking `2026-12-18`!
-    no_qqq_bars = {"NVDA": _make_uptrend_universe_1d(rth_now)["NVDA"]}
-    d_no_q = TradingDaemon(root_settings, store=StateStore(tmp_path / "no_q.db"), market_data=_StaticDailyAdapter(no_qqq_bars))
-    sh_no_q = build_next_open_action_sheet(d_no_q, now_utc=rth_now)
-    assert sh_no_q["completed_session_date_et"] == "2026-12-17"
 
-
-def test_review_round2_manual_isolation_pending_new_patch_and_scale_out_state(tmp_path: Path) -> None:
+def test_review_round2_pending_new_patch_and_readonly_scan(tmp_path: Path) -> None:
     """
-    Regression suite locking Review Agent Round 2 Findings (#1..#5):
-      - #1: `ManualZinvestAdapter` (`is_manual_execution_only=True`) NEVER auto-settles phantom `PAPER-LOCAL`
-            buys/sells during US RTH `step_scheduled()` or `run_phase()`, while `PaperLocalExecutionAdapter` DOES!
-      - #2: `AlpacaPaperExecutionAdapter` `PATCH` returning `"pending_new"` (or `"filled"` triggering callback)
-            preserves `new_oid` and never orphans the live replacement stop.
-      - #3: `record_manual_execution_fill` auto-resolves GICS sector from `universe_100.yaml` (`XOM -> Energy`),
-            persists `scaled_out` / `earnings_cushion_applied_date` on partial SELL (no duplicate pre-earnings ticket),
-            and preserves `$0.0000` ledger identity on add-on BUY after partial scale-out!
-      - #4: Empty QQQ bars on Saturday/Sunday (`18:00 ET`) resolves `completed_as_of` to Friday (`T-1`), not Saturday!
+    Regression suite locking Review Agent Round 2 Findings:
+      - `AlpacaPaperExecutionAdapter` `PATCH` returning `"pending_new"` (or `"filled"` triggering callback)
+        preserves `new_oid` and never orphans the live replacement stop.
+      - `run_readonly_scan` evaluates universe and regime without mutating open positions.
     """
-    from zy_quant.models import EarningsEvent, PipelinePhase
-
     root_settings = AppSettings.load()
-    cfg_dir = tmp_path / "config"
-    shutil.copytree(root_settings.root_dir / "config", cfg_dir)
-    (cfg_dir / "settings.local.json").write_text(
-        json.dumps({"trd_env": "REAL", "broker_provider": "manual_zinvest", "account_tier": "tier_3k"}),
-        encoding="utf-8",
-    )
-    man_real_settings = AppSettings.load(tmp_path)
-
     eod_rth_utc = datetime(2026, 12, 18, 15, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
     bars_map = _make_uptrend_universe_1d(eod_rth_utc)
-    d_man = TradingDaemon(
-        man_real_settings,
-        store=StateStore(tmp_path / "man_real.db"),
+    d_ro = TradingDaemon(
+        root_settings,
+        store=StateStore(tmp_path / "ro_scan.db"),
         market_data=_StaticDailyAdapter(bars_map),
     )
+    ro_out = d_ro.swing_pipeline.run_readonly_scan(now_utc=eod_rth_utc)
+    assert ro_out.get("readonly_scan") is True
+    assert list(d_ro.store.get_positions().keys()) == []
 
-    # #3a: Manual BUY on XOM without explicit sector auto-resolves `"Energy"` from `universe_100.yaml`!
-    fill_xom = record_manual_execution_fill(
-        d_man, "XOM", OrderSide.BUY, shares=8.0, fill_price=110.0, stop_price=103.0, now_utc=eod_rth_utc - timedelta(days=3)
-    )
-    assert fill_xom["status"] == "RECORDED_BUY"
-    assert d_man.store.get_positions()["XOM"].sector == "Energy"
-
-    # #1: Running `step_scheduled()` AND `run_phase(EOD_DECISION_WINDOW)` during live US RTH in `manual_zinvest` mode
-    #     executes `run_readonly_scan()` ONLY — zero phantom `PAPER-LOCAL` buys or sells touch `man_real.db`!
-    sched_out = d_man.step_scheduled(now_override=eod_rth_utc)
-    phase_out = d_man.swing_pipeline.run_phase(PipelinePhase.EOD_DECISION_WINDOW, now_utc=eod_rth_utc)
-    assert sched_out.get("readonly_scan") is True and phase_out.get("readonly_scan") is True
-    assert list(d_man.store.get_positions().keys()) == ["XOM"]
-    assert d_man.store.get_positions()["XOM"].shares == 8.0
-
-    # #3b & #3c: Partial `PRE_EARNINGS_CUSHION` manual SELL sets `scaled_out` + `earnings_cushion_applied_date`,
-    #            and subsequent add-on manual BUY preserves `$0.0000` `reconcile_stateful_ledger` identity!
-    d_man.earnings_feed.get_upcoming_events = lambda **kw: {"XOM": EarningsEvent("XOM", datetime(2026, 12, 21).date(), "BMO")}  # type: ignore[method-assign]
-    record_manual_execution_fill(
-        d_man,
-        "XOM",
-        OrderSide.SELL,
-        shares=4.0,
-        fill_price=122.0,
-        stop_price=111.0,
-        exit_reason="PRE_EARNINGS_CUSHION",
-        now_utc=eod_rth_utc,
-    )
-    xom_after_scale = d_man.store.get_positions()["XOM"]
-    assert xom_after_scale.scaled_out is True and xom_after_scale.earnings_cushion_applied_date == "2026-12-21"
-
-    # Add-on BUY of 2.0 sh @ $124.0 after partial scale-out -> then full SELL of all 6.0 sh:
-    record_manual_execution_fill(
-        d_man, "XOM", OrderSide.BUY, shares=2.0, fill_price=124.0, stop_price=114.0, now_utc=eod_rth_utc + timedelta(days=4)
-    )
-    assert d_man.store.get_positions()["XOM"].broker_stop_order_id == "MANUAL-GTC-STOP-XOM-6"
-    assert d_man.store.reconcile_stateful_ledger("tier_3k", 3000.0)["ok"] is True
-    record_manual_execution_fill(
-        d_man, "XOM", OrderSide.SELL, shares=6.0, fill_price=128.0, now_utc=eod_rth_utc + timedelta(days=6)
-    )
-    assert abs(d_man.store.reconcile_stateful_ledger("tier_3k", 3000.0)["drift_usd"]) < 1e-3
-
-    # #2: AlpacaPaper PATCH staying in `"pending_new"` returns `new_oid` without orphaning!
+    # AlpacaPaper PATCH staying in `"pending_new"` returns `new_oid` without orphaning!
     def ap_pending_mock(req: httpx.Request) -> httpx.Response:
         if req.url.path == "/v2/positions":
             return httpx.Response(200, json=[{"symbol": "NVDA", "qty": "5", "side": "long", "avg_entry_price": "150.0", "current_price": "165.0"}])
@@ -818,23 +701,16 @@ def test_review_round2_manual_isolation_pending_new_patch_and_scale_out_state(tm
     assert ap_pend.place_or_update_protective_stop("NVDA", 5.0, 152.0, existing_order_id="OLD-1") == "NEW-PENDING-2"
     assert ap_pend.last_stop_sync_ok is True
 
-    # #4: Empty QQQ bars on Saturday (`2026-12-19 18:00 ET`) resolves `completed_as_of` to Friday `2026-12-18`!
-    sat_utc = datetime(2026, 12, 19, 18, 0, tzinfo=ET_TZ).astimezone(timezone.utc)
-    d_sat = TradingDaemon(root_settings, store=StateStore(tmp_path / "sat.db"), market_data=_StaticDailyAdapter({"NVDA": bars_map["NVDA"]}))
-    sh_sat = build_next_open_action_sheet(d_sat, now_utc=sat_utc)
-    assert sh_sat["completed_session_date_et"] == "2026-12-18"
 
-
-def test_review_round3_stop_crash_filter_patch_fill_race_readonly_sheet_and_settled_sizing(
+def test_review_round3_stop_crash_filter_patch_fill_race_and_settled_sizing(
     tmp_path: Path,
 ) -> None:
     """
-    Regression suite locking Review Agent Round 3 Findings (#1..#4):
+    Regression suite locking Review Agent Round 3 & Round 4 Findings:
       - #1: Cancelled/historical `STOP` orders NEVER match `PENDING` `LIMIT` `EXIT-...` orders in `find_order_for_broker_update`!
       - #2: AlpacaPaper `PATCH` replacement stop filling immediately inside `_wait_order_ready` settles via `_place_stop_order`
             and returns `None` so `submit_broker_exit_order` aborts duplicate `LIMIT SELL`!
-      - #3: Rapidly confirming >= 3 manual fills within 60s and calling `build_next_open_action_sheet()` NEVER latches `Auto-HALT`!
-      - #4: `CASH` account mode sizes shares strictly within `settled_cash` (`$600` settled + `$600` unsettled -> sizes <= `$600` lot!).
+      - #3: `CASH` account mode tracks NYSE `T+1` `settled_cash` across weekends (`$600` settled + `$600` unsettled).
     """
     settings = AppSettings.load()
 
@@ -912,30 +788,12 @@ def test_review_round3_stop_crash_filter_patch_fill_race_readonly_sheet_and_sett
     assert st_race.get_positions()["NVDA"].shares == 5.0  # Immediate 5-share stop fill WAS settled!
     assert len(st_race.query_closed_trades(symbol="NVDA")) == 1
 
-    # #3 & #4: 3 rapid manual fills in <60s + `build_next_open_action_sheet()` MUST NOT trigger Auto-HALT,
-    #          and $600 settled cash + $600 unsettled sale sizes a valid <= $600 GFV-safe BUY ticket!
-    st_burst = StateStore(tmp_path / "burst_sheet.db")
-    post_fri = datetime(2026, 12, 18, 16, 15, tzinfo=ET_TZ).astimezone(timezone.utc)
-    d_burst = TradingDaemon(settings, store=st_burst, market_data=_StaticDailyAdapter(_make_uptrend_universe_1d(post_fri)))
-    for sym_b, px_b in [("AAPL", 220.0), ("AMD", 130.0), ("XOM", 110.0)]:
-        record_manual_execution_fill(d_burst, sym_b, OrderSide.BUY, 1.0, px_b, stop_price=px_b * 0.94, now_utc=post_fri)
-    assert d_burst.store.get_halt_state()["halted"] is False
-    sh_burst = build_next_open_action_sheet(d_burst, now_utc=post_fri)
-    assert d_burst.store.get_halt_state()["halted"] is False  # Pure read-only GET!
-    assert sh_burst["regime"] in ("GREEN", "YELLOW", "RED")
-
     # Settled cash sizing check (`$600` settled + `$600` unsettled on `hybrid_1545` EOD / `pipeline`):
     st_sz = StateStore(tmp_path / "settled_sz.db")
     st_sz.adjust_virtual_cash("tier_3k", -2400.0, 3000.0, trade_date_et_iso="2026-12-17")  # $600 settled left
     st_sz.adjust_virtual_cash("tier_3k", +600.0, 3000.0, trade_date_et_iso="2026-12-18")   # +$600 unsettled today -> $1,200 total, $600 settled!
     assert st_sz.get_settled_virtual_cash("tier_3k", 3000.0, "2026-12-18") == 600.0
-    # On Saturday `2026-12-19` (evaluating for Monday `2026-12-21` open, settle_date == `2026-12-21`), add a Monday unsettled sale:
-    st_sz.adjust_virtual_cash("tier_3k", +500.0, 3000.0, trade_date_et_iso="2026-12-21")   # Settles Tuesday `2026-12-22`!
-    d_sz = TradingDaemon(settings, store=st_sz, market_data=_StaticDailyAdapter(_make_uptrend_universe_1d(post_fri)))
-    sh_sz = build_next_open_action_sheet(d_sz, now_utc=post_fri)
-    # On Monday `2026-12-21`, settled cash = $1,200 (not $1,700); any BUY ticket notional is bounded cleanly!
-    for bt in sh_sz["buy_tickets"]:
-        assert bt["notional_usd"] <= 1200.0
+    assert st_sz.get_settled_virtual_cash("tier_3k", 3000.0, "2026-12-21") == 1200.0
 
     # Round 4 locks: Schwab HTTP error log redacts `account_hash` & T+0 partial scale-out + T+2 runner counts toward PDT!
     def sch_500_mock(req: httpx.Request) -> httpx.Response:

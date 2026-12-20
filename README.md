@@ -13,7 +13,7 @@ Resilient US Equities Daily Swing Quantitative Trading System built for **Charle
 
 | Tier | Capital | Max Slots | Target Broker / Style | Protective Exit Mode |
 | :--- | :--- | :--- | :--- | :--- |
-| `tier_3k` | `$3,000` | `3` (`<= 36%/slot`) | Starter Cash Swing / Manual Zinvest Bridge | Whole-Share Server `GTC STOP` + Chandelier |
+| `tier_3k` | `$3,000` | `3` (`<= 36%/slot`) | Starter Cash Swing (`$0` Schwab / Alpaca Paper) | Whole-Share Server `GTC STOP` + Chandelier |
 | `tier_10k` | `$10,000` | `3` | Multi-Slot Swing + `50%` Scale-Out | `50%` Scale-Out + `50%` Chandelier |
 | `tier_25k` | `$25,000` | `4` (`<= 25%/slot`) | Charles Schwab International Standard (`$0` comm) | Server `GTC STOP` + `BMO`/`AMC` House Money |
 | `tier_100k` | `$100,000` | `6` (`<= 40%/sector`) | Institutional Multi-Position Swing | Server `GTC STOP` + Progressive Chandelier |
@@ -33,10 +33,6 @@ Non-secret runtime settings live in tracked `config/settings.json`. Credentials 
 
 # Inspect live market regime, portfolio NAV, watchlist & open positions
 .venv/bin/zy-quant status
-
-# Generate UTC+8-friendly completed-1d -> T+1 Open manual action sheet & record manual fills
-.venv/bin/zy-quant action-sheet
-.venv/bin/zy-quant manual-fill --symbol NVDA --side BUY --shares 5 --price 168.50 --stop 157.20
 
 # Run Dual-Clock (`1d` / `hybrid_1545`) fee-accurate backtest
 .venv/bin/zy-quant backtest --tier tier_25k --days 365
