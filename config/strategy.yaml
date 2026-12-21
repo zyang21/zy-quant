@@ -21,7 +21,9 @@ cash_sweep:
   min_sweep_cash_usd: 500.0             # Minimum idle cash required to sweep into whole shares of SGOV
   reserve_buffer_pct: 0.02              # Keep 2% of account equity in raw cash buffer for fees/slippage
   require_settled_or_margin: true       # Require >= T+1 held SGOV and MARGIN (>= $2,000) for T+0 pre-buy liquidation
-  fallback_annual_yield_pct: 0.042      # Fallback annualized T-Bill rate when SGOV bars are absent
+  fallback_annual_yield_pct: 0.036      # Conservative post-tax annualized T-Bill rate (~4.0% gross * 0.90)
+  after_tax_yield_haircut: 0.90         # 10% NRA W-8BEN treaty dividend withholding haircut
+  spread_per_share_usd: 0.01            # Real $0.01/share round-trip bid-ask spread ($0.005/leg)
   default_share_price_usd: 100.30       # Reference SGOV share price when market quote is offline
 
 # Step 1: Graduated Market Regime Traffic Light (SPY / QQQ + Realized Vol)

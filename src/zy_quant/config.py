@@ -302,7 +302,9 @@ class CashSweepConfig(BaseModel):
     min_sweep_cash_usd: float = 500.0
     reserve_buffer_pct: float = 0.02
     require_settled_or_margin: bool = True
-    fallback_annual_yield_pct: float = 0.042
+    fallback_annual_yield_pct: float = 0.036
+    after_tax_yield_haircut: float = 0.90
+    spread_per_share_usd: float = 0.01
     default_share_price_usd: float = 100.30
 
 

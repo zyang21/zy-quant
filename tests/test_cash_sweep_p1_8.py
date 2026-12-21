@@ -171,6 +171,9 @@ def test_r1_and_r2_cash_sweep_config_and_slot_heat_gtc_isolation(tmp_path: Path)
     assert cs_cfg.min_sweep_cash_usd == 500.0
     assert cs_cfg.reserve_buffer_pct == 0.02
     assert cs_cfg.require_settled_or_margin is True
+    assert cs_cfg.fallback_annual_yield_pct == 0.036
+    assert cs_cfg.after_tax_yield_haircut == 0.90
+    assert cs_cfg.spread_per_share_usd == 0.01
 
     # Override via strategy.yaml copy in tmp_path
     cfg_dir = tmp_path / "config"

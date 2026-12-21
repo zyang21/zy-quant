@@ -973,14 +973,25 @@ class BacktestEngine:
             acct_mode = self.settings.effective_account_mode
 
             # Accrue causal overnight Treasury cash-sweep yield on `swept_shares` held from prior trading day
+            # (applying `after_tax_yield_haircut` for 10% NRA W-8BEN dividend withholding realism)
             cur_bar_sw_px = _causal_sweep_price_for_day(cur_d, dec_utc)
             if cur_bar_sw_px is not None:
                 swept_px = cur_bar_sw_px
+            tax_haircut = max(0.0, min(1.0, float(sweep_cfg.after_tax_yield_haircut or 0.90)))
+            half_spread_per_sh = 0.5 * max(0.0, float(sweep_cfg.spread_per_share_usd or 0.01))
             if sweep_cfg.enabled and swept_shares > 0 and swept_last_buy_d is not None and swept_last_buy_d < cur_d:
                 if cur_bar_sw_px is not None and prev_sweep_px is not None and prev_sweep_px > 0:
-                    daily_sw_ret = (cur_bar_sw_px - prev_sweep_px) / prev_sweep_px
+                    raw_sw_ret = (cur_bar_sw_px - prev_sweep_px) / prev_sweep_px
+                    daily_sw_ret = raw_sw_ret * tax_haircut if raw_sw_ret > 0 else raw_sw_ret
                 else:
-                    daily_sw_ret = _historical_tbill_annual_rate(cur_d, sweep_cfg.fallback_annual_yield_pct) / 252.0
+                    # `fallback_annual_yield_pct` is already post-tax; historical pre-2025 gross rates apply `tax_haircut`
+                    gross_or_net_rate = _historical_tbill_annual_rate(cur_d, sweep_cfg.fallback_annual_yield_pct)
+                    eff_annual_rate = (
+                        gross_or_net_rate * tax_haircut
+                        if cur_d.year <= 2024
+                        else gross_or_net_rate
+                    )
+                    daily_sw_ret = eff_annual_rate / 252.0
                 day_carry = round(swept_shares * swept_px * daily_sw_ret, 6)
                 cash += day_carry
                 gross_pnl_total += day_carry
@@ -1006,9 +1017,13 @@ class BacktestEngine:
                     uninvested_cash = max(0.0, cash - swept_shares * swept_px)
                     if cost > uninvested_cash + 1e-6 and swept_shares > 0 and (swept_last_buy_d is None or swept_last_buy_d < cur_d):
                         sh_liq = min(swept_shares, max(1, int(math.ceil((cost - uninvested_cash) / max(0.01, swept_px)))))
-                        sw_sell_fee = self.fee_model.estimate_leg(float(sh_liq), swept_px, OrderSide.SELL, slippage_bps=0.0).hard_fee_usd
+                        sw_sell_fee = (
+                            self.fee_model.estimate_leg(float(sh_liq), swept_px, OrderSide.SELL, slippage_bps=0.0).hard_fee_usd
+                            + round(sh_liq * half_spread_per_sh, 4)
+                        )
                         cash -= sw_sell_fee
                         total_fees += sw_sell_fee
+                        sweep_carry_total -= sw_sell_fee
                         swept_shares -= sh_liq
                         swept_sold_today = True
                     if cost > cash:
@@ -1326,9 +1341,13 @@ class BacktestEngine:
                             if not can_liq_sweep_today:
                                 continue
                             sh_liq = min(swept_shares, max(1, int(math.ceil((cost - uninvested_now) / max(0.01, swept_px)))))
-                            sw_sell_fee = self.fee_model.estimate_leg(float(sh_liq), swept_px, OrderSide.SELL, slippage_bps=0.0).hard_fee_usd
+                            sw_sell_fee = (
+                                self.fee_model.estimate_leg(float(sh_liq), swept_px, OrderSide.SELL, slippage_bps=0.0).hard_fee_usd
+                                + round(sh_liq * half_spread_per_sh, 4)
+                            )
                             cash -= sw_sell_fee
                             total_fees += sw_sell_fee
+                            sweep_carry_total -= sw_sell_fee
                             swept_shares -= sh_liq
                             swept_sold_today = True
                         if cost > cash:
@@ -1368,8 +1387,12 @@ class BacktestEngine:
                         max(0.0, uninvested_eod - unsettled_eod - reserve_eod),
                     )
                 if sweepable_eod >= sweep_cfg.min_sweep_cash_usd:
-                    add_sw_sh = int(math.floor(sweepable_eod / max(0.01, swept_px)))
+                    add_sw_sh = int(math.floor(sweepable_eod / max(0.01, swept_px + half_spread_per_sh)))
                     if add_sw_sh >= 1:
+                        sw_buy_spread_cost = round(add_sw_sh * half_spread_per_sh, 4)
+                        cash -= sw_buy_spread_cost
+                        total_fees += sw_buy_spread_cost
+                        sweep_carry_total -= sw_buy_spread_cost
                         swept_shares += add_sw_sh
                         swept_last_buy_d = cur_d
 
