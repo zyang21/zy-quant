@@ -9,7 +9,7 @@ Active engineering backlog for `zy-quant`. Completed milestones (`[P0]`, `[P1]` 
 - **`[P1.8]` `SGOV` / `BIL` Idle Cash Treasury Sweep for `Schwab` Margin (Next Up)** — Replaces Schwab's near-zero (`~0.05%`) cash sweep with automated `SGOV` (`0–3 Month US Treasury ETF`, `~3.9%–4.5%` yield, `$0` commission, `$0.01` spread) cash parking during `RED` defensive regimes and unallocated cash slots, with `T+0` pre-entry liquidation on the operator's verified `MARGIN` account (zero `GFV` and zero `PDT` hit when held `>= T+1`), directly feeding realistic risk-free carry into `[P2]`'s `2021–2026` multi-cycle validation.
 - **`[P2]` Multi-Cycle (`2021–2026`) Swing Validation, Setup Ablation & Legacy De-Bloat** — Enforces `G8` anti-over-engineering across `2021` Bull, `2022` Bear, and `2023–2026` cycles: ablates entry setups & challenger adaptive indicators against fixed baselines (keeping only net-positive math), calibrates `tier_3k` / `tier_10k` / `tier_25k` / `tier_100k` under `Schwab` (`$0`) friction + `SGOV` carry, and removes `~1,500+` lines of superseded `intraday_15m` / Futu-era code paths.
 - **`[P3]` Cross-Project SQLite Intel Contract** — Read-only schema consumption for the standalone Pre/Post-Market LLM Intel Agent project.
-- **`[P5]` Dev / Prod Split Architecture (`MacBook-Air.local`), Pure-Cloud Broker HTTPS & Mesh Networking** — Separates local development/backtesting from lightweight zero-GUI 24/5 production execution (`Schwab` REST/WS + `Alpaca`) on `zyang@MacBook-Air.local` with automated GitHub Actions deployment and private remote access.
+- **`[P5]` Zero-Remote-Desktop Dev / Prod Split (`MacBook-Air.local`), Web OAuth Renewal & Tailscale Mesh** — Separates local development/backtesting from lightweight zero-GUI 24/5 production execution (`Schwab` REST/WS + `Alpaca`) on `zyang@MacBook-Air.local` using Tailscale private mesh networking, built-in 15-second Web Dashboard Schwab OAuth renewal, and one-command `deploy/upgrade_prod.sh` release (zero remote-desktop or CI runner daemons).
 
 ---
 
@@ -91,26 +91,25 @@ Validates and simplifies `zy-quant`'s swing math across full multi-regime US mar
 
 ---
 
-## `[P5]` Dev / Prod Split Architecture (`MacBook-Air.local`), Pure-Cloud Broker HTTPS & Mesh Networking
+## `[P5]` Zero-Remote-Desktop Dev / Prod Split (`MacBook-Air.local`), Web OAuth Renewal & Tailscale Mesh
 **Target Branch:** `feat/prod-deploy-pipeline`
 
-Decouple portable strategy development & backtesting (Dev Mac, on or off home Wi-Fi) from dedicated live/paper execution, SQLite state persistence, and Web Dashboard hosting on the personal MacBook (`zyang@MacBook-Air.local`).
+Decouple portable strategy development & backtesting (Dev Mac, on or off home Wi-Fi) from dedicated live/paper execution, SQLite state persistence, and Web Dashboard hosting on `zyang@MacBook-Air.local`. Enforces `G8` Occam's Razor: **zero remote-desktop software (`CrossDesk` / `RustDesk` / VNC) and zero persistent CI runner daemons**—all three operational workflows (weekly 15-second Schwab OAuth renewal, on-demand release deployment, and real-time Dashboard inspection) run natively over Tailscale HTTP/SSH.
 
 ### Functions & Tasks
-- [ ] **Dev Machine Responsibilities (Code, Unit Tests & Anywhere Backtesting)**
-  - [ ] Keep background `launchd` service stopped on Dev Mac (`./deploy/stop.sh --superkill`) so it never competes with Prod on `Schwab` / `Alpaca Paper` API or submits duplicate orders.
-  - [ ] Run `.venv/bin/pytest` and `.venv/bin/zy-quant backtest` locally anywhere via primary `AlpacaMarketDataAdapter` + local `bar_cache` (zero local gateway binary dependency).
-  - [ ] Configure SSH public-key auth (`ssh-copy-id zyang@MacBook-Air.local`) for frictionless LAN bootstrap and diagnostics.
-- [ ] **Prod Machine Responsibilities (`zyang@MacBook-Air.local` Zero-GUI Native macOS Runtime)**
-  - [ ] Add idempotent `deploy/bootstrap_prod.sh` to provision Python 3.12 `.venv`, directory layout, `config/settings.local.json` (`chmod 600`), and `launchd` pre-market `StartCalendarInterval` on `MacBook-Air.local`.
-  - [ ] Host `zy-quant dashboard` + `TradingDaemon` directly over pure HTTPS (`SchwabGatewayAdapter` + `data/.schwab_tokens.json` with weekly 7-day OAuth renewal alert, or `AlpacaPaperExecutionAdapter` for cloud `SIMULATE`) and authoritative SQLite WAL ledgers (`data/zy_quant_sim.db`, `data/zy_quant_real.db`)—**zero `FutuOpenD` or `IB Gateway` desktop app needed**.
-  - [ ] Configure `pmset repeat wakeorpoweron` and `deploy/start.sh` / `deploy/stop.sh` so Prod sleeps cleanly off-hours and wakes reliably before `09:20 ET`.
-- [ ] **Automated Deployment via GitHub Actions Self-Hosted Runner (`.github/workflows/deploy-prod.yml`)**
-  - [ ] Install and register the official GitHub Actions Self-Hosted Runner as a background `launchd` service on `zyang@MacBook-Air.local`.
-  - [ ] Trigger deployment workflow on push/merge to `main` (or `prod`): run `pytest` gate -> `git fetch && git reset --hard` / `pip install -e .` (preserving gitignored `data/*.db`, `data/.schwab_tokens.json`, and `config/settings.local.json`) -> sync `deploy/com.zyquant.daemon.plist` -> hot-restart `com.zyquant.daemon` only if currently running.
-- [ ] **Overlay Mesh Networking, Clash Verge Split-Routing & Secure Remote Access**
-  - [ ] Install mesh networking software (**Tailscale** recommended across both Macs & mobile devices; or **Cloudflare Tunnel `--protocol http2` + Zero Trust Email OTP**).
-  - [ ] Bind Prod `web.host` in `config/settings.local.json` to the private Tailscale interface IP (or `127.0.0.1` behind Tunnel).
+- [ ] **1. Dev Machine Isolation & SSH Key Bootstrap (`deploy/stop.sh`)**
+  - [ ] Keep background `launchd` service disarmed on Dev Mac (`./deploy/stop.sh --superkill`) so it never competes with Prod on `Schwab` / `Alpaca Paper` APIs or submits duplicate orders.
+  - [ ] Run `.venv/bin/pytest` and `.venv/bin/zy-quant backtest` locally anywhere via `AlpacaMarketDataAdapter` + local `bar_cache` (`data/cache/market_bars.db`).
+  - [ ] Configure SSH public-key auth (`ssh-copy-id zyang@<tailscale-or-lan-host>`) for passwordless one-command release deployment and diagnostics.
+- [ ] **2. Zero-GUI Prod Runtime & On-Demand Release Script (`deploy/bootstrap_prod.sh`, `deploy/upgrade_prod.sh`)**
+  - [ ] Add idempotent English-only `deploy/bootstrap_prod.sh` to provision Python 3.12 `.venv` (`uv`), directory layout, `config/settings.local.json` (`chmod 600`), `launchd` Two-Window `StartCalendarInterval` (`09:20 ET` & `15:25 ET`), and non-interactive `sudo -n pmset` wake schedule warning fallback on `MacBook-Air.local`.
+  - [ ] Add idempotent English-only `deploy/upgrade_prod.sh` (invocable locally or remotely via `ssh zyang@MacBook-Air.local "~/Dev/zy-quant/deploy/upgrade_prod.sh [--start]"`): resolve repo root independently of `cwd` -> record whether `zy-quant dashboard` is currently running -> `git fetch origin main && git merge --ff-only origin/main` (strictly preserving gitignored `data/*.db*`, `data/.schwab_tokens.json`, and `config/settings.local.json`) -> `.venv/bin/pip install -e .` -> run `.venv/bin/pytest -q` gate -> sync `deploy/com.zyquant.daemon.plist` -> if `zy-quant dashboard` was running (or `--start` is passed), invoke `./deploy/start.sh` (re-arming one-shot `data/.manual_start` so off-hours/weekend restarts do not exit early in `run_daemon.sh`) and verify `/api/dashboard` `git_revision.commit` matches `git rev-parse --short=7 HEAD`; otherwise leave scheduled off-hours sleep undisturbed.
+- [ ] **3. Built-In 15-Second Web Dashboard Schwab OAuth Renewal (`src/zy_quant/web/app.py`, `src/zy_quant/web/static/js/views/overview.js`, `tests/`)**
+  - [ ] Expose synchronous threadpool `GET /api/auth/schwab/url`: call `ctx.refresh_config_if_needed()`, resolve the active `SchwabGatewayAdapter` (or instantiate a scoped `SchwabGatewayAdapter` from `ctx.settings.runtime_cfg.schwab` when another `broker_provider` is active, returning `HTTP 400` if `schwab.app_key` / `app_secret` are unconfigured), and return `{authorize_url, callback_url, token_expires_in_hours, token_renewal_needed}` via `build_authorization_url()` without leaking `app_secret` or existing tokens.
+  - [ ] Expose synchronous threadpool `POST /api/auth/schwab/exchange` accepting `{redirect_url_or_code}`: invoke `exchange_authorization_code()` to atomically write `chmod 600` `data/.schwab_tokens.json`, trigger `daemon.startup_reconcile()` when `SchwabGatewayAdapter` is active, catch `ValueError` / `httpx.HTTPError` into sanitized `HTTP 400` responses via `_sanitize_err()` (never logging raw `?code=`, `access_token`, `refresh_token`, or `account_hash`), and return `ctx.get_sanitized_connection_status()`.
+  - [ ] Add a lightweight **"Renew Schwab OAuth"** action in the Web Dashboard header/status banner (usable from iPhone Safari or Dev Mac browser over Tailscale): Step 1 opens `authorize_url` in a new tab; Step 2 accepts the pasted `https://127.0.0.1:8182/?code=...` address-bar URL and completes 7-day token renewal in place, covered by deterministic FastAPI unit tests.
+- [ ] **4. Tailscale Private Mesh & Clash Verge Split-Tunneling (`config/settings.local.json`)**
+  - [ ] Install **Tailscale** across Prod (`MacBook-Air.local`), Dev Mac, and mobile devices; bind Prod `web.host` in gitignored `config/settings.local.json` to the private Tailscale IP (`100.x.y.z`, port `8088`) or `127.0.0.1` (never `0.0.0.0` and never committed to tracked `config/settings.json`).
   - [ ] **Clash Verge Split-Tunneling Rules:**
-    - Route **`api.schwabapi.com` / `streamer-api.schwab.com`**, **`data.alpaca.markets` / `paper-api.alpaca.markets` / `api.alpaca.markets`**, **`query1.finance.yahoo.com` / `fc.yahoo.com`**, and **`github.com` / `actions.githubusercontent.com`** via **`PROXY`**.
-    - Exclude Tailscale CGNAT subnet **`100.64.0.0/10`** from Clash Verge TUN with **Bypass LAN** enabled on both Macs.
+    - Route **`api.schwabapi.com` / `streamer-api.schwab.com`**, **`data.alpaca.markets` / `paper-api.alpaca.markets` / `api.alpaca.markets`**, **`query1.finance.yahoo.com` / `fc.yahoo.com`**, and **`github.com`** via **`PROXY`**.
+    - Exclude Tailscale CGNAT subnet **`100.64.0.0/10`** and `.local` mDNS from Clash Verge TUN with **Bypass LAN** enabled on both Macs so Tailscale direct P2P and local SSH/HTTP `:8088` traffic never traverse the proxy.
