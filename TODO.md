@@ -1,32 +1,14 @@
 # zy-quant Active Roadmap & Engineering TODO
 
-Active engineering backlog for `zy-quant`. Completed milestones (`[P0]`, `[P1]` Alpaca/Universe, `[P1]` Swing Pipeline Redesign, `[P1.5]` Schwab/Alpaca Broker Migration, `[P4]`) are archived in [`HISTORY.md`](HISTORY.md).
+Active engineering backlog for `zy-quant`. Completed milestones (`[P0]`, `[P1]` Alpaca/Universe, `[P1]` Swing Pipeline Redesign, `[P1.5]` Schwab/Alpaca Broker Migration, `[P1.8]` `SGOV` / `BIL` Treasury Cash Sweep, `[P4]`) are archived in [`HISTORY.md`](HISTORY.md).
 
 ---
 
 ## Priority Legend
 
-- **`[P1.8]` `SGOV` / `BIL` Idle Cash Treasury Sweep for `Schwab` Margin (Next Up)** — Replaces Schwab's near-zero (`~0.05%`) cash sweep with automated `SGOV` (`0–3 Month US Treasury ETF`, `~3.9%–4.5%` yield, `$0` commission, `$0.01` spread) cash parking during `RED` defensive regimes and unallocated cash slots, with `T+0` pre-entry liquidation on the operator's verified `MARGIN` account (zero `GFV` and zero `PDT` hit when held `>= T+1`), directly feeding realistic risk-free carry into `[P2]`'s `2021–2026` multi-cycle validation.
-- **`[P2]` Multi-Cycle (`2021–2026`) Swing Validation, Setup Ablation & Legacy De-Bloat** — Enforces `G8` anti-over-engineering across `2021` Bull, `2022` Bear, and `2023–2026` cycles: ablates entry setups & challenger adaptive indicators against fixed baselines (keeping only net-positive math), calibrates `tier_3k` / `tier_10k` / `tier_25k` / `tier_100k` under `Schwab` (`$0`) friction + `SGOV` carry, and removes `~1,500+` lines of superseded `intraday_15m` / Futu-era code paths.
+- **`[P2]` Multi-Cycle (`2021–2026`) Swing Validation, Setup Ablation & Legacy De-Bloat (Next Up)** — Enforces `G8` anti-over-engineering across `2021` Bull, `2022` Bear, and `2023–2026` cycles: ablates entry setups & challenger adaptive indicators against fixed baselines (keeping only net-positive math), calibrates `tier_3k` / `tier_10k` / `tier_25k` / `tier_100k` under `Schwab` (`$0`) friction + `SGOV` carry, and removes `~1,500+` lines of superseded `intraday_15m` / Futu-era code paths.
 - **`[P3]` Cross-Project SQLite Intel Contract** — Read-only schema consumption for the standalone Pre/Post-Market LLM Intel Agent project.
 - **`[P5]` Dev / Prod Split Architecture (`MacBook-Air.local`), Pure-Cloud Broker HTTPS & Mesh Networking** — Separates local development/backtesting from lightweight zero-GUI 24/5 production execution (`Schwab` REST/WS + `Alpaca`) on `zyang@MacBook-Air.local` with automated GitHub Actions deployment and private remote access.
-
----
-
-## `[P1.8]` `SGOV` / `BIL` Idle Cash Treasury Sweep for `Schwab` Margin
-**Target Branch:** `feat/sgov-cash-sweep-p1-8`
-
-Unlocks `~3.9%–4.5%` annualized US Treasury yield on idle cash in Charles Schwab International (`type: "MARGIN"`, where default cash sweep pays `~0.05%` and `SWVXX` mutual fund cannot be traded intraday via API). Placed **ahead of `[P2]`** so that both live funding and `[P2]`'s `2021–2026` 6-year multi-cycle backtest (especially across multi-month `2022` Bear Market `RED` cash locks) capture true risk-free Treasury carry.
-
-### Functions & Tasks
-- [x] **1. Treasury Cash-Sweep Config & Risk/Slot Isolation (`config/strategy.yaml`, `src/zy_quant/config.py`, `risk/mandate_gate.py`)**
-  - [x] Add `CashSweepConfig` (`enabled: bool = true`, `symbol: str = "SGOV"`, `min_sweep_cash_usd: float = 500.0`, `reserve_buffer_pct: float = 0.02`, `require_settled_or_margin: bool = true`).
-  - [x] Exclude `sweep_symbol` (`SGOV` / `BIL`) from equity `max_concurrent_positions` slot count, GICS sector concentration caps, `60d` pairwise correlation checks, portfolio drawdown heat (`0R` principal risk), and server-side `GTC STOP` placement.
-- [x] **2. Deterministic EOD Sweep & `T+0` Pre-Buy Liquidation (`src/zy_quant/runtime/pipeline.py`, `runtime/daemon.py`)**
-  - [x] **Pre-Buy Liquidation (`EOD_DECISION_WINDOW` Step A):** When approved swing `BUY` candidates require cash exceeding uninvested `cash_usd` and an open `SGOV` sweep position exists (held `>= T+1` trading day so selling `SGOV` incurs **0 FINRA `PDT` day trades**), submit a marketable `LIMIT SELL` on the required whole shares of `SGOV` first; on `MARGIN` accounts (`equity >= $2,000`), sold `SGOV` proceeds immediately credit `availableFunds` / `buyingPower` for `T+0` equity `BUY` execution with zero `GFV`.
-  - [x] **Post-Decision Idle Cash Parking (`EOD_DECISION_WINDOW` Step B):** After all equity exits and entries are processed, if residual idle cash (or `100%` cash during `RED` defensive regime) exceeds `min_sweep_cash_usd` (`$500`) and no `SGOV` sale occurred today (preventing same-day `SGOV` buy+sell `PDT` round trips), sweep residual whole shares into `SGOV` via marketable `LIMIT BUY`.
-- [x] **3. Historical `SGOV` / Risk-Free Carry in `BacktestEngine` (`src/zy_quant/backtest/engine.py`, `tests/`)**
-  - [x] Model idle-cash `SGOV` sweep in `BacktestEngine.run_swing()` (using cached `SGOV` `1d` bars when present or historical Fed Funds / 3M T-Bill rate schedule across `2021–2026`) and add deterministic unit tests verifying `0` `PDT` round-trip increments, `0` slot starvation for alpha equity setups, and accurate `MARGIN` vs. `CASH` `T+1` settlement handling.
 
 ---
 
