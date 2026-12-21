@@ -756,6 +756,19 @@ class DailySwingPipeline:
             atr_1d = compute_wilder_atr_series(causal_d, 14)[-1]
             today_bar = causal_d[-1]
             is_new_day = pos.metadata.get("last_swing_date") != session_date.isoformat()
+            pos_en_dt = (
+                pos.entry_time.replace(tzinfo=timezone.utc)
+                if pos.entry_time.tzinfo is None
+                else pos.entry_time.astimezone(timezone.utc)
+            )
+            pos_en_d = pos_en_dt.astimezone(ET_TZ).date()
+            post_entry_bars = [
+                b for b in causal_d if daily_bar_session_date(b.timestamp) > pos_en_d
+            ]
+            if post_entry_bars:
+                pos.highest_price = max(pos.highest_price, max(b.high for b in post_entry_bars))
+                if is_new_day and len(post_entry_bars) > pos.days_held + 1:
+                    pos.days_held = len(post_entry_bars) - 1
             pos.metadata["last_swing_date"] = session_date.isoformat()
             pos.metadata["last_mark_price"] = today_bar.close
 
