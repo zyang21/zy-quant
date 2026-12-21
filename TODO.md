@@ -9,6 +9,7 @@ Active engineering backlog for `zy-quant`. Completed milestones (`[P0]`, `[P1]` 
 - **`[P2]` Multi-Cycle (`2021–2026`) Swing Validation, Setup Ablation & Legacy De-Bloat (Next Up)** — Enforces `G8` anti-over-engineering across `2021` Bull, `2022` Bear, and `2023–2026` cycles: ablates entry setups & challenger adaptive indicators against fixed baselines (keeping only net-positive math), calibrates `tier_3k` / `tier_10k` / `tier_25k` / `tier_100k` under `Schwab` (`$0`) friction + `SGOV` carry, and removes `~1,500+` lines of superseded `intraday_15m` / Futu-era code paths.
 - **`[P3]` Cross-Project SQLite Intel Contract** — Read-only schema consumption for the standalone Pre/Post-Market LLM Intel Agent project.
 - **`[P5]` Zero-Remote-Desktop Dev / Prod Split (`MacBook-Air.local`), Web OAuth Renewal & Tailscale Mesh** — Separates local development/backtesting from lightweight zero-GUI 24/5 production execution (`Schwab` REST/WS + `Alpaca`) on `zyang@MacBook-Air.local` using Tailscale private mesh networking, built-in 15-second Web Dashboard Schwab OAuth renewal, and one-command `deploy/upgrade_prod.sh` release (zero remote-desktop or CI runner daemons).
+- **`[P6]` Post-Launch Hybrid Runtime & Log Health-Check Agent (`zy-quant doctor`)** — Post-close (`08:30 UTC+8` / `16:15 ET`) automated inspector combining live Runtime/SQLite contract checks (4-phase `daily_pipeline_runs` completion, 100% broker `GTC STOP` coverage & qty/price parity, `$0.00` ledger drift, OAuth token TTL) with incremental log anomaly scanning (`logs/overnight.log`, `/tmp/zy-quant-daemon.err.log`) and idempotent self-healing / alert dispatch.
 
 ---
 
@@ -95,3 +96,21 @@ Decouple portable strategy development & backtesting (Dev Mac, on or off home Wi
   - [ ] **Clash Verge Split-Tunneling Rules:**
     - Route **`api.schwabapi.com` / `streamer-api.schwab.com`**, **`data.alpaca.markets` / `paper-api.alpaca.markets` / `api.alpaca.markets`**, **`query1.finance.yahoo.com` / `fc.yahoo.com`**, and **`github.com`** via **`PROXY`**.
     - Exclude Tailscale CGNAT subnet **`100.64.0.0/10`** and `.local` mDNS from Clash Verge TUN with **Bypass LAN** enabled on both Macs so Tailscale direct P2P and local SSH/HTTP `:8088` traffic never traverse the proxy.
+
+---
+
+## `[P6]` Post-Launch Hybrid Runtime & Log Health-Check Agent (`zy-quant doctor`)
+**Target Branch:** `feat/runtime-health-doctor-p6`
+
+Provides a dedicated post-launch operational audit (`zy-quant doctor` CLI + `/api/doctor` endpoint + scheduled `08:30 UTC+8` post-close check) that prioritizes **authoritative Runtime & SQLite state verification** (catching silent missed wakes, broker-cancelled `GTC STOP`s, or ledger drift that produce zero log errors) paired with **incremental log anomaly scanning**.
+
+### Functions & Tasks
+- [ ] **1. Layer 1 — Authoritative Runtime & SQLite Contract Inspector (`src/zy_quant/services/doctor.py`, `cli.py`, `web/app.py`)**
+  - [ ] **4-Phase DAG Completion Audit (`daily_pipeline_runs`):** On any US trading day (`ET_TZ`), verify `PRE_OPEN_SYNC` and `OPEN_GAP_GUARD` reached `COMPLETED` by `09:50 ET`, and `EOD_DECISION_WINDOW` and `POST_CLOSE_SETTLEMENT` reached `COMPLETED` by `close + 20m` (catching silent hardware sleep or `launchd` missed wakes that emit zero log lines).
+  - [ ] **Live Broker vs. SQLite Cross-Reconciliation & `100%` `GTC STOP` Parity:** Cross-check `StateStore.get_positions()` against live broker holdings (`get_open_positions()`) and active `WORKING` `GTC STOP` orders (`sync_open_orders()`), verifying every non-`TREASURY_SWEEP` whole-share (`>= 1.0 sh`) position has an active server-side stop with matching `floor(shares)` and trigger price, `$0.00` stateful ledger drift, `halt_state.halted == False`, and Schwab 7-day OAuth `token_expires_in_hours > 48h`.
+- [ ] **2. Layer 2 — Incremental Log Anomaly & Degradation Scanner (`logs/overnight.log`, `/tmp/zy-quant-daemon.err.log`)**
+  - [ ] Track byte/line cursor across `logs/overnight.log` and `/tmp/zy-quant-daemon.err.log` to scan newly appended entries since the previous `doctor` run.
+  - [ ] Flag silent runtime degradations (`LOCAL FALLBACK ACTIVE`, `order_list_query RPC unhealthy`, repeated `TTL 90s unfilled timeout`, `Broker rejected BUY/SELL`, and any `ERROR` / Python `Traceback`) with exact source file/line attribution.
+- [ ] **3. Layer 3 — Idempotent Self-Healing & Daily Morning Digest (`zy-quant doctor --heal --notify`, `tests/`)**
+  - [ ] When `--heal` is enabled during an active or catch-up window and a recoverable state gap is detected (e.g., missing `GTC STOP` or unexecuted phase), invoke idempotent `heal_overnight_gtc_stops()` / `run_due_phase()` automatically.
+  - [ ] Emit a concise 3-line morning health digest (`PASS` / `WARN` / `FAIL`) via `AlertNotifier` webhook and deterministic unit tests covering missed-phase detection, naked-position stop detection, and log-cursor anomaly parsing.
