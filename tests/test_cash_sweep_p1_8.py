@@ -430,3 +430,40 @@ def test_r7_backtest_engine_run_swing_treasury_carry_and_poison_bar_causality(tm
     assert hyb_clean.trades == hyb_poison.trades
     assert hyb_clean.sweep_carry_usd == hyb_poison.sweep_carry_usd
     assert hyb_clean.final_equity_usd == hyb_poison.final_equity_usd
+
+    # 3. Missed-Day Recovery Test: if Day T (`2026-12-17`) was missed while MSFT spiked to $540.00 (> Day T+1 high $503.85),
+    #    running EOD_DECISION_WINDOW on Day T+1 (`2026-12-18`) backfills `highest_price=540.0` and `days_held=2`!
+    miss_bars = _make_universe_bars(end_d, num_days=270, bear_mode=False)
+    # Inject a $540.00 spike on Day T-1 (`2026-12-17`, index -2) for MSFT
+    b_t_minus_1 = miss_bars["MSFT"][-2]
+    miss_bars["MSFT"][-2] = Bar(
+        "MSFT", b_t_minus_1.timestamp, b_t_minus_1.open, 540.00, b_t_minus_1.low, b_t_minus_1.close, b_t_minus_1.volume
+    )
+    st_miss = StateStore(tmp_path / "missed_day.db")
+    ent_dec16 = datetime(2026, 12, 16, 15, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
+    st_miss.upsert_position(
+        OpenPosition(
+            symbol="MSFT",
+            sector="Technology",
+            shares=2.0,
+            initial_shares=2.0,
+            entry_price=480.0,
+            entry_time=ent_dec16,
+            initial_stop=465.0,
+            current_stop=465.0,
+            highest_price=480.0,
+            risk_per_share=15.0,
+            days_held=0,  # Missed 2026-12-17 completely!
+            stop_order_type="GTC_STOP",
+            broker_stop_order_id="SIM-GTC-STOP-MSFT-2",
+        )
+    )
+    d_miss = TradingDaemon(s_on, store=st_miss, market_data=_SweepMockMarketData(miss_bars))
+    eod_dec18 = datetime(2026, 12, 18, 15, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
+    d_miss.swing_pipeline.run_phase(PipelinePhase.EOD_DECISION_WINDOW, now_utc=eod_dec18)
+    msft_recovered = st_miss.get_positions()["MSFT"]
+    assert msft_recovered.highest_price == 540.0
+    assert msft_recovered.days_held == 2
+    assert msft_recovered.breakeven_armed is True
+    assert msft_recovered.current_stop > 480.0
+
