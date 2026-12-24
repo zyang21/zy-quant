@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import subprocess
 from dataclasses import asdict
@@ -29,6 +30,29 @@ from zy_quant.runtime.daemon import TradingDaemon
 from zy_quant.services.analytics import HistoryQueryService, PortfolioAnalyticsService
 from zy_quant.storage.bar_cache import HistoricalBarCache
 from zy_quant.storage.state_store import StateStore
+
+
+def configure_daemon_file_logging(root_dir: Path) -> RotatingFileHandler:
+    """
+    Attaches the sole `RotatingFileHandler` for `logs/overnight.log` strictly in headless
+    `zy-quant daemon` processes so `com.zyquant.web` can safely tail without rollover races.
+    """
+    log_dir = root_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = (log_dir / "overnight.log").resolve()
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    for h in root_logger.handlers:
+        if isinstance(h, RotatingFileHandler) and Path(getattr(h, "baseFilename", "")).resolve() == log_file:
+            return h
+    fh = RotatingFileHandler(
+        log_file, maxBytes=5_000_000, backupCount=3, encoding="utf-8"
+    )
+    fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    root_logger.addHandler(fh)
+    return fh
 
 
 class QuantCLI:
@@ -71,7 +95,7 @@ class QuantCLI:
                 if hasattr(gw, "close"):
                     gw.close()
         snap = portfolio_svc.build_live_portfolio_snapshot(
-            broker_summary=broker_sum, trd_env_override=eff_env
+            broker_summary=broker_sum, trd_env_override=eff_env, persist_curve=False
         )
         session = get_us_market_session()
         regime = store.get_flag("latest_regime") or {}
@@ -464,9 +488,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_dash.add_argument("--auto-daemon", action="store_true", default=None)
     p_dash.add_argument("--tier", default=None)
 
-    p_daemon = sub.add_parser("daemon", help="Run headless 24/7 background trading daemon")
+    p_daemon = sub.add_parser("daemon", help="Run headless background trading daemon")
     p_daemon.add_argument("--tier", default=None)
     p_daemon.add_argument("--once", action="store_true")
+    p_daemon.add_argument("--scheduled", action="store_true", help="Exit cleanly between ticks when outside active trading windows")
     p_daemon.add_argument("--edgar", action="store_true")
 
     p_hist = sub.add_parser("history", help="Query closed trades & execution journal across time windows")
@@ -542,7 +567,7 @@ def main() -> None:
         logging.getLogger().setLevel(logging.INFO)
         cli.run_dashboard(args.host, args.port, args.auto_daemon, args.tier)
     elif args.cmd == "daemon":
-        logging.getLogger().setLevel(logging.INFO)
+        configure_daemon_file_logging(cli.settings.root_dir)
         daemon = TradingDaemon(cli.settings)
         if args.once:
             daemon.startup_reconcile()
@@ -550,7 +575,7 @@ def main() -> None:
             print(json.dumps(out, indent=2, ensure_ascii=False))
             daemon.gateway.close()
         else:
-            daemon.run_forever(tier_override=args.tier)
+            daemon.run_forever(tier_override=args.tier, scheduled_auto_exit=args.scheduled)
     elif args.cmd == "history":
         cli.run_history(
             preset=args.preset,
@@ -610,9 +635,9 @@ def main() -> None:
     elif args.cmd == "service":
         start_sh = cli.settings.root_dir / "deploy" / "start.sh"
         stop_sh = cli.settings.root_dir / "deploy" / "stop.sh"
-        manual_flag = cli.settings.root_dir / "data" / ".manual_start"
         uid = os.getuid()
-        plist = Path.home() / "Library" / "LaunchAgents" / "com.zyquant.daemon.plist"
+        web_plist = Path.home() / "Library" / "LaunchAgents" / "com.zyquant.web.plist"
+        daemon_plist = Path.home() / "Library" / "LaunchAgents" / "com.zyquant.daemon.plist"
 
         if args.action == "stop":
             if stop_sh.exists():
@@ -621,21 +646,26 @@ def main() -> None:
                     cmd.append("--superkill")
                 subprocess.run(cmd, check=False)
             else:
-                manual_flag.unlink(missing_ok=True)
-                subprocess.run(["launchctl", "bootout", f"gui/{uid}/com.zyquant.daemon"], check=False)
-                if args.superkill and plist.exists():
-                    plist.unlink()
-                print("Background service stopped.")
+                subprocess.run(["launchctl", "bootout", f"gui/{uid}/com.zyquant.web"], check=False)
+                if args.superkill:
+                    subprocess.run(["launchctl", "bootout", f"gui/{uid}/com.zyquant.daemon"], check=False)
+                    subprocess.run(["launchctl", "disable", f"gui/{uid}/com.zyquant.web"], check=False)
+                    subprocess.run(["launchctl", "disable", f"gui/{uid}/com.zyquant.daemon"], check=False)
+                    web_plist.unlink(missing_ok=True)
+                    daemon_plist.unlink(missing_ok=True)
+                else:
+                    subprocess.run(["launchctl", "kill", "SIGTERM", f"gui/{uid}/com.zyquant.daemon"], check=False)
+                print("Background services stopped.")
         elif args.action in ("start", "restart"):
-            manual_flag.parent.mkdir(parents=True, exist_ok=True)
-            manual_flag.touch()
             if start_sh.exists():
                 subprocess.run(["/bin/bash", str(start_sh)], check=False)
             else:
                 if args.action == "start":
-                    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], check=False)
+                    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(web_plist)], check=False)
+                    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(daemon_plist)], check=False)
+                subprocess.run(["launchctl", "kickstart", "-k", f"gui/{uid}/com.zyquant.web"], check=False)
                 subprocess.run(["launchctl", "kickstart", "-k", f"gui/{uid}/com.zyquant.daemon"], check=False)
-                print(f"Background service {args.action}ed (manual dashboard flag armed).")
+                print(f"Background services {args.action}ed (com.zyquant.web + com.zyquant.daemon).")
     elif args.cmd == "fee-calc":
         fm = build_fee_model_for_provider(args.broker or cli.settings.runtime_cfg.broker_provider)
         print(

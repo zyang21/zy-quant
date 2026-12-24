@@ -27,6 +27,7 @@ class PortfolioAnalyticsService:
         self,
         broker_summary: Optional[Dict[str, Any]] = None,
         trd_env_override: Optional[str] = None,
+        persist_curve: bool = True,
     ) -> Dict[str, Any]:
         tier_key = self.settings.active_tier_key
         tier = self.settings.active_tier_profile
@@ -172,10 +173,11 @@ class PortfolioAnalyticsService:
         peak_eq = max(float(hist_flag.get("peak", default_peak)), equity_usd)
         dd_now = ((peak_eq - equity_usd) / peak_eq * 100.0) if peak_eq > 0 else 0.0
         max_dd = max(float(hist_flag.get("max_dd_pct", 0.0)), dd_now)
-        self.store.set_flag(
-            hist_key,
-            {"points": pts, "peak": round(peak_eq, 2), "max_dd_pct": round(max_dd, 3)},
-        )
+        if persist_curve:
+            self.store.set_flag(
+                hist_key,
+                {"points": pts, "peak": round(peak_eq, 2), "max_dd_pct": round(max_dd, 3)},
+            )
 
         exposure_pct = (mark_val_total / max(1.0, equity_usd)) * 100.0
         active_buys = self.store.get_active_orders(side=OrderSide.BUY)

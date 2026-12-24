@@ -67,14 +67,34 @@ export class LogConsoleController {
         level: this.level,
         limit: 150,
       });
+      if (typeof res.latest_id === 'number' && res.latest_id < this.latestId) {
+        this.latestId = 0;
+        this.entries = [];
+        const resetRes = await this.api.getLogs({
+          sinceId: 0,
+          level: this.level,
+          limit: 150,
+        });
+        const resetIncoming = resetRes.logs || [];
+        if (typeof resetRes.latest_id === 'number') {
+          this.latestId = resetRes.latest_id;
+        }
+        if (resetIncoming.length > 0) {
+          this.entries = resetIncoming.slice(-300);
+        }
+        this._renderRows();
+        return;
+      }
       const incoming = res.logs || [];
       if (incoming.length > 0) {
-        this.latestId = res.latest_id || this.latestId;
+        this.latestId = typeof res.latest_id === 'number' ? res.latest_id : this.latestId;
         this.entries.push(...incoming);
         if (this.entries.length > 300) {
           this.entries = this.entries.slice(-300);
         }
         this._renderRows();
+      } else if (typeof res.latest_id === 'number' && res.latest_id > this.latestId) {
+        this.latestId = res.latest_id;
       }
     } catch {
       // Keep console resilient if server restarts

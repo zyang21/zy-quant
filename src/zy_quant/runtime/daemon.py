@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import signal
 import threading
 import time
-from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from datetime import datetime, time as dt_time, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
-from zy_quant.config import AppSettings
+from zy_quant.config import AppSettings, compute_config_signature
 from zy_quant.fees import FeeModelProtocol, build_fee_model_for_provider
 from zy_quant.gateway.alpaca_adapter import AlpacaMarketDataAdapter
 from zy_quant.gateway.base import BrokerExecutionAdapter, MarketDataAdapter
@@ -16,7 +17,13 @@ from zy_quant.gateway.factory import create_broker_gateway
 from zy_quant.gateway.yfinance_adapter import YahooMarketDataAdapter
 from zy_quant.intel.earnings_calendar import EarningsCalendarFeed
 from zy_quant.intel.edgar_form4 import SecEdgarForm4Scanner
-from zy_quant.intel.market_hours import ET_TZ, get_us_market_session, session_close_time
+from zy_quant.intel.market_hours import (
+    ET_TZ,
+    evaluate_scheduled_auto_exit_window,
+    get_us_market_session,
+    is_trading_day,
+    session_close_time,
+)
 from zy_quant.intel.regime import MarketRegimeDetector
 from zy_quant.intel.watchlist_scorer import ConservativeWatchlistScorer
 from zy_quant.models import (
@@ -66,8 +73,10 @@ class TradingDaemon:
         gateway: Optional[Any] = None,
         notifier: Optional[AlertNotifier] = None,
         market_data: Optional[MarketDataAdapter] = None,
+        passive_observer: bool = False,
     ) -> None:
         self.settings = settings
+        self.passive_observer = bool(passive_observer)
         self.store = store or StateStore(settings.resolve_db_path())
         self.gateway = gateway or create_broker_gateway(settings)
         if market_data is not None:
@@ -113,7 +122,105 @@ class TradingDaemon:
         self._stop_requested = False
         self._last_watchlist_scan_at: Optional[datetime] = None
         self._order_lock = threading.RLock()
-        self.gateway.register_order_callback(self.on_broker_order_update)
+        self._cfg_lock = threading.RLock()
+        self._cfg_signature = compute_config_signature(
+            settings.root_dir, getattr(settings.watchlist_cfg, "universe_file", None)
+        )
+        if not self.passive_observer:
+            self.gateway.register_order_callback(self.on_broker_order_update)
+
+    def write_heartbeat(
+        self,
+        state: str,
+        next_sleep_minutes: Optional[int] = None,
+        extra: Optional[Dict[str, Any]] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        norm_state = (state or "ACTIVE").strip().upper()
+        ts = (now_utc or datetime.now(timezone.utc)).isoformat()
+        payload: Dict[str, Any] = {
+            "state": norm_state,
+            "alive": norm_state == "ACTIVE",
+            "pid": os.getpid(),
+            "next_sleep_minutes": next_sleep_minutes,
+            "broker_provider": self.settings.runtime_cfg.broker_provider,
+            "broker_connected": bool(self.gateway.is_connected()),
+            "trd_env": getattr(self.gateway, "trd_env_name", "SIMULATE"),
+            "timestamp": ts,
+        }
+        if extra:
+            payload.update(extra)
+        self.store.set_flag("daemon_heartbeat", payload)
+        return payload
+
+    def refresh_config_if_needed(self) -> bool:
+        """
+        Thread-safe `(st_mtime_ns, st_size)` config hot-reload.
+        No-ops cleanly when config files are absent (e.g. isolated unit test fixtures).
+        """
+        with self._cfg_lock:
+            cfg_dir = self.settings.root_dir / "config"
+            if not (cfg_dir / "settings.json").exists() or not (cfg_dir / "strategy.yaml").exists():
+                return False
+            new_sig = compute_config_signature(
+                self.settings.root_dir,
+                getattr(self.settings.watchlist_cfg, "universe_file", None),
+            )
+            if new_sig == self._cfg_signature:
+                return False
+
+            prev = self.settings
+            fresh = AppSettings.load(prev.root_dir)
+            fresh_sig = compute_config_signature(
+                fresh.root_dir, getattr(fresh.watchlist_cfg, "universe_file", None)
+            )
+
+            broker_changed = (
+                fresh.runtime_cfg.broker_provider != prev.runtime_cfg.broker_provider
+                or fresh.effective_trd_env != prev.effective_trd_env
+                or fresh.effective_account_mode != prev.effective_account_mode
+                or fresh.runtime_cfg.schwab.app_key != prev.runtime_cfg.schwab.app_key
+                or fresh.runtime_cfg.schwab.app_secret != prev.runtime_cfg.schwab.app_secret
+                or fresh.runtime_cfg.schwab.account_hash != prev.runtime_cfg.schwab.account_hash
+                or fresh.runtime_cfg.alpaca_trading.api_key != prev.runtime_cfg.alpaca_trading.api_key
+                or fresh.runtime_cfg.alpaca_trading.secret_key != prev.runtime_cfg.alpaca_trading.secret_key
+            )
+            db_changed = fresh.resolve_db_path() != prev.resolve_db_path()
+
+            self.settings = fresh
+            self.fee_model = build_fee_model_for_provider(fresh.runtime_cfg.broker_provider)
+            self.regime_detector = MarketRegimeDetector(fresh.strategy_cfg.regime)
+            self.watchlist_scorer = ConservativeWatchlistScorer(fresh.watchlist_cfg)
+            self.signal_engine = IntradaySignalEngine(fresh.strategy_cfg.entry)
+            self.exit_engine = ScientificExitAndSizingEngine(
+                fresh.strategy_cfg.exit_models, self.fee_model
+            )
+
+            if db_changed:
+                self.store = StateStore(fresh.resolve_db_path())
+            self.risk_gate = MandateRiskGate(self.store, fresh.strategy_cfg.daemon)
+            self.swing_pipeline = DailySwingPipeline(self)
+
+            if broker_changed:
+                old_gw = self.gateway
+                try:
+                    if hasattr(old_gw, "close"):
+                        old_gw.close()
+                except Exception:
+                    pass
+                self.gateway = create_broker_gateway(fresh)
+                if not self.passive_observer:
+                    self.gateway.register_order_callback(self.on_broker_order_update)
+
+            self._cfg_signature = fresh_sig
+            logger.info(
+                "Hot-reloaded configuration (provider=%s, env=%s, tier=%s, mode=%s).",
+                fresh.runtime_cfg.broker_provider,
+                fresh.effective_trd_env,
+                fresh.active_tier_key,
+                fresh.strategy_cfg.mode,
+            )
+            return True
 
     @staticmethod
     def _record_replaced_stop_oid(
@@ -371,14 +478,11 @@ class TradingDaemon:
                         "Startup Position Reconciliation",
                         f"Adopted={rec['adopted']}, Updated={rec['updated']}, ClosedRemotely={rec['closed_remotely']}",
                     )
-        self.store.set_flag(
-            "daemon_heartbeat",
-            {
-                "alive": True,
+        self.write_heartbeat(
+            "ACTIVE",
+            extra={
                 "broker_provider": prov,
                 "broker_connected": connected,
-                "trd_env": getattr(self.gateway, "trd_env_name", "SIMULATE"),
-                "timestamp": datetime.now(timezone.utc).isoformat(),
             },
         )
         return summary
@@ -1270,19 +1374,17 @@ class TradingDaemon:
         # Automatic background loop pauses all scans while US Regular Trading Hours are closed
         if not session.is_open and not force_when_closed:
             sleep_m = max(1, min(15, session.minutes_until_open))
-            self.store.set_flag(
-                "daemon_heartbeat",
-                {
-                    "alive": True,
-                    "broker_connected": self.gateway.is_connected(),
-                    "trd_env": getattr(self.gateway, "trd_env_name", "SIMULATE"),
+            self.write_heartbeat(
+                "ACTIVE",
+                next_sleep_minutes=sleep_m,
+                extra={
                     "market_open": False,
                     "market_phase": session.phase,
                     "session_message": session.message,
                     "open_positions": len(self.store.get_positions()),
                     "watchlist_refreshed": False,
-                    "timestamp": now.isoformat(),
                 },
+                now_utc=now,
             )
             return {
                 "market_open": False,
@@ -1635,13 +1737,19 @@ class TradingDaemon:
         open_positions = self.store.get_positions()
         in_flight_count = len(self.store.get_active_orders())
 
-        # Update daemon heartbeat
-        self.store.set_flag(
-            "daemon_heartbeat",
-            {
-                "alive": True,
-                "broker_connected": self.gateway.is_connected(),
-                "trd_env": getattr(self.gateway, "trd_env_name", "SIMULATE"),
+        # If there are active in-flight orders waiting for fills/TTL, wake up in 1m instead of 3m
+        # so unfilled limit orders are cancelled promptly around their 60s-90s TTL!
+        sleep_min = (
+            1
+            if (session.is_open and in_flight_count > 0)
+            else (3 if session.is_open else max(1, min(15, session.minutes_until_open)))
+        )
+
+        # Update daemon heartbeat (with effective next_sleep_minutes)
+        self.write_heartbeat(
+            "ACTIVE",
+            next_sleep_minutes=sleep_min,
+            extra={
                 "market_open": session.is_open,
                 "market_phase": session.phase,
                 "session_message": session.message,
@@ -1649,15 +1757,8 @@ class TradingDaemon:
                 "open_positions": len(open_positions),
                 "in_flight_orders": in_flight_count,
                 "watchlist_refreshed": watchlist_refreshed,
-                "timestamp": now.isoformat(),
             },
-        )
-        # If there are active in-flight orders waiting for fills/TTL, wake up in 1m instead of 3m
-        # so unfilled limit orders are cancelled promptly around their 60s-90s TTL!
-        sleep_min = (
-            1
-            if (session.is_open and in_flight_count > 0)
-            else (3 if session.is_open else max(1, min(15, session.minutes_until_open)))
+            now_utc=now,
         )
         return {
             "market_open": session.is_open,
@@ -1683,6 +1784,7 @@ class TradingDaemon:
         Dispatches to the 4-Phase Daily Swing Pipeline when `strategy.mode == 'swing_1d'`,
         or the legacy 15m intraday loop when `strategy.mode == 'intraday_15m'`.
         """
+        self.refresh_config_if_needed()
         if self.settings.strategy_cfg.mode == "swing_1d":
             return self.swing_pipeline.run_due_phase(
                 now_utc=now_override,
@@ -1697,34 +1799,144 @@ class TradingDaemon:
             now_override=now_override,
         )
 
-    def run_forever(self, tier_override: Optional[str] = None) -> None:
+    def evaluate_scheduled_auto_exit(
+        self, now_utc: Optional[datetime] = None
+    ) -> Tuple[bool, str]:
+        ref_utc = now_utc or datetime.now(timezone.utc)
+        if ref_utc.tzinfo is None:
+            ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+        today_iso = ref_utc.astimezone(ET_TZ).date().isoformat()
+
+        active_orders = self.store.get_active_orders()
+        open_gap_done = self.store.has_completed_pipeline_phase(today_iso, "OPEN_GAP_GUARD")
+        post_close_done = self.store.has_completed_pipeline_phase(
+            today_iso, "POST_CLOSE_SETTLEMENT"
+        )
+        sweep_sym = (self.settings.strategy_cfg.cash_sweep.symbol or "SGOV").strip().upper()
+        all_gtc_protected = True
+        for pos in self.store.get_positions().values():
+            if is_treasury_sweep_position(pos, sweep_sym):
+                continue
+            stop_id = str(pos.broker_stop_order_id or "").strip()
+            if (
+                pos.shares < 1.0
+                or not stop_id
+                or stop_id.startswith("SIM-")
+                or stop_id.startswith("PAPER-")
+            ):
+                all_gtc_protected = False
+                break
+
+        return evaluate_scheduled_auto_exit_window(
+            now_utc=ref_utc,
+            strategy_mode=self.settings.strategy_cfg.mode,
+            active_order_count=len(active_orders),
+            open_gap_done=open_gap_done,
+            post_close_done=post_close_done,
+            all_gtc_protected=all_gtc_protected,
+        )
+
+    @staticmethod
+    def _clamp_scheduled_sleep_seconds(
+        sleep_sec: int, now_utc: Optional[datetime] = None
+    ) -> int:
+        """
+        Clamps inter-tick sleep in `--scheduled` mode to the next auto-exit boundary
+        (`09:50 ET`, `close + 5m`, `close + 35m`) so `caffeinate -is` releases promptly.
+        """
+        ref_utc = now_utc or datetime.now(timezone.utc)
+        if ref_utc.tzinfo is None:
+            ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+        now_et = ref_utc.astimezone(ET_TZ)
+        cur_d = now_et.date()
+        if not is_trading_day(cur_d):
+            return sleep_sec
+        close_t = session_close_time(cur_d)
+        close_dt = datetime.combine(cur_d, close_t, tzinfo=ET_TZ)
+        boundaries = [
+            datetime.combine(cur_d, dt_time(9, 50), tzinfo=ET_TZ),
+            close_dt + timedelta(minutes=2),
+            close_dt + timedelta(minutes=5),
+            close_dt + timedelta(minutes=35),
+        ]
+        clamped = sleep_sec
+        for b_dt in boundaries:
+            delta_s = int((b_dt - now_et).total_seconds())
+            if 0 < delta_s < clamped:
+                clamped = max(5, delta_s + 2)
+        return clamped
+
+    def run_forever(
+        self,
+        tier_override: Optional[str] = None,
+        scheduled_auto_exit: bool = False,
+    ) -> None:
         def _handle_sig(_sig: int, _frame: Any) -> None:
             self._stop_requested = True
 
         signal.signal(signal.SIGINT, _handle_sig)
         signal.signal(signal.SIGTERM, _handle_sig)
 
-        self.startup_reconcile()
-        logger.info("zy-quant Daemon started (mode=%s).", self.settings.strategy_cfg.mode)
-        while not self._stop_requested:
-            try:
-                res = self.step_scheduled(tier_override=tier_override)
-                sleep_sec = max(30, int(res.get("next_sleep_minutes", 5) * 60))
-                logger.info(
-                    "Daemon step complete: phase=%s, regime=%s, entries=%d, exits=%d, next_check=%dm",
-                    res.get("phase", res.get("market_phase", "N/A")),
-                    res.get("regime", "IDLE"),
-                    len(res.get("entries", [])),
-                    len(res.get("exits", [])),
-                    res.get("next_sleep_minutes", 5),
-                )
-            except Exception as exc:
-                logger.exception("Unhandled error in daemon cycle: %s", exc)
-                self.notifier.send("Daemon Error", str(exc), level="ERROR")
-                sleep_sec = 60
+        exited_for_standby = False
+        standby_reason = ""
+        try:
+            self.startup_reconcile()
+            logger.info(
+                "zy-quant Daemon started (mode=%s, scheduled_auto_exit=%s).",
+                self.settings.strategy_cfg.mode,
+                scheduled_auto_exit,
+            )
+            while not self._stop_requested:
+                try:
+                    res = self.step_scheduled(tier_override=tier_override)
+                    sleep_sec = max(30, int(res.get("next_sleep_minutes", 5) * 60))
+                    logger.info(
+                        "Daemon step complete: phase=%s, regime=%s, entries=%d, exits=%d, next_check=%dm",
+                        res.get("phase", res.get("market_phase", "N/A")),
+                        res.get("regime", "IDLE"),
+                        len(res.get("entries", [])),
+                        len(res.get("exits", [])),
+                        res.get("next_sleep_minutes", 5),
+                    )
+                except Exception as exc:
+                    logger.exception("Unhandled error in daemon cycle: %s", exc)
+                    self.notifier.send("Daemon Error", str(exc), level="ERROR")
+                    sleep_sec = 60
 
-            for _ in range(sleep_sec):
+                # Signal priority: SIGTERM/SIGINT arriving mid-tick always records STOPPED (R28)
                 if self._stop_requested:
                     break
-                time.sleep(1)
-        self.gateway.close()
+
+                # Evaluate scheduled idle auto-exit strictly between completed ticks (R2)
+                if scheduled_auto_exit:
+                    should_exit, reason = self.evaluate_scheduled_auto_exit()
+                    if should_exit:
+                        exited_for_standby = True
+                        standby_reason = reason
+                        logger.info(
+                            "Scheduled daemon exiting cleanly between ticks (%s).",
+                            reason,
+                        )
+                        break
+                    sleep_sec = self._clamp_scheduled_sleep_seconds(sleep_sec)
+                    self.write_heartbeat(
+                        "ACTIVE",
+                        next_sleep_minutes=max(1, int(round(sleep_sec / 60.0))),
+                        extra={"scheduled_auto_exit": True, "auto_exit_check": reason},
+                    )
+
+                for _ in range(sleep_sec):
+                    if self._stop_requested:
+                        break
+                    time.sleep(1)
+        finally:
+            final_state = "SCHEDULED_STANDBY" if exited_for_standby else "STOPPED"
+            try:
+                self.write_heartbeat(
+                    final_state,
+                    next_sleep_minutes=0,
+                    extra={"exit_reason": standby_reason or "SIGNAL_OR_SHUTDOWN"},
+                )
+            except Exception as hb_exc:
+                logger.warning("Failed to write shutdown daemon_heartbeat: %s", hb_exc)
+            self.gateway.close()

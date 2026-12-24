@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import json
 import logging
 import math
@@ -14,7 +16,7 @@ import webbrowser
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
@@ -150,6 +152,8 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
         self._client = http_client
         self._owned_client: Optional[httpx.Client] = None
         self._token_lock = threading.RLock()
+        self._file_lock_depth: int = 0
+        self._file_lock_fd: Optional[int] = None
         self._tokens: Dict[str, Any] = {}
         self._tokens_mtime_ns: int = 0
         self._order_callback: Optional[Callable[[BrokerOrderUpdate], Any]] = None
@@ -213,30 +217,102 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
             if disk_mtime != self._tokens_mtime_ns:
                 self._load_tokens_from_disk()
 
-    def _save_tokens_to_disk(self) -> None:
+    @contextlib.contextmanager
+    def _file_token_lock(self) -> Iterator[None]:
+        """Re-entrant in-process RLock + cross-process fcntl.flock on `<token_path>.lock` (0o600)."""
         with self._token_lock:
+            acquired_here = False
+            if self._file_lock_depth == 0:
+                self.token_path.parent.mkdir(parents=True, exist_ok=True)
+                lock_path = Path(f"{self.token_path}.lock")
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    os.chmod(lock_path, 0o600)
+                except OSError:
+                    pass
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                except Exception:
+                    os.close(fd)
+                    raise
+                self._file_lock_fd = fd
+                acquired_here = True
+            self._file_lock_depth += 1
+            try:
+                yield
+            finally:
+                self._file_lock_depth -= 1
+                if acquired_here and self._file_lock_fd is not None:
+                    fd_to_close = self._file_lock_fd
+                    self._file_lock_fd = None
+                    try:
+                        fcntl.flock(fd_to_close, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd_to_close)
+
+    def _save_tokens_to_disk(self) -> None:
+        with self._file_token_lock():
             self.token_path.parent.mkdir(parents=True, exist_ok=True)
-            # If an external CLI process wrote a newer 7-day refresh_token to disk, preserve it before saving!
+            disk_remarks: Dict[str, str] = {}
             if self.token_path.exists():
                 try:
-                    st = self.token_path.stat()
-                    if st.st_mtime_ns != self._tokens_mtime_ns:
-                        disk_data = json.loads(self.token_path.read_text(encoding="utf-8"))
-                        if isinstance(disk_data, dict):
-                            disk_ref_exp = float(disk_data.get("refresh_expires_at") or 0.0)
-                            mem_ref_exp = float(self._tokens.get("refresh_expires_at") or 0.0)
-                            if disk_ref_exp > mem_ref_exp:
-                                for k in ("access_token", "refresh_token", "access_expires_at", "refresh_issued_at", "refresh_expires_at", "account_hash"):
-                                    if disk_data.get(k) is not None:
-                                        self._tokens[k] = disk_data[k]
+                    disk_data = json.loads(self.token_path.read_text(encoding="utf-8"))
+                    if isinstance(disk_data, dict):
+                        raw_disk_rem = disk_data.get("order_remarks")
+                        if isinstance(raw_disk_rem, dict):
+                            disk_remarks = {str(k): str(v) for k, v in raw_disk_rem.items()}
+                        if not self._tokens.get("account_hash") and disk_data.get("account_hash"):
+                            self._tokens["account_hash"] = str(disk_data["account_hash"]).strip()
+                            if not self.account_hash:
+                                self.account_hash = self._tokens["account_hash"]
+                        disk_bundle_ver = (
+                            float(disk_data.get("refresh_expires_at") or 0.0),
+                            float(disk_data.get("access_expires_at") or 0.0),
+                        )
+                        mem_bundle_ver = (
+                            float(self._tokens.get("refresh_expires_at") or 0.0),
+                            float(self._tokens.get("access_expires_at") or 0.0),
+                        )
+                        if disk_bundle_ver > mem_bundle_ver:
+                            for k in (
+                                "access_token",
+                                "refresh_token",
+                                "access_expires_at",
+                                "refresh_issued_at",
+                                "refresh_expires_at",
+                                "account_hash",
+                                "updated_at",
+                            ):
+                                if disk_data.get(k) is not None:
+                                    self._tokens[k] = disk_data[k]
                 except Exception:
                     pass
-            self._tokens["order_remarks"] = dict(list(self._order_remarks.items())[-500:])
-            tmp_path = self.token_path.with_suffix(".tmp")
-            tmp_path.write_text(json.dumps(self._tokens, indent=2) + "\n", encoding="utf-8")
-            os.chmod(tmp_path, 0o600)
-            tmp_path.replace(self.token_path)
-            os.chmod(self.token_path, 0o600)
+
+            merged_remarks = dict(disk_remarks)
+            merged_remarks.update(self._order_remarks)
+            self._order_remarks = dict(list(merged_remarks.items())[-500:])
+            self._tokens["order_remarks"] = dict(self._order_remarks)
+
+            tmp_path = (
+                self.token_path.parent
+                / f".{self.token_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            payload_bytes = (json.dumps(self._tokens, indent=2) + "\n").encode("utf-8")
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(payload_bytes)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, self.token_path)
+                os.chmod(self.token_path, 0o600)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
             try:
                 self._tokens_mtime_ns = self.token_path.stat().st_mtime_ns
             except OSError:
@@ -303,7 +379,7 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
         ref_now = time.time() if now_ts is None else now_ts
         expires_in = int(payload.get("expires_in") or 1800)
 
-        with self._token_lock:
+        with self._file_token_lock():
             self._tokens = {
                 "access_token": str(payload["access_token"]),
                 "refresh_token": str(payload["refresh_token"]),
@@ -322,8 +398,9 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
         return dict(self._tokens)
 
     def _ensure_valid_access_token(self, now_ts: Optional[float] = None) -> Optional[str]:
-        with self._token_lock:
-            self._sync_tokens_if_disk_newer()
+        with self._file_token_lock():
+            if self.token_path.exists():
+                self._load_tokens_from_disk()
             access_tok = str(self._tokens.get("access_token") or "")
             refresh_tok = str(self._tokens.get("refresh_token") or "")
             access_exp = float(self._tokens.get("access_expires_at") or 0.0)
@@ -593,11 +670,19 @@ class SchwabGatewayAdapter(BrokerExecutionAdapter):
                 return None
             oid = extract_order_id_from_location(resp.headers.get("Location", ""))
             if oid and remark:
-                with self._token_lock:
-                    self._order_remarks[oid] = remark
-                    self._tokens["order_remarks"] = dict(list(self._order_remarks.items())[-500:])
-                    if self._tokens.get("access_token"):
-                        self._save_tokens_to_disk()
+                try:
+                    with self._token_lock:
+                        self._order_remarks[oid] = remark
+                        self._tokens["order_remarks"] = dict(list(self._order_remarks.items())[-500:])
+                        if self._tokens.get("access_token"):
+                            self._save_tokens_to_disk()
+                except Exception as save_exc:
+                    logger.warning(
+                        "Schwab order %s submitted for %s, but persisting order_remarks failed: %s",
+                        oid,
+                        symbol,
+                        self._sanitize_err(save_exc),
+                    )
             return oid
         except Exception as exc:
             logger.error("Schwab place_limit_order error for %s: %s", symbol, self._sanitize_err(exc))

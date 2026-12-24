@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Iterable, Optional
@@ -190,6 +192,10 @@ class EarningsCalendarFeed:
     def _write_disk_cache(self, now: datetime, mapping: Dict[str, EarningsEvent]) -> None:
         if self.cache_path is None:
             return
+        tmp_path = (
+            self.cache_path.parent
+            / f".{self.cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
         try:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
@@ -200,6 +206,12 @@ class EarningsCalendarFeed:
                     for k, v in mapping.items()
                 },
             }
-            self.cache_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, indent=2))
+                fh.flush()
+            os.replace(tmp_path, self.cache_path)
         except Exception:
-            pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
