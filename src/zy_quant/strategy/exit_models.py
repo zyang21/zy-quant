@@ -140,6 +140,7 @@ class ScientificExitAndSizingEngine:
         tier: TierProfile,
         upcoming_earnings: Optional[EarningsEvent] = None,
         is_new_day: bool = True,
+        chandelier_atr_mult_override: Optional[float] = None,
     ) -> ExitAction:
         """
         Daily Multi-Week Swing Barrier Evaluator (Qlib `TopkDropout` Buffer-Hold Discipline):
@@ -239,7 +240,12 @@ class ScientificExitAndSizingEngine:
                 pos.breakeven_armed = True
 
         if pos.breakeven_armed and atr_1d > 0:
-            chand_stop = round(pos.highest_price - self.cfg.chandelier_atr_1d_multiplier * atr_1d, 2)
+            chand_mult = (
+                chandelier_atr_mult_override
+                if chandelier_atr_mult_override is not None and chandelier_atr_mult_override > 0
+                else self.cfg.chandelier_atr_1d_multiplier
+            )
+            chand_stop = round(pos.highest_price - chand_mult * atr_1d, 2)
             if peak_r >= 2.2:
                 floor_stop = round(
                     pos.entry_price + self.cfg.profit_lock_floor_ratio * (pos.highest_price - pos.entry_price),

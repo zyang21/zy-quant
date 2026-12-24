@@ -3,12 +3,14 @@ from __future__ import annotations
 from collections import Counter
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 import json
+import math
 import sqlite3
 from pathlib import Path
 from typing import Any, List
 
 from zy_quant.backtest.engine import BacktestEngine
 from zy_quant.config import AlpacaDataConfig, AppSettings, UniverseSecurity
+from zy_quant.fees import SchwabZeroFeeModel
 from zy_quant.gateway.alpaca_adapter import AlpacaMarketDataAdapter, build_causal_partial_1d_bar
 from zy_quant.gateway.yfinance_adapter import YahooMarketDataAdapter
 from zy_quant.intel.earnings_calendar import (
@@ -16,15 +18,21 @@ from zy_quant.intel.earnings_calendar import (
     classify_earnings_timestamp_et,
 )
 from zy_quant.intel.market_hours import ET_TZ, add_trading_days
+from zy_quant.intel.regime import DailyRegimeDetector
 from zy_quant.intel.universe_manager import (
     LIQUID_US_EQUITY_CANDIDATES,
     PointInTimeUniverseFilter,
     rebalance_universe_with_buffer,
 )
-from zy_quant.models import Bar, EarningsEvent, RegimeLight, SetupType
+from zy_quant.models import Bar, EarningsEvent, OpenPosition, RegimeLight, SetupType
 from zy_quant.risk.mandate_gate import resolve_single_asset_cap_pct
 from zy_quant.storage.bar_cache import HistoricalBarCache
 from zy_quant.storage.state_store import StateStore
+from zy_quant.strategy.adaptive import (
+    compute_adaptive_vol_thresholds,
+    compute_daily_efficiency_atr_mult,
+)
+from zy_quant.strategy.exit_models import ScientificExitAndSizingEngine
 from zy_quant.strategy.signals_swing import DailySwingSignalEngine
 
 
@@ -869,5 +877,413 @@ def test_historical_earnings_poison_bar_zero_lookahead(tmp_path: Path) -> None:
     assert res_poison.sweep_carry_usd == res_clean.sweep_carry_usd
     assert res_poison.trades == res_clean.trades
     assert res_poison.equity_curve == res_clean.equity_curve
+
+
+def test_adaptive_vol_and_kaufman_er_edge_cases() -> None:
+    """
+    Verifies causal adaptive challenger math & edge cases:
+      1. `compute_adaptive_vol_thresholds`: fallback on short history (< max(60, 2*vol_lookback)
+         rolling samples), strict `yellow < red` ordering, calm < volatile quantile scaling,
+         and clamping bounds `[14.0, 40.0]` / `[q80 + 4.0, 65.0]`.
+      2. `compute_daily_efficiency_atr_mult`: short history -> `base_mult (4.0)`,
+         straight-line trend `ER == 1.0 -> max_mult (5.0)`, oscillating chop `ER == 0.0 -> min_mult (3.0)`,
+         flat constant series `path_sum == 0 -> base_mult (4.0)`.
+      3. Default-off challenger wiring (`DailyRegimeDetector().use_adaptive_vol is False`)
+         and `step_daily_position(..., chandelier_atr_mult_override=...)`.
+    """
+    # Default-off challenger wiring
+    det = DailyRegimeDetector()
+    assert det.use_adaptive_vol is False
+
+    # Short history fallback: 79 closes -> 78 returns -> 59 rolling 20d vol samples (< 60)
+    short_series = [100.0 + i * 0.2 for i in range(79)]
+    assert compute_adaptive_vol_thresholds(short_series, fallback_yellow=27.5, fallback_red=37.5) == (27.5, 37.5)
+
+    # Calm synthetic series (252 closes, ~0.2% alternating moves) vs volatile series (~2.5% moves + spike)
+    calm_closes = [100.0]
+    for i in range(1, 260):
+        step = 0.0025 if i % 2 == 0 else -0.0018
+        calm_closes.append(calm_closes[-1] * math.exp(step))
+
+    vol_closes = [100.0]
+    for i in range(1, 260):
+        amp = 0.032 if i >= 215 else 0.015
+        step = amp if i % 2 == 0 else -amp * 0.92
+        vol_closes.append(vol_closes[-1] * math.exp(step))
+
+    calm_y, calm_r = compute_adaptive_vol_thresholds(calm_closes)
+    vol_y, vol_r = compute_adaptive_vol_thresholds(vol_closes)
+
+    assert 14.0 <= calm_y <= 40.0
+    assert calm_y + 4.0 <= calm_r <= 65.0
+    assert 14.0 <= vol_y <= 40.0
+    assert vol_y + 4.0 <= vol_r <= 65.0
+    assert calm_y < calm_r
+    assert vol_y < vol_r
+    assert vol_y > calm_y
+    assert vol_r > calm_r
+
+    # Kaufman Efficiency Ratio edge cases
+    assert compute_daily_efficiency_atr_mult([100.0] * 20) == 4.0  # len < lookback + 1 -> base_mult
+    trend_closes = [100.0 + float(i) for i in range(25)]
+    assert compute_daily_efficiency_atr_mult(trend_closes) == 5.0  # ER == 1.0 -> max_mult
+    chop_closes = [100.0 + (5.0 if i % 2 == 1 else 0.0) for i in range(21)]  # closes[-1]==closes[-21]==100
+    assert compute_daily_efficiency_atr_mult(chop_closes) == 3.0   # ER == 0.0 -> min_mult
+    flat_closes = [100.0] * 25
+    assert compute_daily_efficiency_atr_mult(flat_closes) == 4.0   # path_sum == 0 -> base_mult
+
+    # Chandelier override hook in `step_daily_position`: default None uses fixed 4.0x, override > 0 replaces it
+    settings = AppSettings.load()
+    exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, SchwabZeroFeeModel())
+    tier = settings.tiers_cfg.get_active("tier_10k")
+    bar = _make_daily_bar("NVDA", date(2025, 3, 10), 116.0, 120.0, 115.0, 119.0, 20_000_000)
+
+    def _mk_pos() -> OpenPosition:
+        return OpenPosition(
+            symbol="NVDA",
+            sector="Semiconductors",
+            shares=10.0,
+            initial_shares=10.0,
+            entry_price=100.0,
+            entry_time=datetime(2025, 2, 20, 20, 45, tzinfo=timezone.utc),
+            initial_stop=92.0,
+            current_stop=100.5,
+            highest_price=116.0,
+            risk_per_share=8.0,
+            breakeven_armed=True,
+            setup=SetupType.VCP_PIVOT_BREAKOUT.value,
+        )
+
+    pos_default = _mk_pos()
+    exit_eng.step_daily_position(pos_default, bar, atr_1d=2.0, tier=tier)
+    # Fixed 4.0x: highest=120.0, 120.0 - 4.0*2.0 = 112.0 (> floor 100 + 0.55*20 = 111.0)
+    assert pos_default.current_stop == 112.0
+
+    pos_tight = _mk_pos()
+    exit_eng.step_daily_position(pos_tight, bar, atr_1d=2.0, tier=tier, chandelier_atr_mult_override=3.0)
+    # Override 3.0x: 120.0 - 3.0*2.0 = 114.0
+    assert pos_tight.current_stop == 114.0
+
+
+def test_ablation_allowed_setups_isolation() -> None:
+    """
+    Verifies `DailySwingSignalEngine` setup ablation hooks:
+      - `allowed_setups={SetupType.VCP_PIVOT_BREAKOUT}` blocks PEAD / Pullback / Donchian
+        and emits only `VCP_PIVOT_BREAKOUT` (supporting both `SetupType` and `str` inputs).
+      - `allowed_setups=set()` blocks all setups and emits `None`.
+      - Per-call `evaluate_entry(..., allowed_setups=...)` overrides without mutating engine state.
+    """
+    settings = AppSettings.load()
+    days = _trading_days_series(date(2024, 1, 2), 90)
+    qqq_bars = [
+        _make_daily_bar("QQQ", d_val, 400.0 + i * 0.25, 401.0 + i * 0.25, 399.0 + i * 0.25, 400.0 + i * 0.25, 40_000_000)
+        for i, d_val in enumerate(days)
+    ]
+
+    # Build a synthetic VCP breakout on the final day (`days[-1]`):
+    # Stage-2 climb through idx 68, wide range idx 69..83 (ATR20 wide), tight contraction idx 84..88 (ATR5 <= 0.9*ATR20),
+    # breakout close above 20d pivot high on idx 89 with RVOL >= 1.30x and strong close in range.
+    vcp_bars: List[Bar] = []
+    for i, d_val in enumerate(days):
+        if i <= 68:
+            c = 100.0 + i * 0.45
+            vcp_bars.append(_make_daily_bar("VCPX", d_val, c - 0.3, c + 1.0, c - 1.0, c, 10_000_000))
+        elif i <= 83:
+            c = 132.0 + (0.6 if i % 2 == 0 else -0.6)
+            vcp_bars.append(_make_daily_bar("VCPX", d_val, c - 1.0, 136.0, 128.0, c, 10_000_000))
+        elif i <= 88:
+            c = 135.2
+            vcp_bars.append(_make_daily_bar("VCPX", d_val, 134.8, 135.8, 134.6, c, 8_000_000))
+        else:
+            vcp_bars.append(_make_daily_bar("VCPX", d_val, 135.8, 139.0, 135.5, 138.6, 25_000_000))
+
+    # Build a synthetic PEAD continuation on `days[-1]` (report idx 86 AMC -> react idx 87 -> hold idx 88 -> breakout idx 89)
+    pead_bars: List[Bar] = []
+    for i, d_val in enumerate(days):
+        if i <= 86:
+            c = 100.0 + i * 0.35
+            pead_bars.append(_make_daily_bar("PEADX", d_val, c - 0.3, c + 0.8, c - 0.8, c, 12_000_000))
+        elif i == 87:
+            pre_c = pead_bars[-1].close
+            c = pre_c * 1.06
+            pead_bars.append(_make_daily_bar("PEADX", d_val, pre_c * 1.04, c + 0.5, pre_c * 1.035, c, 12_000_000))
+        elif i == 88:
+            rb = pead_bars[-1]
+            pead_bars.append(_make_daily_bar("PEADX", d_val, rb.close, rb.high - 0.1, rb.low + 0.3, rb.close - 0.1, 11_000_000))
+        else:
+            rb = pead_bars[87]
+            c = rb.high + 1.5
+            pead_bars.append(_make_daily_bar("PEADX", d_val, rb.close, c + 0.4, rb.low + 0.6, c, 26_000_000))
+    pead_past = EarningsEvent("PEADX", days[86], "AMC")
+
+    # 1. Default engine (allowed_setups=None) emits VCP on VCPX and PEAD on PEADX
+    eng_all = DailySwingSignalEngine(
+        settings.strategy_cfg.entry, settings.strategy_cfg.regime, settings.strategy_cfg.swing
+    )
+    assert eng_all.allowed_setups is None
+    sig_vcp = eng_all.evaluate_entry(
+        symbol="VCPX",
+        sector="Technology",
+        regime_light=RegimeLight.GREEN,
+        watchlist_score=85.0,
+        stock_daily_bars=vcp_bars,
+        qqq_daily_bars=qqq_bars,
+        as_of_date=days[-1],
+        include_completed_as_of=True,
+    )
+    assert sig_vcp is not None and sig_vcp.setup == SetupType.VCP_PIVOT_BREAKOUT
+
+    sig_pead = eng_all.evaluate_entry(
+        symbol="PEADX",
+        sector="Semiconductors",
+        regime_light=RegimeLight.GREEN,
+        watchlist_score=85.0,
+        stock_daily_bars=pead_bars,
+        qqq_daily_bars=qqq_bars,
+        as_of_date=days[-1],
+        past_earnings=pead_past,
+        include_completed_as_of=True,
+    )
+    assert sig_pead is not None and sig_pead.setup == SetupType.PEAD_CONTINUATION
+
+    # 2. Engine restricted to `{SetupType.VCP_PIVOT_BREAKOUT}` emits VCP on VCPX and blocks PEAD on PEADX
+    eng_vcp_only = DailySwingSignalEngine(
+        settings.strategy_cfg.entry,
+        settings.strategy_cfg.regime,
+        settings.strategy_cfg.swing,
+        allowed_setups={SetupType.VCP_PIVOT_BREAKOUT},
+    )
+    sig_vcp_iso = eng_vcp_only.evaluate_entry(
+        symbol="VCPX",
+        sector="Technology",
+        regime_light=RegimeLight.GREEN,
+        watchlist_score=85.0,
+        stock_daily_bars=vcp_bars,
+        qqq_daily_bars=qqq_bars,
+        as_of_date=days[-1],
+        include_completed_as_of=True,
+    )
+    assert sig_vcp_iso is not None and sig_vcp_iso.setup == SetupType.VCP_PIVOT_BREAKOUT
+
+    sig_pead_blocked = eng_vcp_only.evaluate_entry(
+        symbol="PEADX",
+        sector="Semiconductors",
+        regime_light=RegimeLight.GREEN,
+        watchlist_score=85.0,
+        stock_daily_bars=pead_bars,
+        qqq_daily_bars=qqq_bars,
+        as_of_date=days[-1],
+        past_earnings=pead_past,
+        include_completed_as_of=True,
+    )
+    assert sig_pead_blocked is None
+
+    # 3. String normalization + empty-set isolation (`allowed_setups=set()` emits None)
+    eng_str = DailySwingSignalEngine(
+        settings.strategy_cfg.entry,
+        settings.strategy_cfg.regime,
+        settings.strategy_cfg.swing,
+        allowed_setups=["pead_continuation"],
+    )
+    assert eng_str.allowed_setups == {SetupType.PEAD_CONTINUATION}
+    assert (
+        eng_str.evaluate_entry(
+            symbol="VCPX",
+            sector="Technology",
+            regime_light=RegimeLight.GREEN,
+            watchlist_score=85.0,
+            stock_daily_bars=vcp_bars,
+            qqq_daily_bars=qqq_bars,
+            as_of_date=days[-1],
+            include_completed_as_of=True,
+        )
+        is None
+    )
+
+    eng_empty = DailySwingSignalEngine(
+        settings.strategy_cfg.entry,
+        settings.strategy_cfg.regime,
+        settings.strategy_cfg.swing,
+        allowed_setups=set(),
+    )
+    assert (
+        eng_empty.evaluate_entry(
+            symbol="VCPX",
+            sector="Technology",
+            regime_light=RegimeLight.GREEN,
+            watchlist_score=85.0,
+            stock_daily_bars=vcp_bars,
+            qqq_daily_bars=qqq_bars,
+            as_of_date=days[-1],
+            include_completed_as_of=True,
+        )
+        is None
+    )
+
+    # 4. Per-call override on `eng_all` blocks VCP without mutating `eng_all.allowed_setups`
+    assert (
+        eng_all.evaluate_entry(
+            symbol="VCPX",
+            sector="Technology",
+            regime_light=RegimeLight.GREEN,
+            watchlist_score=85.0,
+            stock_daily_bars=vcp_bars,
+            qqq_daily_bars=qqq_bars,
+            as_of_date=days[-1],
+            include_completed_as_of=True,
+            allowed_setups=set(),
+        )
+        is None
+    )
+    assert eng_all.allowed_setups is None
+
+
+def test_adaptive_challengers_poison_bar_zero_lookahead(tmp_path: Path) -> None:
+    """
+    Mandatory Poison-Bar Causality Regression Test for Adaptive Challengers:
+    Mutating `session_day`'s 16:00 ET `1d` close to `$0.01` leaves both:
+      1. `DailyRegimeDetector(..., use_adaptive_vol=True).evaluate_daily(..., include_completed_as_of=False)`
+      2. `BacktestEngine.run_swing(..., clock_mode="hybrid_1545", use_adaptive_vol=True, use_adaptive_chandelier=True)`
+    100% invariant (zero look-ahead), while leaving `BacktestEngine.swing_engine` unmutated.
+    """
+    settings = AppSettings.load()
+    settings.strategy_cfg.cash_sweep.enabled = False
+
+    # 120 trading days ensures >= 95 rolling 20d vol samples (well above the 60-sample fallback)
+    days = _trading_days_series(date(2024, 1, 2), 120)
+    breakout_idx = 110
+    session_idx = 118
+    session_day = days[session_idx]
+
+    qqq_1d: List[Bar] = []
+    spy_1d: List[Bar] = []
+    nvda_1d: List[Bar] = []
+    bars_15m: List[Bar] = []
+
+    q_px = 400.0
+    s_px = 475.0
+    for i, d_val in enumerate(days):
+        # Mild deterministic variation so rolling 20d vol spans non-degenerate quantiles
+        q_step = (0.0045 if i % 3 == 0 else -0.0012) + (0.0015 if i % 7 == 0 else 0.0)
+        q_px *= math.exp(q_step)
+        s_px *= math.exp(q_step * 0.85)
+        qqq_1d.append(_make_daily_bar("QQQ", d_val, q_px - 0.5, q_px + 1.2, q_px - 1.2, q_px, 40_000_000))
+        spy_1d.append(_make_daily_bar("SPY", d_val, s_px - 0.5, s_px + 1.2, s_px - 1.2, s_px, 50_000_000))
+
+        # NVDA: Stage-2 climb -> VCP breakout on idx 110 -> strong rally past +1.5R through session_idx
+        # so an open position exists with `breakeven_armed=True` and adaptive Chandelier executes on `session_day`
+        if i <= 90:
+            c = 100.0 + i * 0.45
+            nb = _make_daily_bar("NVDA", d_val, c - 0.3, c + 1.0, c - 1.0, c, 15_000_000)
+        elif i <= 104:
+            c = 141.0 + (0.5 if i % 2 == 0 else -0.5)
+            nb = _make_daily_bar("NVDA", d_val, c - 0.8, 145.0, 137.0, c, 15_000_000)
+        elif i < breakout_idx:
+            nb = _make_daily_bar("NVDA", d_val, 144.0, 144.9, 143.7, 144.4, 11_000_000)
+        elif i == breakout_idx:
+            nb = _make_daily_bar("NVDA", d_val, 144.8, 148.5, 144.6, 148.0, 35_000_000)
+        else:
+            prev_c = nvda_1d[-1].close
+            c = prev_c + 2.8
+            nb = _make_daily_bar("NVDA", d_val, prev_c + 0.3, c + 0.8, prev_c - 0.2, c, 18_000_000)
+        nvda_1d.append(nb)
+
+        if i >= 106:
+            bars_15m.extend(_make_15m_session_bars("QQQ", d_val, qqq_1d[-1].open, qqq_1d[-1].high, qqq_1d[-1].low, qqq_1d[-1].close, qqq_1d[-1].volume))
+            bars_15m.extend(_make_15m_session_bars("SPY", d_val, spy_1d[-1].open, spy_1d[-1].high, spy_1d[-1].low, spy_1d[-1].close, spy_1d[-1].volume))
+            bars_15m.extend(_make_15m_session_bars("NVDA", d_val, nb.open, nb.high, nb.low, nb.close, nb.volume))
+
+    def _poison_session(series: List[Bar]) -> List[Bar]:
+        return [
+            Bar(b.symbol, b.timestamp, 0.01, 0.01, 0.01, 0.01, 1.0) if idx_b == session_idx else b
+            for idx_b, b in enumerate(series)
+        ]
+
+    qqq_1d_poison = _poison_session(qqq_1d)
+    spy_1d_poison = _poison_session(spy_1d)
+    nvda_1d_poison = _poison_session(nvda_1d)
+
+    # 1. Direct `DailyRegimeDetector(..., use_adaptive_vol=True)` poison-bar invariance
+    dec_utc = datetime(session_day.year, session_day.month, session_day.day, 15, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
+    qqq_partial = build_causal_partial_1d_bar("QQQ", [b for b in bars_15m if b.symbol == "QQQ"], decision_ts_utc=dec_utc)
+    spy_partial = build_causal_partial_1d_bar("SPY", [b for b in bars_15m if b.symbol == "SPY"], decision_ts_utc=dec_utc)
+    nvda_partial = build_causal_partial_1d_bar("NVDA", [b for b in bars_15m if b.symbol == "NVDA"], decision_ts_utc=dec_utc)
+    assert qqq_partial is not None and spy_partial is not None and nvda_partial is not None
+
+    det_adapt = DailyRegimeDetector(
+        settings.strategy_cfg.regime, settings.strategy_cfg.swing, use_adaptive_vol=True
+    )
+    snap_clean = det_adapt.evaluate_daily(
+        qqq_daily=qqq_1d,
+        spy_daily=spy_1d,
+        universe_daily={"NVDA": nvda_1d},
+        as_of_date=session_day,
+        qqq_partial_bar=qqq_partial,
+        spy_partial_bar=spy_partial,
+        universe_partial_bars={"NVDA": nvda_partial},
+        include_completed_as_of=False,
+    )
+    snap_poison = det_adapt.evaluate_daily(
+        qqq_daily=qqq_1d_poison,
+        spy_daily=spy_1d_poison,
+        universe_daily={"NVDA": nvda_1d_poison},
+        as_of_date=session_day,
+        qqq_partial_bar=qqq_partial,
+        spy_partial_bar=spy_partial,
+        universe_partial_bars={"NVDA": nvda_partial},
+        include_completed_as_of=False,
+    )
+    assert snap_poison.light == snap_clean.light
+    assert snap_poison.vix_level == snap_clean.vix_level
+    assert snap_poison.qqq_price == snap_clean.qqq_price
+    assert snap_poison.qqq_sma50 == snap_clean.qqq_sma50
+    assert snap_poison.qqq_sma200 == snap_clean.qqq_sma200
+    assert snap_poison.breadth_above_sma50_pct == snap_clean.breadth_above_sma50_pct
+
+    # 2. Full `hybrid_1545` BacktestEngine poison-bar invariance with BOTH challengers active
+    cache_clean = HistoricalBarCache(tmp_path / "adapt_poison_clean.db")
+    cache_clean.upsert_bars("1d", qqq_1d + spy_1d + nvda_1d)
+    cache_clean.upsert_bars("15m", bars_15m)
+    bt_clean = BacktestEngine(
+        settings,
+        AlpacaMarketDataAdapter(alpaca_cfg=AlpacaDataConfig(api_key="", secret_key=""), bar_cache=cache_clean),
+    )
+    res_clean = bt_clean.run_swing(
+        tier_key="tier_10k",
+        symbols=["NVDA"],
+        start_date=days[108].isoformat(),
+        end_date=session_day.isoformat(),
+        clock_mode="hybrid_1545",
+        use_adaptive_vol=True,
+        use_adaptive_chandelier=True,
+    )
+    # Confirm BacktestEngine never mutates swing_engine persistently across runs
+    assert bt_clean.swing_engine.allowed_setups is None
+    assert bt_clean.swing_engine.regime_detector.use_adaptive_vol is False
+    # Confirm a real position was opened and appreciated cleanly through session_day
+    assert res_clean.net_pnl_usd > 0.0
+
+    cache_poison = HistoricalBarCache(tmp_path / "adapt_poison_mutated.db")
+    cache_poison.upsert_bars("1d", qqq_1d_poison + spy_1d_poison + nvda_1d_poison)
+    cache_poison.upsert_bars("15m", bars_15m)
+    bt_poison = BacktestEngine(
+        settings,
+        AlpacaMarketDataAdapter(alpaca_cfg=AlpacaDataConfig(api_key="", secret_key=""), bar_cache=cache_poison),
+    )
+    res_poison = bt_poison.run_swing(
+        tier_key="tier_10k",
+        symbols=["NVDA"],
+        start_date=days[108].isoformat(),
+        end_date=session_day.isoformat(),
+        clock_mode="hybrid_1545",
+        use_adaptive_vol=True,
+        use_adaptive_chandelier=True,
+    )
+
+    assert res_poison.final_equity_usd == res_clean.final_equity_usd
+    assert res_poison.net_pnl_usd == res_clean.net_pnl_usd
+    assert res_poison.trades == res_clean.trades
+    assert res_poison.equity_curve == res_clean.equity_curve
+
 
 

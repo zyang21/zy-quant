@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import List, Mapping, Optional, Sequence
+from typing import Collection, List, Mapping, Optional, Sequence, Set
 
 from zy_quant.config import EntryConfig, RegimeConfig, SwingPipelineConfig
 from zy_quant.intel.market_hours import (
@@ -28,6 +28,20 @@ from zy_quant.strategy.indicators import (
 
 def _bar_et_date(b: Bar) -> date:
     return daily_bar_session_date(b.timestamp)
+
+
+def _normalize_allowed_setups(
+    allowed_setups: Optional[Collection[SetupType | str]],
+) -> Optional[Set[SetupType]]:
+    if allowed_setups is None:
+        return None
+    normalized: Set[SetupType] = set()
+    for item in allowed_setups:
+        if isinstance(item, SetupType):
+            normalized.add(item)
+        else:
+            normalized.add(SetupType(str(item).strip().upper()))
+    return normalized
 
 
 def build_strictly_causal_daily_series(
@@ -76,12 +90,24 @@ class DailySwingSignalEngine:
         entry_cfg: EntryConfig,
         regime_cfg: RegimeConfig,
         swing_cfg: Optional[SwingPipelineConfig] = None,
+        allowed_setups: Optional[Collection[SetupType | str]] = None,
     ) -> None:
         from zy_quant.intel.regime import DailyRegimeDetector
 
         self.entry_cfg = entry_cfg
         self.swing_cfg = swing_cfg or SwingPipelineConfig()
+        self.allowed_setups: Optional[Set[SetupType]] = _normalize_allowed_setups(allowed_setups)
         self.regime_detector = DailyRegimeDetector(regime_cfg, self.swing_cfg)
+
+    def _is_setup_allowed(
+        self,
+        setup: SetupType,
+        allowed_override: Optional[Set[SetupType]] = None,
+        *,
+        has_override: bool = False,
+    ) -> bool:
+        active = allowed_override if has_override else self.allowed_setups
+        return active is None or setup in active
 
     def evaluate_regime(
         self,
@@ -94,6 +120,7 @@ class DailySwingSignalEngine:
         universe_partial_bars: Optional[Mapping[str, Optional[Bar]]] = None,
         vix_level: Optional[float] = None,
         include_completed_as_of: bool = False,
+        use_adaptive_vol: Optional[bool] = None,
     ) -> RegimeSnapshot:
         return self.regime_detector.evaluate_daily(
             qqq_daily=qqq_daily,
@@ -105,6 +132,7 @@ class DailySwingSignalEngine:
             universe_partial_bars=universe_partial_bars,
             vix_level=vix_level,
             include_completed_as_of=include_completed_as_of,
+            use_adaptive_vol=use_adaptive_vol,
         )
 
     def evaluate_entry(
@@ -122,8 +150,18 @@ class DailySwingSignalEngine:
         include_completed_as_of: bool = False,
         upcoming_earnings: Optional[EarningsEvent] = None,
         past_earnings: Optional[EarningsEvent] = None,
+        allowed_setups: Optional[Collection[SetupType | str]] = None,
     ) -> Optional[EntrySignal]:
         if regime_light == RegimeLight.RED:
+            return None
+
+        has_setup_override = allowed_setups is not None
+        eff_allowed = (
+            _normalize_allowed_setups(allowed_setups)
+            if has_setup_override
+            else self.allowed_setups
+        )
+        if eff_allowed is not None and not eff_allowed:
             return None
 
         s_bars = build_strictly_causal_daily_series(
@@ -199,7 +237,12 @@ class DailySwingSignalEngine:
             return None
 
         # --- Setup 4: PEAD Continuation (T+1..T+5 trading days after earnings reaction gap-up) ---
-        if eff_past is not None:
+        if (
+            self._is_setup_allowed(
+                SetupType.PEAD_CONTINUATION, eff_allowed, has_override=has_setup_override
+            )
+            and eff_past is not None
+        ):
             # AMC earnings react on the next NYSE trading day (`T+1` open); BMO reacts on `report_date`
             reaction_date = (
                 add_trading_days(eff_past.report_date, 1)
@@ -236,90 +279,100 @@ class DailySwingSignalEngine:
 
         # --- Setup 1: VCP Volatility-Contraction 20-Day Pivot Breakout ---
         prior_20 = s_bars[-21:-1]
-        pivot_high_20 = max(b.high for b in prior_20)
-        atr_5 = sum(b.high - b.low for b in s_bars[-6:-1]) / 5.0
-        atr_20 = sum(b.high - b.low for b in prior_20) / 20.0
-        vcp_tight = atr_5 <= atr_20 * 0.90
         strong_close_in_range = (curr.close - curr.low) >= 0.60 * max(0.01, curr.high - curr.low)
 
-        if (
-            vcp_tight
-            and curr.close > pivot_high_20
-            and prev.close <= pivot_high_20
-            and rvol_now >= 1.30
-            and strong_close_in_range
-            and rs_20 >= 0.0
+        if self._is_setup_allowed(
+            SetupType.VCP_PIVOT_BREAKOUT, eff_allowed, has_override=has_setup_override
         ):
-            return EntrySignal(
-                symbol=symbol,
-                sector=sector,
-                setup=SetupType.VCP_PIVOT_BREAKOUT,
-                timestamp=curr.timestamp,
-                entry_price=curr.close,
-                atr_14=atr_now,
-                vwap=ema21,
-                rvol=round(rvol_now, 2),
-                watchlist_score=watchlist_score,
-                rationale=(
-                    f"[{regime_light.value}] Daily VCP 20d breakout > ${pivot_high_20:.2f} "
-                    f"(ATR5/20={atr_5/max(0.01,atr_20):.2f}, RVOL={rvol_now:.2f}x)"
-                ),
-            )
+            pivot_high_20 = max(b.high for b in prior_20)
+            atr_5 = sum(b.high - b.low for b in s_bars[-6:-1]) / 5.0
+            atr_20 = sum(b.high - b.low for b in prior_20) / 20.0
+            vcp_tight = atr_5 <= atr_20 * 0.90
+
+            if (
+                vcp_tight
+                and curr.close > pivot_high_20
+                and prev.close <= pivot_high_20
+                and rvol_now >= 1.30
+                and strong_close_in_range
+                and rs_20 >= 0.0
+            ):
+                return EntrySignal(
+                    symbol=symbol,
+                    sector=sector,
+                    setup=SetupType.VCP_PIVOT_BREAKOUT,
+                    timestamp=curr.timestamp,
+                    entry_price=curr.close,
+                    atr_14=atr_now,
+                    vwap=ema21,
+                    rvol=round(rvol_now, 2),
+                    watchlist_score=watchlist_score,
+                    rationale=(
+                        f"[{regime_light.value}] Daily VCP 20d breakout > ${pivot_high_20:.2f} "
+                        f"(ATR5/20={atr_5/max(0.01,atr_20):.2f}, RVOL={rvol_now:.2f}x)"
+                    ),
+                )
 
         # --- Setup 2: Daily EMA21 Institutional Pullback & Reclaim ---
-        pulled_back_near_ema21 = (
-            abs(prev.low - ema21_series[-2]) <= 0.60 * atr_now
-            or abs(curr.low - ema21) <= 0.50 * atr_now
-        )
-        vol_contracted_on_dip = min(rvols[-2], rvols[-3]) <= 0.95
-        bullish_reclaim = (
-            curr.close > curr.open
-            and curr.close > prev.high
-            and curr.close >= ema9
-            and curr.close >= ema21
-            and ema21 > ema21_series[-6]
-        )
-        if pulled_back_near_ema21 and vol_contracted_on_dip and bullish_reclaim and rs_20 >= 0.01:
-            return EntrySignal(
-                symbol=symbol,
-                sector=sector,
-                setup=SetupType.DAILY_PULLBACK_EMA21,
-                timestamp=curr.timestamp,
-                entry_price=curr.close,
-                atr_14=atr_now,
-                vwap=ema21,
-                rvol=round(rvol_now, 2),
-                watchlist_score=watchlist_score,
-                rationale=(
-                    f"[{regime_light.value}] Daily EMA21 pullback reclaim @ ${curr.close:.2f} "
-                    f"(RS20={rs_20*100:+.1f}%, 1d ATR=${atr_now:.2f})"
-                ),
+        if self._is_setup_allowed(
+            SetupType.DAILY_PULLBACK_EMA21, eff_allowed, has_override=has_setup_override
+        ):
+            pulled_back_near_ema21 = (
+                abs(prev.low - ema21_series[-2]) <= 0.60 * atr_now
+                or abs(curr.low - ema21) <= 0.50 * atr_now
             )
+            vol_contracted_on_dip = min(rvols[-2], rvols[-3]) <= 0.95
+            bullish_reclaim = (
+                curr.close > curr.open
+                and curr.close > prev.high
+                and curr.close >= ema9
+                and curr.close >= ema21
+                and ema21 > ema21_series[-6]
+            )
+            if pulled_back_near_ema21 and vol_contracted_on_dip and bullish_reclaim and rs_20 >= 0.01:
+                return EntrySignal(
+                    symbol=symbol,
+                    sector=sector,
+                    setup=SetupType.DAILY_PULLBACK_EMA21,
+                    timestamp=curr.timestamp,
+                    entry_price=curr.close,
+                    atr_14=atr_now,
+                    vwap=ema21,
+                    rvol=round(rvol_now, 2),
+                    watchlist_score=watchlist_score,
+                    rationale=(
+                        f"[{regime_light.value}] Daily EMA21 pullback reclaim @ ${curr.close:.2f} "
+                        f"(RS20={rs_20*100:+.1f}%, 1d ATR=${atr_now:.2f})"
+                    ),
+                )
 
         # --- Setup 3: 20-Day Donchian Relative-Strength Breakout ---
-        highest_close_20 = max(b.close for b in prior_20)
-        if (
-            rs_60 >= 0.06
-            and rs_20 >= 0.02
-            and curr.close > highest_close_20
-            and prev.close <= highest_close_20
-            and rvol_now >= 1.20
-            and strong_close_in_range
+        if self._is_setup_allowed(
+            SetupType.DONCHIAN_20D_RS, eff_allowed, has_override=has_setup_override
         ):
-            return EntrySignal(
-                symbol=symbol,
-                sector=sector,
-                setup=SetupType.DONCHIAN_20D_RS,
-                timestamp=curr.timestamp,
-                entry_price=curr.close,
-                atr_14=atr_now,
-                vwap=ema21,
-                rvol=round(rvol_now, 2),
-                watchlist_score=watchlist_score,
-                rationale=(
-                    f"[{regime_light.value}] 20d Donchian RS breakout > ${highest_close_20:.2f} "
-                    f"(RS60={rs_60*100:+.1f}%, RVOL={rvol_now:.2f}x)"
-                ),
-            )
+            highest_close_20 = max(b.close for b in prior_20)
+            if (
+                rs_60 >= 0.06
+                and rs_20 >= 0.02
+                and curr.close > highest_close_20
+                and prev.close <= highest_close_20
+                and rvol_now >= 1.20
+                and strong_close_in_range
+            ):
+                return EntrySignal(
+                    symbol=symbol,
+                    sector=sector,
+                    setup=SetupType.DONCHIAN_20D_RS,
+                    timestamp=curr.timestamp,
+                    entry_price=curr.close,
+                    atr_14=atr_now,
+                    vwap=ema21,
+                    rvol=round(rvol_now, 2),
+                    watchlist_score=watchlist_score,
+                    rationale=(
+                        f"[{regime_light.value}] 20d Donchian RS breakout > ${highest_close_20:.2f} "
+                        f"(RS60={rs_60*100:+.1f}%, RVOL={rvol_now:.2f}x)"
+                    ),
+                )
 
         return None

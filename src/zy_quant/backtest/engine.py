@@ -4,7 +4,7 @@ import json
 import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dt_time, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional
 
 from zy_quant.config import AppSettings, UniverseSecurity
 from zy_quant.fees import FeeModelProtocol, build_fee_model_for_provider
@@ -20,11 +20,12 @@ from zy_quant.intel.market_hours import (
 )
 from zy_quant.intel.universe_manager import PointInTimeUniverseFilter
 from zy_quant.intel.watchlist_scorer import SwingWatchlistScorer
-from zy_quant.models import Bar, EarningsEvent, OpenPosition, OrderSide, RegimeLight
+from zy_quant.models import Bar, EarningsEvent, OpenPosition, OrderSide, RegimeLight, SetupType
 from zy_quant.risk.mandate_gate import (
     evaluate_pure_portfolio_risk,
     is_treasury_sweep_symbol,
 )
+from zy_quant.strategy.adaptive import compute_daily_efficiency_atr_mult
 from zy_quant.strategy.exit_models import ScientificExitAndSizingEngine
 from zy_quant.strategy.indicators import compute_wilder_atr_series
 from zy_quant.strategy.signals_swing import (
@@ -149,6 +150,9 @@ class BacktestEngine:
         earnings_events: Optional[
             HistoricalEarningsStore | Dict[str, EarningsEvent] | Dict[str, List[EarningsEvent]]
         ] = None,
+        allowed_setups: Optional[Collection[SetupType | str]] = None,
+        use_adaptive_vol: bool = False,
+        use_adaptive_chandelier: bool = False,
     ) -> BacktestResult:
         eff_clock = "hybrid_1545" if clock_mode == "hybrid_1545" else "1d"
         return self._run_swing_backtest(
@@ -160,6 +164,9 @@ class BacktestEngine:
             pit_filter=pit_filter,
             clock_mode=eff_clock,
             earnings_events=earnings_events,
+            allowed_setups=allowed_setups,
+            use_adaptive_vol=use_adaptive_vol,
+            use_adaptive_chandelier=use_adaptive_chandelier,
         )
 
     def run(
@@ -174,6 +181,9 @@ class BacktestEngine:
         earnings_events: Optional[
             HistoricalEarningsStore | Dict[str, EarningsEvent] | Dict[str, List[EarningsEvent]]
         ] = None,
+        allowed_setups: Optional[Collection[SetupType | str]] = None,
+        use_adaptive_vol: bool = False,
+        use_adaptive_chandelier: bool = False,
     ) -> BacktestResult:
         if clock_mode in ("1d", "hybrid_1545"):
             return self._run_swing_backtest(
@@ -185,6 +195,9 @@ class BacktestEngine:
                 pit_filter=pit_filter,
                 clock_mode=clock_mode,
                 earnings_events=earnings_events,
+                allowed_setups=allowed_setups,
+                use_adaptive_vol=use_adaptive_vol,
+                use_adaptive_chandelier=use_adaptive_chandelier,
             )
 
         # When clock_mode == "auto":
@@ -200,6 +213,9 @@ class BacktestEngine:
             pit_filter=pit_filter,
             clock_mode=chosen_clock,
             earnings_events=earnings_events,
+            allowed_setups=allowed_setups,
+            use_adaptive_vol=use_adaptive_vol,
+            use_adaptive_chandelier=use_adaptive_chandelier,
         )
         if res_swing.green_bars + res_swing.rest_bars > 0 or chosen_clock == "1d":
             return res_swing
@@ -212,6 +228,9 @@ class BacktestEngine:
             pit_filter=pit_filter,
             clock_mode="1d",
             earnings_events=earnings_events,
+            allowed_setups=allowed_setups,
+            use_adaptive_vol=use_adaptive_vol,
+            use_adaptive_chandelier=use_adaptive_chandelier,
         )
 
     def _run_swing_backtest(
@@ -226,6 +245,9 @@ class BacktestEngine:
         earnings_events: Optional[
             HistoricalEarningsStore | Dict[str, EarningsEvent] | Dict[str, List[EarningsEvent]]
         ] = None,
+        allowed_setups: Optional[Collection[SetupType | str]] = None,
+        use_adaptive_vol: bool = False,
+        use_adaptive_chandelier: bool = False,
     ) -> BacktestResult:
         """
         Dual-Clock Daily Swing Backtester (`swing_1d`):
@@ -629,13 +651,23 @@ class BacktestEngine:
                         symbol_daily[sym], as_of_date=cur_d, partial_today_bar=step_bar
                     )
                     atr_val = compute_wilder_atr_series(causal_d[-35:], 14)[-1] if causal_d else pos.entry_atr_1d
+                    causal_slice = causal_d
                 else:
                     pair = daily_by_date.get(sym, {}).get(cur_d)
                     if pair is None:
                         continue
                     d_idx, step_bar = pair
                     atr_val = sym_1d_atrs[sym][d_idx]
+                    causal_slice = symbol_daily[sym][: d_idx + 1]
 
+                chandelier_mult: Optional[float] = (
+                    compute_daily_efficiency_atr_mult(
+                        [b.close for b in causal_slice[-25:]],
+                        base_mult=self.exit_engine.cfg.chandelier_atr_1d_multiplier,
+                    )
+                    if use_adaptive_chandelier
+                    else None
+                )
                 pos.metadata["last_mark_price"] = step_bar.close
                 upcoming_pos_ev, _ = earnings_store.resolve_for_date(sym, cur_d)
                 act = self.exit_engine.step_daily_position(
@@ -645,6 +677,7 @@ class BacktestEngine:
                     tier=tier,
                     upcoming_earnings=upcoming_pos_ev,
                     is_new_day=True,
+                    chandelier_atr_mult_override=chandelier_mult,
                 )
                 if act.should_exit and act.shares_to_sell > 0:
                     _record_exit(
@@ -678,6 +711,7 @@ class BacktestEngine:
                 spy_partial_bar=spy_partial,
                 universe_partial_bars=uni_partials,
                 include_completed_as_of=include_today_1d,
+                use_adaptive_vol=use_adaptive_vol,
             )
             if regime.light == RegimeLight.GREEN:
                 green_days += 1
@@ -794,6 +828,7 @@ class BacktestEngine:
                         upcoming_earnings=upcoming_ev,
                         past_earnings=past_ev,
                         include_completed_as_of=include_today_1d,
+                        allowed_setups=allowed_setups,
                     )
                     if sig is None:
                         continue

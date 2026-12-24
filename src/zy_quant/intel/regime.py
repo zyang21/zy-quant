@@ -7,6 +7,7 @@ from typing import Mapping, Optional, Sequence
 from zy_quant.config import RegimeConfig, SwingPipelineConfig
 from zy_quant.intel.market_hours import daily_bar_session_date
 from zy_quant.models import Bar, RegimeLight, RegimeSnapshot
+from zy_quant.strategy.adaptive import compute_adaptive_vol_thresholds
 from zy_quant.strategy.indicators import compute_sma
 
 
@@ -20,11 +21,13 @@ class DailyRegimeDetector:
 
     def __init__(
         self,
-        regime_cfg: RegimeConfig,
+        regime_cfg: Optional[RegimeConfig] = None,
         swing_cfg: Optional[SwingPipelineConfig] = None,
+        use_adaptive_vol: bool = False,
     ) -> None:
-        self.cfg = regime_cfg
+        self.cfg = regime_cfg or RegimeConfig()
         self.swing_cfg = swing_cfg or SwingPipelineConfig()
+        self.use_adaptive_vol = bool(use_adaptive_vol)
 
     @staticmethod
     def _et_date(b: Bar) -> date:
@@ -57,6 +60,7 @@ class DailyRegimeDetector:
         universe_partial_bars: Optional[Mapping[str, Optional[Bar]]] = None,
         vix_level: Optional[float] = None,
         include_completed_as_of: bool = False,
+        use_adaptive_vol: Optional[bool] = None,
     ) -> RegimeSnapshot:
         now = datetime.now(timezone.utc)
         q_bars = self._slice_causal(qqq_daily, as_of_date, qqq_partial_bar, include_completed_as_of)
@@ -123,7 +127,18 @@ class DailyRegimeDetector:
                     var_r = sum((r - m_r) ** 2 for r in rets) / (len(rets) - 1)
                     vol_est = round(max(11.0, min(80.0, math.sqrt(var_r * 252.0) * 100.0 * 1.10)), 2)
 
-        if vol_est >= self.cfg.vix_red_threshold or (
+        adaptive_enabled = self.use_adaptive_vol if use_adaptive_vol is None else bool(use_adaptive_vol)
+        if adaptive_enabled:
+            yellow_thresh, red_thresh = compute_adaptive_vol_thresholds(
+                q_closes,
+                fallback_yellow=self.cfg.vix_yellow_threshold,
+                fallback_red=self.cfg.vix_red_threshold,
+            )
+        else:
+            yellow_thresh = self.cfg.vix_yellow_threshold
+            red_thresh = self.cfg.vix_red_threshold
+
+        if vol_est >= red_thresh or (
             q_px < q_sma200 and s_px < s_sma200 and breadth_pct < self.swing_cfg.breadth_red_pct
         ):
             return RegimeSnapshot(
@@ -151,7 +166,7 @@ class DailyRegimeDetector:
         if (
             q_px >= q_sma50
             and (q_sma50 >= q_sma200 * 0.995 or breadth_pct >= self.swing_cfg.breadth_green_pct)
-            and vol_est < self.cfg.vix_yellow_threshold
+            and vol_est < yellow_thresh
         ):
             return RegimeSnapshot(
                 light=RegimeLight.GREEN,
