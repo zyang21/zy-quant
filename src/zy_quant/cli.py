@@ -233,7 +233,6 @@ class QuantCLI:
         symbols_csv: Optional[str],
         as_json: bool,
         pit_csv: Optional[str] = None,
-        mode: Optional[str] = None,
         clock_mode: str = "auto",
         broker_fees: Optional[str] = None,
     ) -> None:
@@ -264,7 +263,6 @@ class QuantCLI:
             start_date=start_date,
             end_date=end_date,
             pit_filter=pit_filter,
-            mode=mode,
             clock_mode=clock_mode,
         )
 
@@ -480,15 +478,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_hist.add_argument("--orders", action="store_true", help="Also show raw order execution journal")
     p_hist.add_argument("--json", action="store_true")
 
-    p_bt = sub.add_parser("backtest", help="Run fee-accurate 15m strategy backtest over past window")
+    p_bt = sub.add_parser("backtest", help="Run fee-accurate daily swing strategy backtest over past window")
     p_bt.add_argument("--tier", default=None)
     p_bt.add_argument("--days", type=int, default=30)
     p_bt.add_argument("--from", dest="start_date", default=None, help="Start date YYYY-MM-DD")
     p_bt.add_argument("--to", dest="end_date", default=None, help="End date YYYY-MM-DD")
     p_bt.add_argument("--symbols", default=None, help="Comma-separated symbols (e.g. NVDA,MSFT)")
     p_bt.add_argument("--pit-csv", dest="pit_csv", default=None, help="Point-in-Time constituent CSV (symbol,start_date,end_date)")
-    p_bt.add_argument("--mode", default=None, choices=["swing_1d", "intraday_15m"], help="Strategy mode override")
-    p_bt.add_argument("--clock", dest="clock_mode", default="auto", choices=["auto", "1d", "hybrid_1545", "intraday_15m"], help="Backtest clock mode")
+    p_bt.add_argument("--clock", dest="clock_mode", default="auto", choices=["auto", "1d", "hybrid_1545"], help="Backtest clock mode")
     p_bt.add_argument("--broker-fees", dest="broker_fees", default=None, choices=list(VALID_BROKER_PROVIDERS), help="Broker fee schedule override")
     p_bt.add_argument("--json", action="store_true")
 
@@ -572,7 +569,6 @@ def main() -> None:
             symbols_csv=args.symbols,
             as_json=args.json,
             pit_csv=args.pit_csv,
-            mode=args.mode,
             clock_mode=args.clock_mode,
             broker_fees=args.broker_fees,
         )

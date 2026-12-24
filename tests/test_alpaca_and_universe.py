@@ -21,7 +21,7 @@ from zy_quant.intel.universe_manager import (
     PointInTimeUniverseFilter,
     rebalance_universe_with_buffer,
 )
-from zy_quant.intel.watchlist_scorer import ConservativeWatchlistScorer
+from zy_quant.intel.watchlist_scorer import SwingWatchlistScorer
 from zy_quant.storage.bar_cache import HistoricalBarCache
 
 
@@ -39,7 +39,7 @@ def test_universe_100_loaded_with_cross_sector_balance_and_gics_cap() -> None:
     assert {"Technology", "Semiconductors", "Financials", "Healthcare", "Industrials", "Energy", "Consumer", "Staples"} <= sectors
 
     # Verify GICS Sector Cap (max 3 per sector in Top 8) prevents Semiconductor crowding
-    scorer = ConservativeWatchlistScorer(settings.watchlist_cfg)
+    scorer = SwingWatchlistScorer(settings.watchlist_cfg, settings.strategy_cfg.swing)
     mock_rows = [
         {"symbol": f"SEMI{i}", "sector": "Semiconductors", "total_score": 90.0 - i, "passed_hard_filters": 1}
         for i in range(6)
@@ -198,14 +198,8 @@ def test_multi_month_backtest_above_58d_with_bar_cache_and_pit_filter(tmp_path: 
     pit = PointInTimeUniverseFilter.from_csv(pit_csv)
 
     bt = BacktestEngine(settings, adapter)
-    res_15m = bt.run(
-        tier_key="tier_10k", symbols=["NVDA", "JPM", "XOM"], days=110, pit_filter=pit, mode="intraday_15m"
-    )
-    assert (res_15m.green_bars + res_15m.rest_bars) > 1500  # > 60 trading days of 15m bars simulated!
-    assert all(t["symbol"] != "XOM" for t in res_15m.trades)
-
     res_1d = bt.run(
-        tier_key="tier_10k", symbols=["NVDA", "JPM", "XOM"], days=110, pit_filter=pit, mode="swing_1d", clock_mode="1d"
+        tier_key="tier_10k", symbols=["NVDA", "JPM", "XOM"], days=110, pit_filter=pit, clock_mode="1d"
     )
     assert (res_1d.green_bars + res_1d.rest_bars) == 110
     assert res_1d.data_source == "LOCAL_BAR_CACHE"

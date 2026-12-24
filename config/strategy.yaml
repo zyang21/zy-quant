@@ -1,6 +1,6 @@
-# 4-Step Strategy, Graduated Regime Governance, and Scientific Swing Exit Formulas
+# 4-Step Daily Swing Strategy, Graduated Regime Governance, and Scientific Swing Exit Formulas
 
-# Strategy Mode: "swing_1d" (4-Phase Multi-Week Swing Pipeline) | "intraday_15m" (Legacy 15m Loop)
+# Strategy Mode: "swing_1d" (4-Phase Multi-Week Swing Pipeline)
 mode: "swing_1d"
 
 swing:
@@ -31,64 +31,37 @@ regime:
   primary_benchmark: "QQQ"
   secondary_benchmark: "SPY"
   volatility_symbol: "^VIX"
-  daily_sma_period: 20
   vix_yellow_threshold: 28.0            # Caution regime -> Selective Alpha Leaders only (65% size)
   vix_red_threshold: 38.0               # Extreme panic regime -> Lock all new buys
-  sharp_intraday_drop_pct: -0.012       # QQQ intraday drop <= -1.2% -> RED light
   yellow_position_scale: 0.65           # Position scale for independent RS leaders during YELLOW regime
-  green_scan_interval_minutes: 15       # GREEN: Active trading & watchlist scan every 15 minutes
-  yellow_watchlist_interval_minutes: 45 # YELLOW: Watchlist refresh every 45m
-  rest_watchlist_interval_minutes: 120  # RED: Watchlist RS refresh every 2 hours
+  green_scan_interval_minutes: 15       # GREEN: Active pipeline check interval
+  yellow_watchlist_interval_minutes: 45 # YELLOW: Watchlist refresh interval
+  rest_watchlist_interval_minutes: 120  # RED: Defensive rest check interval
 
-# Step 3: 15-Minute Institutional Entry Setups
+# Step 3: Daily Swing Entry Parameters
 entry:
-  bar_timeframe: "15m"
   atr_period: 14
   ema_fast_period: 9
   ema_trend_period: 21
-  entry_start_hour_et: 10               # Avoid 09:30-10:00 opening whipsaw
-  entry_end_hour_et: 14                 # Block late-day (>14:30 ET) entries into overnight gap risk
-  entry_end_minute_et: 30
-  require_stock_above_sma20: true       # Only buy stocks in their own daily uptrend (Close >= 20d SMA)
   yellow_min_rs_outperformance: 0.015   # In YELLOW regime, stock must beat QQQ by >= +1.5% over 20 days
-  cooldown_hours_after_exit: 20         # Per-symbol cooldown to prevent same-day revenge churn
 
-  vwap_pullback:
-    enabled: true
-    min_morning_rvol: 1.5
-    max_pullback_rvol: 1.05
-    vwap_touch_band_atr: 0.35
-
-  opening_range_breakout:
-    enabled: true
-    orb_minutes: 30
-    min_breakout_rvol: 1.8
-    require_positive_big_order_flow: true
-
-# Step 4: Multi-Day / Multi-Week Swing Exit & Expectancy Math
+# Step 4: Multi-Week Daily Swing Exit & Expectancy Math
 exit_models:
-  # 1. Wilder ATR Initial Stop: Intraday 2.8x (4.0% cap) | Daily Swing 2.2x (9.0% cap)
-  atr_stop_multiplier: 2.8
+  # 1. Wilder 1d ATR Initial Stop: Daily Swing 2.2x (9.0% cap)
   initial_atr_1d_multiplier: 2.2
-  min_stop_pct: 0.015                   # Never place a hair-trigger <1.5% stop inside intraday noise
-  max_hard_stop_pct: 0.040              # Intraday hard stop cap (<= 4.0%)
+  min_stop_pct: 0.015                   # Never place a hair-trigger <1.5% stop
   swing_max_hard_stop_pct: 0.090        # Daily swing hard stop cap (<= 9.0% -> sizes ~25% notional @ 1.5% risk)
 
   # 2. Breakeven Ratchet + Progressive Profit-Lock Chandelier Exit
   breakeven_trigger_r: 1.5              # Lift stop above round-trip fees at +1.5R (avoids choking early swings while guarding winners)
-  chandelier_atr_multiplier: 2.8        # Intraday 15m Chandelier
   chandelier_atr_1d_multiplier: 4.0     # Multi-week 1d Chandelier trail
-  profit_lock_trigger_r: 1.8            # Once peak reaches +1.8R, lock at least 55% of peak open gain
   profit_lock_floor_ratio: 0.55
 
-  # 3. Time Barriers
-  time_stop_bars_15m: 52                # ~2 trading sessions (52 x 15m bars) in intraday_15m mode
+  # 3. Time Barrier
   time_stop_trading_days: 14            # ~3 weeks (14 trading days) in swing_1d mode if < +0.25R
-  time_stop_min_progress_r: 0.15
 
   # 4. Positive Mathematical Expectancy Gate
   assumed_base_win_rate: 0.48
-  expected_reward_atr_multiple: 6.5
   min_expectancy_r: 0.25
 
 # Operational Daemon & Safety Watchdogs

@@ -22,27 +22,6 @@ def compute_ema_series(values: Sequence[float], period: int) -> List[float]:
     return out
 
 
-def compute_session_vwap(bars: Sequence[Bar]) -> List[float]:
-    """Computes cumulative Typical-Price Volume-Weighted Average Price, resetting each trading day."""
-    out: List[float] = []
-    cum_pv = 0.0
-    cum_vol = 0.0
-    current_day = None
-
-    for b in bars:
-        b_day = b.timestamp.date()
-        if current_day != b_day:
-            current_day = b_day
-            cum_pv = 0.0
-            cum_vol = 0.0
-        typical_px = (b.high + b.low + b.close) / 3.0
-        vol = max(1.0, b.volume)
-        cum_pv += typical_px * vol
-        cum_vol += vol
-        out.append(cum_pv / cum_vol)
-    return out
-
-
 def compute_wilder_atr_series(bars: Sequence[Bar], period: int = 14) -> List[float]:
     """Wilder's smoothed Average True Range (ATR_14)."""
     if not bars:

@@ -39,13 +39,6 @@ hm = now_et.hour * 60 + now_et.minute
 close_t = session_close_time(d)
 close_m = close_t.hour * 60 + close_t.minute
 
-if settings.strategy_cfg.mode != "swing_1d":
-    if s.is_open or (s.phase == "PRE_MARKET" and s.minutes_until_open <= 45) or (close_m <= hm <= close_m + 15):
-        print(f"YES|{s.phase}|{s.et_now_str}|{s.minutes_until_open}")
-    else:
-        print(f"NO|{s.phase}|{s.et_now_str}|{s.minutes_until_open}")
-    sys.exit(0)
-
 # swing_1d Two-Window Filter (prevents false wakes at 10:20 EDT summer / 14:25 EST winter & 08:20 EST / 16:25 EDT):
 store = StateStore(settings.resolve_db_path())
 today_iso = d.isoformat()
@@ -140,8 +133,7 @@ if now_m < (9 * 60 + 10):
 if not sess.is_open and sess.phase != "PRE_MARKET":
     if now_m >= close_m + 5:
         if (
-            settings.strategy_cfg.mode != "swing_1d"
-            or store.has_completed_pipeline_phase(today_iso, "POST_CLOSE_SETTLEMENT")
+            store.has_completed_pipeline_phase(today_iso, "POST_CLOSE_SETTLEMENT")
             or now_m >= close_m + 35
         ):
             print(f"EXIT_IDLE_POST_CLOSE|{sess.et_now_str}")
@@ -153,8 +145,7 @@ if not sess.is_open and sess.phase != "PRE_MARKET":
 #    Only sleep midday when NOT an early-close half-day, OPEN_GAP_GUARD is completed,
 #    and 100% of open positions are whole-share (>= 1.0 sh) protected by server-side GTC stops!
 if (
-    settings.strategy_cfg.mode == "swing_1d"
-    and not is_early_close_day
+    not is_early_close_day
     and (9 * 60 + 50) <= now_m < (close_m - 40)
     and store.has_completed_pipeline_phase(today_iso, "OPEN_GAP_GUARD")
 ):

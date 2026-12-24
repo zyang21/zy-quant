@@ -56,7 +56,6 @@ from zy_quant.storage.bar_cache import HistoricalBarCache
 from zy_quant.storage.state_store import StateStore
 from zy_quant.strategy.base import StrategyPipelineProtocol
 from zy_quant.strategy.exit_models import ScientificExitAndSizingEngine
-from zy_quant.strategy.signals import IntradaySignalEngine
 from zy_quant.strategy.signals_swing import DailySwingSignalEngine
 
 
@@ -93,9 +92,7 @@ def test_strategy_protocol_conformance_and_phase_clock_early_close() -> None:
     swing_eng = DailySwingSignalEngine(
         settings.strategy_cfg.entry, settings.strategy_cfg.regime, settings.strategy_cfg.swing
     )
-    intra_eng = IntradaySignalEngine(settings.strategy_cfg.entry, settings.strategy_cfg.regime)
     assert isinstance(swing_eng, StrategyPipelineProtocol)
-    assert isinstance(intra_eng, StrategyPipelineProtocol)
 
     # Regular session Wednesday 2026-11-25
     assert resolve_swing_phase(datetime(2026, 11, 25, 9, 22, tzinfo=ET_TZ).astimezone(timezone.utc)) == PipelinePhase.PRE_OPEN_SYNC
@@ -305,10 +302,10 @@ def test_swing_poison_bar_zero_lookahead_and_dual_clock_backtester(tmp_path: Pat
     }
 
     bt_clean = BacktestEngine(settings, ad_clean).run(
-        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=40, mode="swing_1d", clock_mode="hybrid_1545", earnings_events=bt_earn
+        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=40, clock_mode="hybrid_1545", earnings_events=bt_earn
     )
     bt_poison = BacktestEngine(settings, ad_poison).run(
-        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=40, mode="swing_1d", clock_mode="hybrid_1545", earnings_events=bt_earn
+        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=40, clock_mode="hybrid_1545", earnings_events=bt_earn
     )
     assert bt_clean.clock_mode == "hybrid_1545"
     assert len(bt_clean.trades) >= 1  # Non-vacuous: real swing trades executed & closed!
@@ -319,7 +316,7 @@ def test_swing_poison_bar_zero_lookahead_and_dual_clock_backtester(tmp_path: Pat
 
     # 3. Clock-Parity Verification Gate (`< 0.3%` return drift between `1d` and `hybrid_1545`)!
     bt_1d_parity = BacktestEngine(settings, ad_clean).run(
-        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=40, mode="swing_1d", clock_mode="1d", earnings_events=bt_earn
+        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=40, clock_mode="1d", earnings_events=bt_earn
     )
     assert bt_1d_parity.clock_mode == "1d"
     assert len(bt_1d_parity.trades) >= 1
@@ -327,7 +324,7 @@ def test_swing_poison_bar_zero_lookahead_and_dual_clock_backtester(tmp_path: Pat
 
     # 4. Multi-month pure `1d` Primary Clock speed & coverage check
     bt_1d = BacktestEngine(settings, ad_clean).run(
-        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=180, mode="swing_1d", clock_mode="1d"
+        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=180, clock_mode="1d"
     )
     assert bt_1d.clock_mode == "1d"
     assert (bt_1d.green_bars + bt_1d.rest_bars) >= 150
@@ -902,7 +899,7 @@ def test_earnings_cache_resilience_amc_pead_yellow_sizing_and_web_swing_mode(tmp
     # Web strategy blueprint reflects `swing_1d`
     from zy_quant.web.app import ctx as web_ctx
 
-    bp = web_ctx.get_strategy_summary(mode_override="swing_1d")
+    bp = web_ctx.get_strategy_summary()
     assert bp["mode"] == "swing_1d"
     assert "GTC STOP" in bp["initial_stop_rule"]
 
@@ -977,7 +974,7 @@ def test_round2_rpc_failure_safety_phase_sleep_tier1k_and_hkd_isolation(tmp_path
         cache_1k.upsert_bars("1d", b1d)
     ad_1k = AlpacaMarketDataAdapter(AlpacaDataConfig(api_key="", secret_key=""), bar_cache=cache_1k)
     bt_1k = BacktestEngine(settings, ad_1k).run(
-        tier_key="tier_1k", symbols=["NVDA", "XOM"], days=90, mode="swing_1d", clock_mode="1d",
+        tier_key="tier_1k", symbols=["NVDA", "XOM"], days=90, clock_mode="1d",
         earnings_events={"NVDA": EarningsEvent("NVDA", date(2026, 11, 20), "AMC"), "XOM": EarningsEvent("XOM", date(2026, 11, 20), "AMC")},
     )
     assert bt_1k.total_fees_usd > 0.0  # Real swing orders executed on tier_1k!

@@ -487,7 +487,7 @@ def test_cash_t1_gfv_vs_settled_t0_stop_freedom_and_margin_pdt_guard(tmp_path: P
     # BacktestEngine runs cleanly with SchwabZeroFeeModel & Cash GFV tracking
     bt_bars = _make_uptrend_universe_1d(day2_eod)
     bt_res = BacktestEngine(settings, _StaticDailyAdapter(bt_bars)).run(
-        tier_key="tier_3k", symbols=["NVDA", "MSFT"], days=60, mode="swing_1d", clock_mode="1d"
+        tier_key="tier_3k", symbols=["NVDA", "MSFT"], days=60, clock_mode="1d"
     )
     assert bt_res.initial_equity_usd == 3000.0 and bt_res.final_equity_usd > 0
 
