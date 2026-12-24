@@ -106,24 +106,35 @@ class BacktestEngine:
             settings.strategy_cfg.exit_models, self.fee_model
         )
 
-    def _default_backtest_symbols(self, wide_data_available: bool) -> List[str]:
+    def _default_backtest_symbols(
+        self,
+        wide_data_available: bool,
+        pit_filter: Optional[PointInTimeUniverseFilter] = None,
+    ) -> List[str]:
         non_broad = [
             u for u in self.settings.watchlist_cfg.universe if u.sector != "Broad_ETF"
         ]
         if wide_data_available:
-            return [u.symbol for u in non_broad]
-        # Quota-safe cross-sector Core 12 when running without Alpaca keys
-        ordered = sorted(non_broad, key=lambda u: u.etf_core_score, reverse=True)
-        picked: List[str] = []
-        sec_counts: Dict[str, int] = {}
-        for u in ordered:
-            if sec_counts.get(u.sector, 0) >= 2:
-                continue
-            picked.append(u.symbol)
-            sec_counts[u.sector] = sec_counts.get(u.sector, 0) + 1
-            if len(picked) >= 12:
-                break
-        return picked
+            base_syms = [u.symbol for u in non_broad]
+        else:
+            # Quota-safe cross-sector Core 12 when running without Alpaca keys
+            ordered = sorted(non_broad, key=lambda u: u.etf_core_score, reverse=True)
+            base_syms = []
+            sec_counts: Dict[str, int] = {}
+            for u in ordered:
+                if sec_counts.get(u.sector, 0) >= 2:
+                    continue
+                base_syms.append(u.symbol)
+                sec_counts[u.sector] = sec_counts.get(u.sector, 0) + 1
+                if len(base_syms) >= 12:
+                    break
+        if pit_filter is not None and pit_filter.enabled:
+            excluded = {"QQQ", "SPY", "SGOV", "BIL"}
+            sweep_sym = (self.settings.strategy_cfg.cash_sweep.symbol or "SGOV").strip().upper()
+            excluded.add(sweep_sym)
+            pit_extras = [s for s in pit_filter.all_symbols() if s not in excluded]
+            return list(dict.fromkeys([*base_syms, *pit_extras]))
+        return base_syms
 
     def run_swing(
         self,
@@ -242,7 +253,8 @@ class BacktestEngine:
         )
         universe_map = {u.symbol: u for u in self.settings.watchlist_cfg.universe}
         target_symbols = symbols or self._default_backtest_symbols(
-            wide_data_available=(has_batch_api or wide_cached)
+            wide_data_available=(has_batch_api or wide_cached),
+            pit_filter=pit_filter,
         )
         all_syms = list(dict.fromkeys(["QQQ", "SPY", *target_symbols]))
 
@@ -681,7 +693,7 @@ class BacktestEngine:
                     if s in universe_map
                     else UniverseSecurity(
                         symbol=s,
-                        sector="Technology",
+                        sector=(pit_filter.get_sector(s) if pit_filter else None) or "Technology",
                         cik="",
                         etf_core_score=0.82,
                         baseline_inst_pct=0.72,

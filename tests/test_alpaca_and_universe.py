@@ -18,6 +18,7 @@ from zy_quant.gateway.alpaca_adapter import (
 from zy_quant.gateway.yfinance_adapter import YahooMarketDataAdapter
 from zy_quant.intel.earnings_calendar import EarningsCalendarFeed
 from zy_quant.intel.universe_manager import (
+    LIQUID_US_EQUITY_CANDIDATES,
     PointInTimeUniverseFilter,
     rebalance_universe_with_buffer,
 )
@@ -338,3 +339,47 @@ def test_surgical_head_delta_fetch_preserves_existing_cached_body(tmp_path: Path
     # Must stop at min_cached (2026-11-16), NOT re-download through 2026-11-25!
     assert requested_windows[0][1].startswith("2026-11-16")
     assert len(out["QQQ"]) == 3
+
+
+def test_rebalance_candidate_pool_replacement_and_min_inst_filter() -> None:
+    from zy_quant.config import UniverseSecurity
+
+    assert len(LIQUID_US_EQUITY_CANDIDATES) >= 25
+    for cand in LIQUID_US_EQUITY_CANDIDATES:
+        assert float(cand["baseline_inst_pct"]) >= 0.55
+        assert str(cand["symbol"]).isupper()
+        assert str(cand["sector"]) and not str(cand["sector"]).endswith("_ETF")
+
+    cur_uni = [
+        UniverseSecurity(symbol="NVDA", sector="Semiconductors", cik="0001045810", etf_core_score=0.98, baseline_inst_pct=0.67),
+        UniverseSecurity(symbol="CMG", sector="Consumer", cik="0001058090", etf_core_score=0.79, baseline_inst_pct=0.91),
+        UniverseSecurity(symbol="QQQ", sector="Broad_ETF", cik="0001067839", etf_core_score=1.00, baseline_inst_pct=0.75),
+    ]
+    gev_meta = next(c for c in LIQUID_US_EQUITY_CANDIDATES if c["symbol"] == "GEV")
+    metrics = [
+        # Omit baseline_inst_pct to verify incumbent fallback to existing.baseline_inst_pct (0.67)
+        {"symbol": "NVDA", "sector": "Semiconductors", "price": 140.0, "adv_60d_usd": 20_000_000_000.0},
+        # Post-split sub-$50 incumbent -> must be evicted
+        {"symbol": "CMG", "sector": "Consumer", "price": 37.0, "adv_60d_usd": 700_000_000.0, "baseline_inst_pct": 0.91},
+        # Low institutional ownership candidates (including falsy 0.0) -> must be rejected despite huge ADV
+        {"symbol": "MEME", "sector": "Consumer", "price": 120.0, "adv_60d_usd": 15_000_000_000.0, "baseline_inst_pct": 0.40},
+        {"symbol": "ZERO", "sector": "Technology", "price": 110.0, "adv_60d_usd": 14_000_000_000.0, "baseline_inst_pct": 0.0},
+        # Curated candidate pool replacement -> must enter
+        {**gev_meta, "price": 360.0, "adv_60d_usd": 1_800_000_000.0},
+    ]
+
+    rebalanced, summary = rebalance_universe_with_buffer(
+        cur_uni,
+        metrics,
+        target_equities_count=2,
+        min_institutional_pct=0.55,
+    )
+    eq_syms = [u.symbol for u in rebalanced if not u.sector.endswith("_ETF")]
+    etf_syms = [u.symbol for u in rebalanced if u.sector.endswith("_ETF")]
+    assert eq_syms == ["NVDA", "GEV"]
+    assert etf_syms == ["QQQ"]
+    assert summary.added == ["GEV"]
+    assert summary.removed == ["CMG"]
+    assert "MEME" not in eq_syms
+    assert "ZERO" not in eq_syms
+

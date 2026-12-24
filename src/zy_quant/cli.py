@@ -21,6 +21,7 @@ from zy_quant.gateway.yfinance_adapter import YahooMarketDataAdapter
 from zy_quant.intel.earnings_calendar import EarningsCalendarFeed
 from zy_quant.intel.market_hours import get_us_market_session
 from zy_quant.intel.universe_manager import (
+    LIQUID_US_EQUITY_CANDIDATES,
     PointInTimeUniverseFilter,
     rebalance_universe_with_buffer,
     save_universe_yaml,
@@ -399,24 +400,41 @@ class QuantCLI:
             return
 
         current = self.settings.watchlist_cfg.universe
-        eq_syms = [u.symbol for u in current if not u.sector.endswith("_ETF")]
-        bars_60d = adapter.get_bars_batch(eq_syms, timeframe="1d", days=65)
-        metrics = []
+        candidate_meta: dict[str, dict[str, object]] = {}
         for u in current:
             if u.sector.endswith("_ETF"):
                 continue
-            blist = bars_60d.get(u.symbol, [])
+            sym = u.symbol.strip().upper()
+            candidate_meta[sym] = {
+                "symbol": sym,
+                "sector": u.sector,
+                "cik": u.cik,
+                "etf_core_score": u.etf_core_score,
+                "baseline_inst_pct": u.baseline_inst_pct,
+            }
+        for cand in LIQUID_US_EQUITY_CANDIDATES:
+            sym = str(cand["symbol"]).strip().upper()
+            if sym not in candidate_meta:
+                candidate_meta[sym] = {
+                    "symbol": sym,
+                    "sector": str(cand["sector"]),
+                    "cik": str(cand.get("cik") or "0000000000"),
+                    "etf_core_score": float(cand.get("etf_core_score") or 0.80),
+                    "baseline_inst_pct": float(cand.get("baseline_inst_pct") or 0.72),
+                }
+
+        eq_syms = list(candidate_meta.keys())
+        bars_60d = adapter.get_bars_batch(eq_syms, timeframe="1d", days=65)
+        metrics = []
+        for sym, meta in candidate_meta.items():
+            blist = bars_60d.get(sym, [])
             if not blist:
                 continue
             recent = blist[-60:]
             adv_60 = sum(b.close * b.volume for b in recent) / len(recent)
             metrics.append(
                 {
-                    "symbol": u.symbol,
-                    "sector": u.sector,
-                    "cik": u.cik,
-                    "etf_core_score": u.etf_core_score,
-                    "baseline_inst_pct": u.baseline_inst_pct,
+                    **meta,
                     "price": recent[-1].close,
                     "adv_60d_usd": adv_60,
                 }

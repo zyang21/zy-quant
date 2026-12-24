@@ -1,10 +1,22 @@
 from __future__ import annotations
 
+from collections import Counter
+from datetime import date
 import sqlite3
 from pathlib import Path
+from typing import Any, List
 
-from zy_quant.config import AppSettings
+from zy_quant.backtest.engine import BacktestEngine
+from zy_quant.config import AlpacaDataConfig, AppSettings, UniverseSecurity
+from zy_quant.gateway.alpaca_adapter import AlpacaMarketDataAdapter
+from zy_quant.gateway.yfinance_adapter import YahooMarketDataAdapter
+from zy_quant.intel.universe_manager import (
+    LIQUID_US_EQUITY_CANDIDATES,
+    PointInTimeUniverseFilter,
+    rebalance_universe_with_buffer,
+)
 from zy_quant.risk.mandate_gate import resolve_single_asset_cap_pct
+from zy_quant.storage.bar_cache import HistoricalBarCache
 from zy_quant.storage.state_store import StateStore
 
 
@@ -233,3 +245,149 @@ def test_sqlite_legacy_columns_backward_compatible_load(tmp_path: Path) -> None:
     assert row["big_flow_score"] == 14.5
     assert row["insider_score"] == 8.0
     assert row["big_order_net_usd"] == 1250000.0
+
+
+def test_universe_100_hygiene_and_candidate_pool_replacement() -> None:
+    """
+    Verifies tracked `config/universe_100.yaml` meets all institutional hygiene invariants
+    (100 equities + 12 ETFs, CMG & BSX absent, max_per_sector <= 24, baseline_inst_pct >= 0.55)
+    and verifies `rebalance_universe_with_buffer` replaces sub-$50 equities from the curated
+    candidate pool while rejecting low institutional ownership (< 0.55).
+    """
+    settings = AppSettings.load()
+    uni = settings.watchlist_cfg.universe
+    equities = [u for u in uni if not u.sector.endswith("_ETF")]
+    etfs = [u for u in uni if u.sector.endswith("_ETF")]
+
+    assert len(uni) == 112
+    assert len(equities) == 100
+    assert len(etfs) == 12
+    eq_syms = {u.symbol for u in equities}
+    assert len(eq_syms) == 100
+    assert "CMG" not in eq_syms
+    assert "BSX" not in eq_syms
+
+    sec_counts = Counter(u.sector for u in equities)
+    assert max(sec_counts.values()) <= 24
+    assert all(u.baseline_inst_pct >= 0.55 for u in equities)
+
+    # Synthetic rebalance: evict sub-$50 CMG & BSX, reject <0.55 institutional ownership, promote candidate pool names
+    seed_uni = [
+        UniverseSecurity(symbol="MSFT", sector="Technology", cik="0000789019", etf_core_score=0.99, baseline_inst_pct=0.73),
+        UniverseSecurity(symbol="CMG", sector="Consumer", cik="0001058090", etf_core_score=0.79, baseline_inst_pct=0.91),
+        UniverseSecurity(symbol="BSX", sector="Healthcare", cik="0000885725", etf_core_score=0.80, baseline_inst_pct=0.89),
+        UniverseSecurity(symbol="XLK", sector="Sector_ETF", cik="0001064641", etf_core_score=0.95, baseline_inst_pct=0.82),
+    ]
+    pool_by_sym = {c["symbol"]: c for c in LIQUID_US_EQUITY_CANDIDATES}
+    metrics = [
+        {"symbol": "MSFT", "sector": "Technology", "price": 420.0, "adv_60d_usd": 9_000_000_000.0},
+        {"symbol": "CMG", "sector": "Consumer", "price": 37.5, "adv_60d_usd": 650_000_000.0, "baseline_inst_pct": 0.91},
+        {"symbol": "BSX", "sector": "Healthcare", "price": 46.5, "adv_60d_usd": 750_000_000.0, "baseline_inst_pct": 0.89},
+        {"symbol": "RETAIL", "sector": "Consumer", "price": 150.0, "adv_60d_usd": 5_000_000_000.0, "baseline_inst_pct": 0.42},
+        {**pool_by_sym["GEV"], "price": 350.0, "adv_60d_usd": 2_200_000_000.0},
+        {**pool_by_sym["PLTR"], "price": 95.0, "adv_60d_usd": 4_100_000_000.0},
+    ]
+
+    updated, summary = rebalance_universe_with_buffer(
+        seed_uni,
+        metrics,
+        target_equities_count=3,
+        min_institutional_pct=0.55,
+    )
+    updated_eq_syms = [u.symbol for u in updated if not u.sector.endswith("_ETF")]
+    assert set(updated_eq_syms) == {"MSFT", "GEV", "PLTR"}
+    assert summary.added == ["GEV", "PLTR"]
+    assert summary.removed == ["BSX", "CMG"]
+    assert any(u.symbol == "XLK" for u in updated)
+
+
+def test_pit_universe_2021_2026_schedule_and_backtest_ingestion(tmp_path: Path) -> None:
+    """
+    Verifies tracked `config/pit_universe_2021_2026.csv` gates post-2021 IPOs/additions,
+    includes 2021-2022 drawdown incumbents with true GICS sectors, remains backward-compatible
+    with 3-column CSVs, and wires PIT-only symbols + sectors into `BacktestEngine`.
+    """
+    settings = AppSettings.load()
+    pit_path = settings.root_dir / "config" / "pit_universe_2021_2026.csv"
+    pit = PointInTimeUniverseFilter.from_csv(pit_path)
+    assert pit.enabled is True
+
+    # Post-2021 IPO/spin-off/inclusion gating
+    assert pit.is_member_on("CEG", date(2022, 2, 1)) is False
+    assert pit.is_member_on("CEG", date(2022, 2, 2)) is True
+    assert pit.is_member_on("GEV", date(2024, 4, 1)) is False
+    assert pit.is_member_on("GEV", date(2024, 4, 2)) is True
+    assert pit.is_member_on("ARM", date(2023, 9, 13)) is False
+    assert pit.is_member_on("ARM", date(2023, 9, 14)) is True
+    assert pit.is_member_on("PLTR", date(2024, 9, 22)) is False
+    assert pit.is_member_on("PLTR", date(2024, 9, 23)) is True
+
+    # 2021-2022 incumbents active during 2021 bull & 2022 bear
+    for inc in ("PYPL", "ZM", "DOCU", "NFLX", "MRNA", "SHOP", "ROKU", "ENPH", "ALGN", "ETSY", "OKTA", "TWLO"):
+        assert pit.is_member_on(inc, date(2021, 6, 15)) is True
+        assert pit.is_member_on(inc, date(2022, 6, 15)) is True
+
+    # Delisted/removed-from-top-100 incumbents end at 2024-12-31 while PYPL/NFLX/SHOP remain open
+    assert pit.is_member_on("ZM", date(2025, 1, 2)) is False
+    assert pit.is_member_on("DOCU", date(2025, 1, 2)) is False
+    assert pit.is_member_on("PYPL", date(2025, 6, 2)) is True
+
+    # True GICS sectors exposed
+    assert pit.get_sector("PYPL") == "Financials"
+    assert pit.get_sector("MRNA") == "Healthcare"
+    assert pit.get_sector("ENPH") == "Energy"
+    assert pit.get_sector("ROKU") == "Communication"
+    assert pit.get_sector("ETSY") == "Consumer"
+
+    # Backward compatibility with legacy 3-column CSV (no `sector` header)
+    legacy_csv = tmp_path / "legacy_pit.csv"
+    legacy_csv.write_text("symbol,start_date,end_date\nPYPL,2021-01-01,\n", encoding="utf-8")
+    legacy_pit = PointInTimeUniverseFilter.from_csv(legacy_csv)
+    assert legacy_pit.all_symbols() == ["PYPL"]
+    assert legacy_pit.get_sector("PYPL") is None
+
+    # BacktestEngine._default_backtest_symbols merges PIT-only incumbents & excludes benchmarks/sweep
+    cache = HistoricalBarCache(tmp_path / "pit_bt.db")
+    adapter = AlpacaMarketDataAdapter(alpaca_cfg=AlpacaDataConfig(api_key="", secret_key=""), bar_cache=cache)
+    bt = BacktestEngine(settings, adapter)
+    default_syms = bt._default_backtest_symbols(True, pit)
+    for pit_only in ("PYPL", "ZM", "DOCU", "MRNA", "ENPH"):
+        assert pit_only in default_syms
+    for excluded in ("QQQ", "SPY", "SGOV", "BIL"):
+        assert excluded not in default_syms
+
+    # Verify BacktestEngine preserves PIT CSV GICS sectors instead of defaulting to "Technology"
+    small_pit_csv = tmp_path / "small_pit.csv"
+    small_pit_csv.write_text(
+        "symbol,start_date,end_date,sector\n"
+        "PYPL,2018-01-01,,Financials\n"
+        "MRNA,2018-01-01,,Healthcare\n"
+        "ENPH,2018-01-01,,Energy\n",
+        encoding="utf-8",
+    )
+    small_pit = PointInTimeUniverseFilter.from_csv(small_pit_csv)
+
+    for sym in ("QQQ", "SPY", "PYPL", "MRNA", "ENPH"):
+        cache.upsert_bars("1d", YahooMarketDataAdapter.generate_synthetic_bars(sym, "1d", days=160))
+
+    captured_sectors: dict[str, str] = {}
+    orig_rank = bt.swing_scorer.rank_swing_universe
+
+    def _spy_rank(*args: Any, **kwargs: Any) -> List[Any]:
+        uni_ov = kwargs.get("universe_override") or []
+        for u in uni_ov:
+            captured_sectors[u.symbol] = u.sector
+        return orig_rank(*args, **kwargs)
+
+    bt.swing_scorer.rank_swing_universe = _spy_rank  # type: ignore[method-assign]
+    bt.run_swing(
+        tier_key="tier_10k",
+        symbols=["PYPL", "MRNA", "ENPH"],
+        days=15,
+        pit_filter=small_pit,
+        clock_mode="1d",
+    )
+    assert captured_sectors.get("PYPL") == "Financials"
+    assert captured_sectors.get("MRNA") == "Healthcare"
+    assert captured_sectors.get("ENPH") == "Energy"
+
