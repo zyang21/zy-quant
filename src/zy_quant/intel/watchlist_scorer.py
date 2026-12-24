@@ -10,9 +10,7 @@ from zy_quant.intel.market_hours import (
 )
 from zy_quant.models import (
     Bar,
-    CapitalFlowSnapshot,
     EarningsEvent,
-    InsiderActivity,
     QuoteSnapshot,
     RegimeLight,
     WatchlistCandidate,
@@ -74,15 +72,12 @@ class SwingWatchlistScorer:
         qqq_daily_bars: Sequence[Bar],
         regime_light: RegimeLight,
         as_of_date: date,
-        capital_flows: Optional[Mapping[str, CapitalFlowSnapshot]] = None,
-        insiders: Optional[Mapping[str, InsiderActivity]] = None,
         earnings_events: Optional[Mapping[str, EarningsEvent]] = None,
         qqq_partial_bar: Optional[Bar] = None,
         partial_bars_map: Optional[Mapping[str, Optional[Bar]]] = None,
         include_completed_as_of: bool = False,
         universe_override: Optional[Sequence[UniverseSecurity]] = None,
     ) -> List[WatchlistCandidate]:
-        _ = (capital_flows, insiders)  # Ignored in swing_1d to guarantee 0% backtest-vs-live divergence
         earn_map = earnings_events or {}
         part_map = partial_bars_map or {}
         hf = self.cfg.hard_filters

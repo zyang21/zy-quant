@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
 from zy_quant.gateway.base import MarketDataAdapter
-from zy_quant.models import Bar, CapitalFlowSnapshot, QuoteSnapshot
+from zy_quant.models import Bar, QuoteSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -114,22 +114,6 @@ class YahooMarketDataAdapter(MarketDataAdapter):
             ask=round(last.close + half_spread, 2),
             avg_daily_dollar_vol=max(avg_dvol, 800_000_000.0),
             timestamp=last.timestamp,
-        )
-
-    def get_capital_flow(self, symbol: str) -> Optional[CapitalFlowSnapshot]:
-        """Approximates block flow from recent 15m up-volume vs down-volume."""
-        bars = self.get_bars(symbol, timeframe="15m", days=5)
-        if not bars:
-            return None
-        recent = bars[-16:]
-        inflow = sum(b.close * b.volume * 0.35 for b in recent if b.close >= b.open)
-        outflow = sum(b.close * b.volume * 0.35 for b in recent if b.close < b.open)
-        return CapitalFlowSnapshot(
-            symbol=symbol,
-            super_large_inflow=inflow * 0.45,
-            super_large_outflow=outflow * 0.45,
-            large_inflow=inflow * 0.55,
-            large_outflow=outflow * 0.55,
         )
 
     def get_vix_level(self) -> float:

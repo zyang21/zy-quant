@@ -141,9 +141,6 @@ class TierProfile(BaseModel):
     scale_out_fraction: float = 0.50
     scale_out_target_r: float = 2.0
     min_scale_out_notional_usd: float = 1500.0
-    enable_t0_eod_exit: bool = True
-    eod_weak_exit_below_r: Optional[float] = None
-    friday_min_cushion_r: Optional[float] = None
     enable_index_hedge: bool = False
     max_sector_weight_pct: float = 1.0
     max_single_equity_pct: float = 0.25

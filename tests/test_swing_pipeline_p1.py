@@ -893,8 +893,8 @@ def test_earnings_cache_resilience_amc_pead_yellow_sizing_and_web_swing_mode(tmp
     sig_200 = EntrySignal("META", "Communication", SetupType.VCP_PIVOT_BREAKOUT, datetime(2026, 11, 23, 20, 45, tzinfo=timezone.utc), 200.0, 5.5, 195.0, 1.6, 84.0, "test")
     plan_green, st_g = exit_eng.build_swing_position_plan(sig_200, 10000.0, 10000.0, tier_10k, position_scale=1.0)
     plan_yellow, st_y = exit_eng.build_swing_position_plan(sig_200, 10000.0, 10000.0, tier_10k, position_scale=0.65)
-    assert st_g == "APPROVED" and plan_green is not None and plan_green.shares == 8.0
-    assert st_y == "APPROVED" and plan_yellow is not None and plan_yellow.shares == 5.0
+    assert st_g == "APPROVED" and plan_green is not None and plan_green.shares == 12.0
+    assert st_y == "APPROVED" and plan_yellow is not None and plan_yellow.shares == 8.0
 
     # Web strategy blueprint reflects `swing_1d`
     from zy_quant.web.app import ctx as web_ctx
@@ -1124,7 +1124,7 @@ def test_round3_filled_gtc_stop_guard_cancel_safety_and_phantom_position_guard(t
 
     # Case A: `cancel_order` returns False -> full SELL must abort (0 `place_limit_order` calls, STOP-XOM-1 kept!)
     tier_10k = settings.tiers_cfg.get_active("tier_10k")
-    pipe._execute_eod_decision_dag(now_eod, target_d, "tier_10k", tier_10k, ["XOM"], check_edgar=False)
+    pipe._execute_eod_decision_dag(now_eod, target_d, "tier_10k", tier_10k, ["XOM"])
     assert sell_attempts == []
     assert store.get_positions()["XOM"].broker_stop_order_id == "STOP-XOM-1"
 
@@ -1146,7 +1146,7 @@ def test_round3_filled_gtc_stop_guard_cancel_safety_and_phantom_position_guard(t
         return res
 
     daemon.exit_engine.step_daily_position = _step_with_concurrent_jpm_close  # type: ignore[method-assign]
-    pipe._execute_eod_decision_dag(now_eod + timedelta(minutes=1), target_d, "tier_10k", tier_10k, ["XOM"], check_edgar=False)
+    pipe._execute_eod_decision_dag(now_eod + timedelta(minutes=1), target_d, "tier_10k", tier_10k, ["XOM"])
 
     final_positions = store.get_positions()
     assert "JPM" not in final_positions  # Closed JPM was NOT resurrected!
@@ -1245,7 +1245,7 @@ def test_round4_historical_gtc_rearm_zero_fill_stop_clear_partial_scale_out_and_
     daemon.gateway.place_limit_order = lambda sym, side, qty, px, remark="": (call_log.append(("SELL_LIM", qty)) or None)  # type: ignore[method-assign]
 
     tier_10k = settings.tiers_cfg.get_active("tier_10k")
-    pipe._execute_eod_decision_dag(now_t, target_d, "tier_10k", tier_10k, ["AVGO"], check_edgar=False)
+    pipe._execute_eod_decision_dag(now_t, target_d, "tier_10k", tier_10k, ["AVGO"])
     # Sequence MUST be: (1) reduce GTC stop to 10 sh -> (2) submit 10 sh LIMIT SELL (rejected) -> (3) restore GTC stop to 20 sh!
     assert call_log == [("STOP_QTY", 10.0), ("SELL_LIM", 10.0), ("STOP_QTY", 20.0)]
     assert store.get_positions()["AVGO"].broker_stop_order_id == "GTC-AVGO-20"
@@ -1570,7 +1570,7 @@ def test_round5_sip_cache_isolation_scoped_stop_reconcile_eod_retry_readonly_sca
     store_rat.upsert_position(
         OpenPosition("XOM", "Energy", 10.0, 10.0, 150.0, at_1545_utc - timedelta(days=5), 140.0, 140.0, 152.0, 10.0, broker_stop_order_id="GTC-OLD-140")
     )
-    pipe_rat._execute_eod_decision_dag(at_1545_utc, target_d, "tier_10k", tier_10k, ["XOM"], check_edgar=False)
+    pipe_rat._execute_eod_decision_dag(at_1545_utc, target_d, "tier_10k", tier_10k, ["XOM"])
     p_rat = store_rat.get_positions()["XOM"]
     assert p_rat.current_stop == 140.0  # Reverted because broker GTC stop modify RPC failed!
     assert p_rat.breakeven_armed is False
@@ -1583,9 +1583,8 @@ def test_shared_pure_risk_kernel_closed_form_sizing_and_zero_divergence_watchlis
          (including `limit_price` cushion, `0.5 * est_round_trip_fee`, and open `active_buys` without double-subtraction),
          `max_daily_loss_pct == 0.0` safety, and case-insensitive `open_positions`.
       2. `SwingWatchlistScorer` enforces calibrated `min_watch_score == 67.5` (`(62 - 18.20) / 0.65`)
-         and produces 100.0% identical scores whether `capital_flows` / `insiders` are populated or empty.
+         and produces 100.0% deterministic pure price/vol scores with zero ghost-weight divergence.
     """
-    from zy_quant.models import CapitalFlowSnapshot, InsiderActivity
     from zy_quant.risk.mandate_gate import (
         evaluate_pure_portfolio_risk,
         resolve_single_asset_cap_pct,
@@ -1641,13 +1640,6 @@ def test_shared_pure_risk_kernel_closed_form_sizing_and_zero_divergence_watchlis
     d_map = {"NVDA": nvda_d}
 
     bt_scored = scorer.rank_swing_universe({}, d_map, qqq_d, RegimeLight.GREEN, as_of)
-    live_scored = scorer.rank_swing_universe(
-        {},
-        d_map,
-        qqq_d,
-        RegimeLight.GREEN,
-        as_of,
-        capital_flows={"NVDA": CapitalFlowSnapshot("NVDA", 5e7, 1e7, 3e7, 1e7)},
-        insiders={"NVDA": InsiderActivity("NVDA", open_market_buy_count_14d=4)},
-    )
+    live_scored = scorer.rank_swing_universe({}, d_map, qqq_d, RegimeLight.GREEN, as_of)
     assert [(c.symbol, c.total_score) for c in bt_scored] == [(c.symbol, c.total_score) for c in live_scored]
+    assert all(c.big_flow_component_score == 0.0 and c.insider_component_score == 0.0 for c in bt_scored)

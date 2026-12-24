@@ -20,7 +20,6 @@ from zy_quant.intel.market_hours import ET_TZ, add_trading_days
 from zy_quant.models import (
     Bar,
     BrokerOrderUpdate,
-    CapitalFlowSnapshot,
     OrderSide,
     OrderStatus,
     PositionPlan,
@@ -172,15 +171,6 @@ class FakeAsyncBrokerGateway(MarketDataAdapter, BrokerExecutionAdapter):
             ask=round(px + 0.02, 2),
             avg_daily_dollar_vol=2_000_000_000.0,
             timestamp=datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc),
-        )
-
-    def get_capital_flow(self, symbol: str) -> Optional[CapitalFlowSnapshot]:
-        return CapitalFlowSnapshot(
-            symbol=symbol,
-            super_large_inflow=5_000_000.0,
-            super_large_outflow=1_000_000.0,
-            large_inflow=3_000_000.0,
-            large_outflow=1_000_000.0,
         )
 
     def get_vix_level(self) -> float:

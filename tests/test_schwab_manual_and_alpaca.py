@@ -60,9 +60,6 @@ class _StaticDailyAdapter(MarketDataAdapter):
         px = blist[-1].close
         return QuoteSnapshot(symbol, px, px - 0.02, px + 0.02, 1_500_000_000.0, blist[-1].timestamp)
 
-    def get_capital_flow(self, symbol: str) -> None:
-        return None
-
     def get_vix_level(self) -> float:
         return 16.5
 
@@ -499,7 +496,7 @@ def test_review_round1_all_findings_regression_suite(tmp_path: Path) -> None:
       - #2: Schwab & AlpacaPaper `get_open_positions()` emit `avg_price` -> `reconcile_broker_positions` adopts non-zero stop.
       - #3: Partial fill on `REPLACED` parent stop (`9001` -> `9002`) settles delta shares & syncs active child stop qty.
       - #4: Schwab `order_remarks` persists to `.schwab_tokens.json` & `find_order_for_broker_update` recovers `PENDING` crash.
-      - #5: `refresh_watchlist` decoupled from `gateway.get_capital_flow` & `PortfolioAnalyticsService` reads `REAL` Schwab NAV.
+      - #5: Watchlist scoring uses pure daily price/vol bars & `PortfolioAnalyticsService` reads `REAL` Schwab NAV.
       - #7: Empty QQQ RTH fallback uses `T-1` trading day & skips positions opened after `completed_as_of`.
       - #8: `cancel_order` returns `False` when order stays `WORKING` & Schwab `PUT` without `Location` fails closed.
       - #10: Realized Schwab BUY fill records `$0.00` hard fee (`slippage_bps=0.0`, zero synthetic slippage double-count).

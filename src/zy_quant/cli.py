@@ -465,7 +465,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_daemon = sub.add_parser("daemon", help="Run headless 24/7 background trading daemon")
     p_daemon.add_argument("--tier", default=None)
     p_daemon.add_argument("--once", action="store_true")
-    p_daemon.add_argument("--edgar", action="store_true")
 
     p_hist = sub.add_parser("history", help="Query closed trades & execution journal across time windows")
     p_hist.add_argument("--env", default=None, choices=["SIMULATE", "REAL"], help="Query SIMULATE or REAL ledger")
@@ -543,7 +542,7 @@ def main() -> None:
         daemon = TradingDaemon(cli.settings)
         if args.once:
             daemon.startup_reconcile()
-            out = daemon.step_scheduled(tier_override=args.tier, check_edgar=args.edgar, force_when_closed=True)
+            out = daemon.step_scheduled(tier_override=args.tier, force_when_closed=True)
             print(json.dumps(out, indent=2, ensure_ascii=False))
             daemon.gateway.close()
         else:

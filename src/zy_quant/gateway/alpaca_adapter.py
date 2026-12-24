@@ -13,7 +13,7 @@ import httpx
 from zy_quant.config import AlpacaDataConfig, resolve_outbound_proxy_url
 from zy_quant.gateway.base import MarketDataAdapter
 from zy_quant.intel.market_hours import is_trading_day, session_close_time
-from zy_quant.models import Bar, CapitalFlowSnapshot, QuoteSnapshot
+from zy_quant.models import Bar, QuoteSnapshot
 from zy_quant.storage.bar_cache import HistoricalBarCache
 
 logger = logging.getLogger(__name__)
@@ -575,23 +575,6 @@ class AlpacaMarketDataAdapter(MarketDataAdapter):
             return snaps[symbol.upper()]
         if self.fallback is not None:
             return self.fallback.get_quote(symbol)
-        return None
-
-    def get_capital_flow(self, symbol: str) -> Optional[CapitalFlowSnapshot]:
-        bars = self.get_bars(symbol, timeframe="15m", days=3)
-        if bars:
-            recent = bars[-16:]
-            inflow = sum(b.close * b.volume * 0.35 for b in recent if b.close >= b.open)
-            outflow = sum(b.close * b.volume * 0.35 for b in recent if b.close < b.open)
-            return CapitalFlowSnapshot(
-                symbol=symbol,
-                super_large_inflow=inflow * 0.45,
-                super_large_outflow=outflow * 0.45,
-                large_inflow=inflow * 0.55,
-                large_outflow=outflow * 0.55,
-            )
-        if self.fallback is not None:
-            return self.fallback.get_capital_flow(symbol)
         return None
 
     def get_vix_level(self) -> float:

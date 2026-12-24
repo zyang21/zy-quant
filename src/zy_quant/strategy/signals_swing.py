@@ -12,7 +12,6 @@ from zy_quant.intel.market_hours import (
 )
 from zy_quant.models import (
     Bar,
-    CapitalFlowSnapshot,
     EarningsEvent,
     EntrySignal,
     RegimeLight,
@@ -119,7 +118,6 @@ class DailySwingSignalEngine:
         as_of_date: date,
         partial_today_bar: Optional[Bar] = None,
         qqq_partial_bar: Optional[Bar] = None,
-        capital_flow: Optional[CapitalFlowSnapshot] = None,
         recent_earnings: Optional[EarningsEvent] = None,
         include_completed_as_of: bool = False,
     ) -> Optional[EntrySignal]:

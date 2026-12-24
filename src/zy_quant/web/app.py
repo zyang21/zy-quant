@@ -107,7 +107,9 @@ class ControlCenterApplication:
         while self.auto_loop_enabled:
             try:
                 res = await asyncio.to_thread(
-                    self.daemon.step_scheduled, self.settings.active_tier_key, False, False
+                    self.daemon.step_scheduled,
+                    tier_override=self.settings.active_tier_key,
+                    force_when_closed=False,
                 )
                 if res.get("phase") == "MARKET_CLOSED" or not res.get("market_open", True):
                     if not was_closed_logged:
@@ -511,7 +513,6 @@ def get_backend_logs(
 def trigger_manual_scan() -> Dict[str, Any]:
     cycle = ctx.daemon.step_scheduled(
         tier_override=ctx.settings.active_tier_key,
-        check_edgar=False,
         force_when_closed=True,
     )
     ctx.logger.info(

@@ -15,7 +15,6 @@ from zy_quant.gateway.base import MarketDataAdapter
 from zy_quant.gateway.factory import create_broker_gateway
 from zy_quant.gateway.yfinance_adapter import YahooMarketDataAdapter
 from zy_quant.intel.earnings_calendar import EarningsCalendarFeed
-from zy_quant.intel.edgar_form4 import SecEdgarForm4Scanner
 from zy_quant.intel.market_hours import ET_TZ
 from zy_quant.models import (
     BrokerOrderUpdate,
@@ -85,7 +84,6 @@ class TradingDaemon:
             settings.runtime_cfg.broker_provider
         )
 
-        self.edgar_scanner = SecEdgarForm4Scanner()
         self.earnings_feed = EarningsCalendarFeed(
             cache_path=settings.root_dir / "data" / "cache" / "earnings_calendar.json"
         )
@@ -1147,7 +1145,6 @@ class TradingDaemon:
     def step_scheduled(
         self,
         tier_override: Optional[str] = None,
-        check_edgar: bool = False,
         force_when_closed: bool = False,
         now_override: Optional[datetime] = None,
     ) -> Dict[str, Any]:
@@ -1156,7 +1153,6 @@ class TradingDaemon:
             now_utc=now_override,
             tier_override=tier_override,
             force_eod_when_closed=force_when_closed,
-            check_edgar=check_edgar,
         )
 
     def run_forever(self, tier_override: Optional[str] = None) -> None:

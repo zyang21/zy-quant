@@ -5,7 +5,6 @@ from typing import Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 from zy_quant.models import (
     Bar,
-    CapitalFlowSnapshot,
     EarningsEvent,
     EntrySignal,
     RegimeLight,
@@ -44,6 +43,5 @@ class StrategyPipelineProtocol(Protocol):
         qqq_daily_bars: Sequence[Bar],
         as_of_date: date,
         partial_today_bar: Optional[Bar] = None,
-        capital_flow: Optional[CapitalFlowSnapshot] = None,
         recent_earnings: Optional[EarningsEvent] = None,
     ) -> Optional[EntrySignal]: ...

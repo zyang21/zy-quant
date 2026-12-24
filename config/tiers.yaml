@@ -5,13 +5,13 @@ active_tier: tier_3k
 
 tiers:
   tier_1k:
-    label: "Tier 1 — Plumbing & Smoke Test ($1,000)"
+    label: "Tier 1 — Smoke-Test / Plumbing Tier ($1,000)"
     reference_equity_usd: 1000.0
     max_concurrent_positions: 1
     max_position_pct: 0.95             # Single-slot live plumbing / callback verification tier
     min_order_notional_usd: 450.0
     allow_fractional_shares: true      # Enables <1 share fractional sizing on high-priced leaders
-    risk_per_trade_pct: 0.020          # Max $20 (2.0%) risk per trade so whole-share sizing isn't starved
+    risk_per_trade_pct: 0.020          # Max $20 (2.0%) risk per trade so sizing isn't starved
     max_daily_loss_pct: 0.025          # -2.5% daily hard circuit breaker
     max_trades_per_day: 2
     max_trades_per_week: 3
@@ -19,15 +19,12 @@ tiers:
     edge_to_fee_multiple: 6.5
     allow_overnight_hold: true
     enable_scale_out: false
-    enable_t0_eod_exit: true
-    eod_weak_exit_below_r: -0.65
-    friday_min_cushion_r: -0.35
     enable_index_hedge: false
     max_sector_weight_pct: 1.00
     order_protection_bps: 6.0
 
   tier_3k:
-    label: "Tier 3k — Starter Swing ($3,000 Cash)"
+    label: "Tier 3k — Starter Swing ($3,000)"
     reference_equity_usd: 3000.0
     max_concurrent_positions: 3
     max_position_pct: 0.36             # Up to ~$1,080 per slot across 3 uncorrelated positions
@@ -46,9 +43,6 @@ tiers:
     scale_out_fraction: 0.50
     scale_out_target_r: 1.8
     min_scale_out_notional_usd: 450.0
-    enable_t0_eod_exit: false
-    eod_weak_exit_below_r: null
-    friday_min_cushion_r: null
     enable_index_hedge: false
     max_sector_weight_pct: 0.75
     enforce_swing_caps: true
@@ -58,25 +52,25 @@ tiers:
     label: "Tier 2 — Multi-Slot Swing + Scale-Out ($10,000)"
     reference_equity_usd: 10000.0
     max_concurrent_positions: 3
-    max_position_pct: 0.40             # ~$3,300 - $4,000 per trade
-    min_order_notional_usd: 2500.0
+    max_position_pct: 0.35             # Up to $3,500 per position across 3 uncorrelated leaders
+    max_single_equity_pct: 0.35        # Aligned with max_position_pct to prevent silent 25% clamping
+    max_sector_etf_pct: 0.35
+    min_order_notional_usd: 1000.0     # Zero-commission Schwab swing floor
     allow_fractional_shares: false
-    risk_per_trade_pct: 0.010          # Max 1.0% ($100) equity risk per trade
+    risk_per_trade_pct: 0.015          # Max 1.5% ($150) equity risk per swing trade
     max_daily_loss_pct: 0.020          # -2.0% ($200) daily hard circuit breaker
     max_trades_per_day: 3
-    max_trades_per_week: 12
+    max_trades_per_week: 6
     min_expected_move_pct: 0.012       # >= 1.2% expected move
-    edge_to_fee_multiple: 8.0
+    edge_to_fee_multiple: 6.5
     allow_overnight_hold: true
     enable_scale_out: true             # Lock 50% profit at +1.8R, trail 50% risk-free!
     scale_out_fraction: 0.50
     scale_out_target_r: 1.8
-    min_scale_out_notional_usd: 1500.0 # Only split sell leg when >= $1,500 notional so $2 min fee is < 13 bps
-    enable_t0_eod_exit: true           # Defensive T+0 overnight/weekend shield
-    eod_weak_exit_below_r: -0.65       # Cut broken day-0 setups (< -0.65R) before overnight gap-down risk
-    friday_min_cushion_r: -0.35        # Cut losing setups (< -0.35R) before weekend gap risk
+    min_scale_out_notional_usd: 1000.0
     enable_index_hedge: false
     max_sector_weight_pct: 0.70
+    enforce_swing_caps: true
     order_protection_bps: 5.0
 
   tier_25k:
@@ -99,9 +93,6 @@ tiers:
     scale_out_fraction: 0.50
     scale_out_target_r: 1.8
     min_scale_out_notional_usd: 1000.0
-    enable_t0_eod_exit: false
-    eod_weak_exit_below_r: null
-    friday_min_cushion_r: null
     enable_index_hedge: false
     max_sector_weight_pct: 0.55
     enforce_swing_caps: true
@@ -110,24 +101,24 @@ tiers:
   tier_100k:
     label: "Tier 3 — Pro Multi-Position & Scale-Out ($100,000)"
     reference_equity_usd: 100000.0
-    max_concurrent_positions: 6
-    max_position_pct: 0.20             # ~$15,000 - $20,000 per trade
-    min_order_notional_usd: 8000.0
+    max_concurrent_positions: 5
+    max_position_pct: 0.22             # Up to $22,000 per position across 5 uncorrelated leaders
+    max_single_equity_pct: 0.22
+    max_sector_etf_pct: 0.35
+    min_order_notional_usd: 4000.0
     allow_fractional_shares: false
-    risk_per_trade_pct: 0.0075         # 0.75% ($750) equity risk per trade
+    risk_per_trade_pct: 0.015          # 1.5% ($1,500) equity risk per swing trade
     max_daily_loss_pct: 0.018          # -1.8% ($1,800) daily hard circuit breaker
-    max_trades_per_day: 8
-    max_trades_per_week: 35
-    min_expected_move_pct: 0.007       # >= 0.70% intraday move is highly profitable net of 2.3 bps fees
-    edge_to_fee_multiple: 8.0
+    max_trades_per_day: 5
+    max_trades_per_week: 5
+    min_expected_move_pct: 0.012       # >= 1.2% expected swing move
+    edge_to_fee_multiple: 6.5
     allow_overnight_hold: true
     enable_scale_out: true             # Sell 50% at +1.8R target, trail remaining 50% with progressive Chandelier
     scale_out_fraction: 0.50
     scale_out_target_r: 1.8
     min_scale_out_notional_usd: 2500.0
-    enable_t0_eod_exit: true
-    eod_weak_exit_below_r: -0.65       # Cut broken day-0 setups (< -0.65R) before overnight gap
-    friday_min_cushion_r: -0.35        # Cut losing setups (< -0.35R) before weekend gap
-    enable_index_hedge: true           # Optional QQQ/SQQQ overnight beta hedge when gross exposure > 60%
+    enable_index_hedge: false
     max_sector_weight_pct: 0.40        # Strict 40% sector concentration cap
+    enforce_swing_caps: true
     order_protection_bps: 4.0          # OrderBook-aware marketable limit protection
