@@ -120,6 +120,8 @@ class DailySwingSignalEngine:
         qqq_partial_bar: Optional[Bar] = None,
         recent_earnings: Optional[EarningsEvent] = None,
         include_completed_as_of: bool = False,
+        upcoming_earnings: Optional[EarningsEvent] = None,
+        past_earnings: Optional[EarningsEvent] = None,
     ) -> Optional[EntrySignal]:
         if regime_light == RegimeLight.RED:
             return None
@@ -140,10 +142,21 @@ class DailySwingSignalEngine:
         if len(s_bars) < 55 or len(q_bars) < 25:
             return None
 
+        eff_upcoming = (
+            upcoming_earnings
+            if upcoming_earnings is not None
+            else (
+                recent_earnings
+                if recent_earnings is not None and recent_earnings.report_date >= as_of_date
+                else None
+            )
+        )
+        eff_past = past_earnings if past_earnings is not None else recent_earnings
+
         # Pre-earnings entry buffer veto (strictly `<` 10 trading days or `<` 14 calendar days)
-        if recent_earnings is not None and recent_earnings.report_date >= as_of_date:
-            cal_days = (recent_earnings.report_date - as_of_date).days
-            trd_days = count_trading_days_between(as_of_date, recent_earnings.report_date)
+        if eff_upcoming is not None and eff_upcoming.report_date >= as_of_date:
+            cal_days = (eff_upcoming.report_date - as_of_date).days
+            trd_days = count_trading_days_between(as_of_date, eff_upcoming.report_date)
             if (
                 cal_days < self.swing_cfg.pre_earnings_buffer_calendar_days
                 or trd_days < self.swing_cfg.pre_earnings_buffer_trading_days
@@ -186,12 +199,12 @@ class DailySwingSignalEngine:
             return None
 
         # --- Setup 4: PEAD Continuation (T+1..T+5 trading days after earnings reaction gap-up) ---
-        if recent_earnings is not None:
+        if eff_past is not None:
             # AMC earnings react on the next NYSE trading day (`T+1` open); BMO reacts on `report_date`
             reaction_date = (
-                add_trading_days(recent_earnings.report_date, 1)
-                if (recent_earnings.timing or "").upper() == "AMC"
-                else recent_earnings.report_date
+                add_trading_days(eff_past.report_date, 1)
+                if (eff_past.timing or "").upper() == "AMC"
+                else eff_past.report_date
             )
             if reaction_date < as_of_date:
                 post_days = count_trading_days_between(reaction_date, as_of_date)

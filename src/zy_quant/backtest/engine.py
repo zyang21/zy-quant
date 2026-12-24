@@ -10,6 +10,7 @@ from zy_quant.config import AppSettings, UniverseSecurity
 from zy_quant.fees import FeeModelProtocol, build_fee_model_for_provider
 from zy_quant.gateway.alpaca_adapter import build_causal_partial_1d_bar
 from zy_quant.gateway.base import MarketDataAdapter
+from zy_quant.intel.earnings_calendar import HistoricalEarningsStore
 from zy_quant.intel.market_hours import (
     ET_TZ,
     add_trading_days,
@@ -145,7 +146,9 @@ class BacktestEngine:
         end_date: Optional[str] = None,
         pit_filter: Optional[PointInTimeUniverseFilter] = None,
         clock_mode: str = "1d",
-        earnings_events: Optional[Dict[str, EarningsEvent]] = None,
+        earnings_events: Optional[
+            HistoricalEarningsStore | Dict[str, EarningsEvent] | Dict[str, List[EarningsEvent]]
+        ] = None,
     ) -> BacktestResult:
         eff_clock = "hybrid_1545" if clock_mode == "hybrid_1545" else "1d"
         return self._run_swing_backtest(
@@ -168,7 +171,9 @@ class BacktestEngine:
         end_date: Optional[str] = None,
         pit_filter: Optional[PointInTimeUniverseFilter] = None,
         clock_mode: str = "auto",
-        earnings_events: Optional[Dict[str, EarningsEvent]] = None,
+        earnings_events: Optional[
+            HistoricalEarningsStore | Dict[str, EarningsEvent] | Dict[str, List[EarningsEvent]]
+        ] = None,
     ) -> BacktestResult:
         if clock_mode in ("1d", "hybrid_1545"):
             return self._run_swing_backtest(
@@ -218,7 +223,9 @@ class BacktestEngine:
         end_date: Optional[str],
         pit_filter: Optional[PointInTimeUniverseFilter],
         clock_mode: str = "1d",
-        earnings_events: Optional[Dict[str, EarningsEvent]] = None,
+        earnings_events: Optional[
+            HistoricalEarningsStore | Dict[str, EarningsEvent] | Dict[str, List[EarningsEvent]]
+        ] = None,
     ) -> BacktestResult:
         """
         Dual-Clock Daily Swing Backtester (`swing_1d`):
@@ -235,7 +242,11 @@ class BacktestEngine:
         tier = self.settings.tiers_cfg.get_active(resolved_tier_key)
         initial_eq = tier.reference_equity_usd
         cash = initial_eq
-        earn_map = earnings_events or {}
+        earnings_store = (
+            earnings_events
+            if isinstance(earnings_events, HistoricalEarningsStore)
+            else HistoricalEarningsStore.from_mapping(earnings_events)
+        )
 
         now_utc = datetime.now(timezone.utc)
         now_et_d = now_utc.astimezone(ET_TZ).date()
@@ -256,7 +267,13 @@ class BacktestEngine:
             wide_data_available=(has_batch_api or wide_cached),
             pit_filter=pit_filter,
         )
-        all_syms = list(dict.fromkeys(["QQQ", "SPY", *target_symbols]))
+        sweep_cfg = self.settings.strategy_cfg.cash_sweep
+        sweep_sym = (sweep_cfg.symbol or "SGOV").strip().upper()
+        all_syms = list(
+            dict.fromkeys(
+                ["QQQ", "SPY", *([sweep_sym] if sweep_cfg.enabled else []), *target_symbols]
+            )
+        )
 
         end_dt = (
             datetime(end_d.year, end_d.month, end_d.day, 23, 59, 59, tzinfo=timezone.utc)
@@ -302,8 +319,6 @@ class BacktestEngine:
 
         qqq_1d = batch_1d.get("QQQ", [])
         spy_1d = batch_1d.get("SPY", [])
-        sweep_cfg = self.settings.strategy_cfg.cash_sweep
-        sweep_sym = (sweep_cfg.symbol or "SGOV").strip().upper()
         sweep_1d_bars: List[Bar] = list(batch_1d.get(sweep_sym, []))
         symbol_daily: Dict[str, List[Bar]] = {
             s: batch_1d[s]
@@ -622,12 +637,13 @@ class BacktestEngine:
                     atr_val = sym_1d_atrs[sym][d_idx]
 
                 pos.metadata["last_mark_price"] = step_bar.close
+                upcoming_pos_ev, _ = earnings_store.resolve_for_date(sym, cur_d)
                 act = self.exit_engine.step_daily_position(
                     pos=pos,
                     daily_bar=step_bar,
                     atr_1d=atr_val,
                     tier=tier,
-                    upcoming_earnings=earn_map.get(sym),
+                    upcoming_earnings=upcoming_pos_ev,
                     is_new_day=True,
                 )
                 if act.should_exit and act.shares_to_sell > 0:
@@ -706,7 +722,7 @@ class BacktestEngine:
                     qqq_daily_bars=qqq_1d,
                     regime_light=regime.light,
                     as_of_date=cur_d,
-                    earnings_events=earn_map,
+                    earnings_events=earnings_store.resolve_upcoming_map(cur_d, eligible_syms),
                     qqq_partial_bar=qqq_partial,
                     partial_bars_map=uni_partials,
                     include_completed_as_of=include_today_1d,
@@ -764,6 +780,7 @@ class BacktestEngine:
                     if clock_mode == "hybrid_1545" and part_bar is None:
                         continue
 
+                    upcoming_ev, past_ev = earnings_store.resolve_for_date(sym, cur_d)
                     sig = self.swing_engine.evaluate_entry(
                         symbol=sym,
                         sector=sector,
@@ -774,7 +791,8 @@ class BacktestEngine:
                         as_of_date=cur_d,
                         partial_today_bar=part_bar,
                         qqq_partial_bar=qqq_partial,
-                        recent_earnings=earn_map.get(sym),
+                        upcoming_earnings=upcoming_ev,
+                        past_earnings=past_ev,
                         include_completed_as_of=include_today_1d,
                     )
                     if sig is None:

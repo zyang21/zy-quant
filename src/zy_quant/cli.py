@@ -6,6 +6,7 @@ import logging
 import os
 import subprocess
 from dataclasses import asdict
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -18,8 +19,12 @@ from zy_quant.gateway.alpaca_adapter import AlpacaMarketDataAdapter
 from zy_quant.gateway.factory import create_broker_gateway
 from zy_quant.gateway.schwab_adapter import SchwabGatewayAdapter
 from zy_quant.gateway.yfinance_adapter import YahooMarketDataAdapter
-from zy_quant.intel.earnings_calendar import EarningsCalendarFeed
-from zy_quant.intel.market_hours import get_us_market_session
+from zy_quant.intel.earnings_calendar import (
+    EarningsCalendarFeed,
+    HistoricalEarningsStore,
+    seed_historical_earnings_json,
+)
+from zy_quant.intel.market_hours import daily_bar_session_date, get_us_market_session
 from zy_quant.intel.universe_manager import (
     LIQUID_US_EQUITY_CANDIDATES,
     PointInTimeUniverseFilter,
@@ -236,6 +241,7 @@ class QuantCLI:
         pit_csv: Optional[str] = None,
         clock_mode: str = "auto",
         broker_fees: Optional[str] = None,
+        earnings_json: Optional[str] = None,
     ) -> None:
         bar_cache = HistoricalBarCache(self.settings.resolve_bar_cache_path())
         alpaca_cfg = self.settings.runtime_cfg.alpaca
@@ -248,6 +254,9 @@ class QuantCLI:
             fallback=fb_adapter,
         )
         pit_filter = PointInTimeUniverseFilter.from_csv(Path(pit_csv)) if pit_csv else None
+        earnings_store = (
+            HistoricalEarningsStore.from_json(Path(earnings_json)) if earnings_json else None
+        )
         fee_provider = broker_fees or self.settings.runtime_cfg.broker_provider
         fee_model = build_fee_model_for_provider(fee_provider)
 
@@ -265,6 +274,7 @@ class QuantCLI:
             end_date=end_date,
             pit_filter=pit_filter,
             clock_mode=clock_mode,
+            earnings_events=earnings_store,
         )
 
         if as_json:
@@ -462,6 +472,125 @@ class QuantCLI:
             )
         )
 
+    def run_backfill_bars(
+        self,
+        start_date: str = "2019-12-01",
+        end_date: str = "2026-11-30",
+        pit_csv: Optional[str] = None,
+    ) -> None:
+        bar_cache = HistoricalBarCache(self.settings.resolve_bar_cache_path())
+        adapter = AlpacaMarketDataAdapter(
+            alpaca_cfg=self.settings.runtime_cfg.alpaca,
+            bar_cache=bar_cache,
+        )
+        if not adapter.has_credentials():
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "Configure `alpaca.api_key` and `alpaca.secret_key` in `config/settings.local.json` before running `backfill-bars`.",
+                    },
+                    indent=2,
+                )
+            )
+            return
+
+        sweep_sym = (self.settings.strategy_cfg.cash_sweep.symbol or "SGOV").strip().upper()
+        syms = ["QQQ", "SPY", sweep_sym]
+        syms.extend(u.symbol.strip().upper() for u in self.settings.watchlist_cfg.universe if u.symbol)
+        if pit_csv:
+            pit_filter = PointInTimeUniverseFilter.from_csv(Path(pit_csv))
+            syms.extend(pit_filter.all_symbols())
+        clean_syms = list(dict.fromkeys(s for s in syms if s))
+
+        start_d = date.fromisoformat(start_date[:10])
+        end_d = date.fromisoformat(end_date[:10])
+        start_dt = datetime(start_d.year, start_d.month, start_d.day, 0, 0, 0, tzinfo=timezone.utc)
+        end_dt = datetime(end_d.year, end_d.month, end_d.day, 23, 59, 59, tzinfo=timezone.utc)
+
+        try:
+            bars_map = adapter.get_bars_batch(
+                clean_syms,
+                timeframe="1d",
+                start_dt=start_dt,
+                end_dt=end_dt,
+            )
+        finally:
+            adapter.close()
+
+        pre_2021_cut = date(2021, 1, 1)
+        pre_2021_symbols = 0
+        total_bars = 0
+        missing_symbols = []
+        for sym in clean_syms:
+            blist = bars_map.get(sym, [])
+            if not blist:
+                missing_symbols.append(sym)
+                continue
+            total_bars += len(blist)
+            pre_cnt = sum(1 for b in blist if daily_bar_session_date(b.timestamp) < pre_2021_cut)
+            if pre_cnt >= 260:
+                pre_2021_symbols += 1
+
+        print(
+            json.dumps(
+                {
+                    "ok": len(missing_symbols) == 0,
+                    "start_date": start_d.isoformat(),
+                    "end_date": end_d.isoformat(),
+                    "symbols_requested": len(clean_syms),
+                    "symbols_with_bars": len(clean_syms) - len(missing_symbols),
+                    "total_bars_in_window": total_bars,
+                    "pre_2021_260bar_symbols": pre_2021_symbols,
+                    "missing_symbols": missing_symbols,
+                    "cache_path": str(self.settings.resolve_bar_cache_path()),
+                    "cache_stats": bar_cache.stats(),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+
+    def run_seed_earnings(
+        self,
+        start_date: str = "2021-01-01",
+        end_date: str = "2026-11-30",
+        pit_csv: Optional[str] = None,
+        out_path: str = "data/cache/historical_earnings_2021_2026.json",
+    ) -> None:
+        etf_syms = {
+            u.symbol.strip().upper()
+            for u in self.settings.watchlist_cfg.universe
+            if u.sector.endswith("_ETF")
+        }
+        etf_syms.update({"QQQ", "SPY", "SGOV", "BIL"})
+        sweep_sym = (self.settings.strategy_cfg.cash_sweep.symbol or "SGOV").strip().upper()
+        etf_syms.add(sweep_sym)
+
+        eq_syms = [
+            u.symbol.strip().upper()
+            for u in self.settings.watchlist_cfg.universe
+            if not u.sector.endswith("_ETF") and u.symbol.strip().upper() not in etf_syms
+        ]
+        if pit_csv:
+            pit_filter = PointInTimeUniverseFilter.from_csv(Path(pit_csv))
+            for sym in pit_filter.all_symbols():
+                sym_u = sym.strip().upper()
+                sec = (pit_filter.get_sector(sym_u) or "").strip()
+                if sym_u not in etf_syms and not sec.endswith("_ETF"):
+                    eq_syms.append(sym_u)
+        clean_eq = list(dict.fromkeys(s for s in eq_syms if s))
+
+        out_p = Path(out_path)
+        resolved_out = out_p if out_p.is_absolute() else (self.settings.root_dir / out_p)
+        summary = seed_historical_earnings_json(
+            symbols=clean_eq,
+            start_date=date.fromisoformat(start_date[:10]),
+            end_date=date.fromisoformat(end_date[:10]),
+            out_path=resolved_out,
+        )
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -502,9 +631,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt.add_argument("--to", dest="end_date", default=None, help="End date YYYY-MM-DD")
     p_bt.add_argument("--symbols", default=None, help="Comma-separated symbols (e.g. NVDA,MSFT)")
     p_bt.add_argument("--pit-csv", dest="pit_csv", default=None, help="Point-in-Time constituent CSV (symbol,start_date,end_date)")
+    p_bt.add_argument(
+        "--earnings-json",
+        dest="earnings_json",
+        default=None,
+        help="Multi-quarter historical earnings JSON (e.g. data/cache/historical_earnings_2021_2026.json)",
+    )
     p_bt.add_argument("--clock", dest="clock_mode", default="auto", choices=["auto", "1d", "hybrid_1545"], help="Backtest clock mode")
     p_bt.add_argument("--broker-fees", dest="broker_fees", default=None, choices=list(VALID_BROKER_PROVIDERS), help="Broker fee schedule override")
     p_bt.add_argument("--json", action="store_true")
+
+    p_bf = sub.add_parser("backfill-bars", help="Backfill multi-year split-adjusted 1d bars into local SQLite BarCache")
+    p_bf.add_argument("--from", dest="start_date", default="2019-12-01", help="Start date YYYY-MM-DD (default: 2019-12-01)")
+    p_bf.add_argument("--to", dest="end_date", default="2026-11-30", help="End date YYYY-MM-DD (default: 2026-11-30)")
+    p_bf.add_argument("--pit-csv", dest="pit_csv", default=None, help="Optional Point-in-Time constituent CSV to include")
+
+    p_se = sub.add_parser("seed-earnings", help="Seed multi-quarter historical earnings dates & ET timings into JSON")
+    p_se.add_argument("--from", dest="start_date", default="2021-01-01", help="Start date YYYY-MM-DD (default: 2021-01-01)")
+    p_se.add_argument("--to", dest="end_date", default="2026-11-30", help="End date YYYY-MM-DD (default: 2026-11-30)")
+    p_se.add_argument("--pit-csv", dest="pit_csv", default=None, help="Optional Point-in-Time constituent CSV to include")
+    p_se.add_argument(
+        "--out",
+        dest="out_path",
+        default="data/cache/historical_earnings_2021_2026.json",
+        help="Output JSON path (default: data/cache/historical_earnings_2021_2026.json)",
+    )
 
     p_auth = sub.add_parser("auth", help="Authenticate broker OAuth2 credentials (e.g. `zy-quant auth schwab`)")
     p_auth.add_argument("provider", choices=["schwab"], help="Broker provider to authenticate")
@@ -588,6 +739,20 @@ def main() -> None:
             pit_csv=args.pit_csv,
             clock_mode=args.clock_mode,
             broker_fees=args.broker_fees,
+            earnings_json=args.earnings_json,
+        )
+    elif args.cmd == "backfill-bars":
+        cli.run_backfill_bars(
+            start_date=args.start_date,
+            end_date=args.end_date,
+            pit_csv=args.pit_csv,
+        )
+    elif args.cmd == "seed-earnings":
+        cli.run_seed_earnings(
+            start_date=args.start_date,
+            end_date=args.end_date,
+            pit_csv=args.pit_csv,
+            out_path=args.out_path,
         )
     elif args.cmd == "auth":
         ad = SchwabGatewayAdapter(
