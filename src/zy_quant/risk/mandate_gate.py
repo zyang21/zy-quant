@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from zy_quant.config import DaemonConfig, TierProfile
 from zy_quant.intel.market_hours import (
@@ -13,7 +13,9 @@ from zy_quant.intel.market_hours import (
 )
 from zy_quant.models import Bar, OpenPosition, OrderSide, PositionPlan
 from zy_quant.risk.correlation import compute_max_pairwise_correlation
-from zy_quant.storage.state_store import StateStore
+
+if TYPE_CHECKING:
+    from zy_quant.storage.state_store import StateStore
 
 
 @dataclass

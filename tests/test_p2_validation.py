@@ -564,10 +564,11 @@ def test_historical_earnings_et_classification_and_store_resolution(tmp_path: Pa
 
 def test_historical_earnings_backtest_multi_quarter_and_sgov_loading(tmp_path: Path) -> None:
     """
-    Verifies a single multi-quarter swing backtest handles concurrent Q1 `PEAD_CONTINUATION` +
-    Q2 `+14d` blackout veto + Q2 `PRE_EARNINGS_CUSHION` exit without Q3 leakage, AND verifies
-    `BacktestEngine` loads `SGOV` bars automatically into `batch_1d` when `cash_sweep.enabled`
-    is true even when `symbols=None`.
+    Verifies a single multi-quarter swing backtest handles independent `(upcoming, past)`
+    resolution (including `AMC` `T+1` reaction date) alongside `DONCHIAN_20D_RS` entry,
+    Q2 `+14d` blackout veto, and Q2 `BMO` `PRE_EARNINGS_CUSHION` exit without Q3 leakage,
+    AND verifies `BacktestEngine` loads `SGOV` bars automatically into `batch_1d` when
+    `cash_sweep.enabled` is true even when `symbols=None`.
     """
     settings = AppSettings.load()
     settings.strategy_cfg.cash_sweep.enabled = True
@@ -635,14 +636,20 @@ def test_historical_earnings_backtest_multi_quarter_and_sgov_loading(tmp_path: P
         }
     )
 
-    # Direct verification: Q1 PEAD signal fires on idx 78 while Q2 upcoming is concurrently present
+    # Direct verification: independent `(upcoming, past)` resolution (respecting AMC T+1 reaction date)
+    # and `DONCHIAN_20D_RS` signal on idx 78 while Q2 upcoming is concurrently present
     swing_eng = DailySwingSignalEngine(
         settings.strategy_cfg.entry, settings.strategy_cfg.regime, settings.strategy_cfg.swing
     )
-    up_pead, past_pead = store.resolve_for_date("NVDA", days[q1_pead_idx])
-    assert up_pead == EarningsEvent("NVDA", days[q2_report_idx], "BMO")
-    assert past_pead == EarningsEvent("NVDA", days[q1_report_idx], "AMC")
-    pead_sig = swing_eng.evaluate_entry(
+    # On AMC reaction day (idx 76), past is still None; on idx 78, both Q2 upcoming & Q1 past resolve
+    assert store.resolve_for_date("NVDA", days[q1_react_idx]) == (
+        EarningsEvent("NVDA", days[q2_report_idx], "BMO"),
+        None,
+    )
+    up_sig, past_sig = store.resolve_for_date("NVDA", days[q1_pead_idx])
+    assert up_sig == EarningsEvent("NVDA", days[q2_report_idx], "BMO")
+    assert past_sig == EarningsEvent("NVDA", days[q1_report_idx], "AMC")
+    donchian_sig = swing_eng.evaluate_entry(
         symbol="NVDA",
         sector="Semiconductors",
         regime_light=RegimeLight.GREEN,
@@ -650,12 +657,12 @@ def test_historical_earnings_backtest_multi_quarter_and_sgov_loading(tmp_path: P
         stock_daily_bars=nvda_bars,
         qqq_daily_bars=qqq_bars,
         as_of_date=days[q1_pead_idx],
-        upcoming_earnings=up_pead,
-        past_earnings=past_pead,
+        upcoming_earnings=up_sig,
+        past_earnings=past_sig,
         include_completed_as_of=True,
     )
-    assert pead_sig is not None
-    assert pead_sig.setup == SetupType.PEAD_CONTINUATION
+    assert donchian_sig is not None
+    assert donchian_sig.setup == SetupType.DONCHIAN_20D_RS
 
     # Direct verification: inside Q2 +14d blackout (5 trading days before Q2), entry is vetoed
     blackout_d = days[q2_report_idx - 5]
@@ -690,9 +697,9 @@ def test_historical_earnings_backtest_multi_quarter_and_sgov_loading(tmp_path: P
         clock_mode="1d",
         earnings_events=store,
     )
-    pead_trades = [t for t in res.trades if t["symbol"] == "NVDA" and t["setup"] == SetupType.PEAD_CONTINUATION.value]
-    assert len(pead_trades) >= 1
-    assert any(t["exit_reason"] == "PRE_EARNINGS_CUSHION" for t in pead_trades)
+    donchian_trades = [t for t in res.trades if t["symbol"] == "NVDA" and t["setup"] == SetupType.DONCHIAN_20D_RS.value]
+    assert len(donchian_trades) >= 1
+    assert any(t["exit_reason"] == "PRE_EARNINGS_CUSHION" for t in donchian_trades)
     # Confirm Q2 blackout prevented re-entry in the 10 trading days preceding Q2 report date
     for t in res.trades:
         ent_d = date.fromisoformat(t["entry_time"][:10])
@@ -759,7 +766,7 @@ def test_historical_earnings_poison_bar_zero_lookahead(tmp_path: Path) -> None:
         elif i == q1_react_idx:
             pre_c = nvda_1d[-1].close
             c_px = pre_c * 1.065
-            nb = _make_daily_bar("NVDA", d_val, pre_c * 1.045, c_px + 0.6, pre_c * 1.04, c_px, 30_000_000)
+            nb = _make_daily_bar("NVDA", d_val, pre_c * 1.045, c_px + 0.6, pre_c * 1.04, c_px, 15_000_000)
         elif i == q1_react_idx + 1:
             rb = nvda_1d[-1]
             nb = _make_daily_bar("NVDA", d_val, rb.close, rb.high - 0.1, rb.low + 0.4, rb.close - 0.15, 14_000_000)
@@ -800,7 +807,14 @@ def test_historical_earnings_poison_bar_zero_lookahead(tmp_path: Path) -> None:
     swing_eng = DailySwingSignalEngine(
         settings.strategy_cfg.entry, settings.strategy_cfg.regime, settings.strategy_cfg.swing
     )
+    # Verify AMC T+1 reaction-date gating and independent (upcoming, past) resolution
+    assert store.resolve_for_date("NVDA", days[q1_react_idx]) == (
+        EarningsEvent("NVDA", q2_rep_d, "BMO"),
+        None,
+    )
     up_ev, past_ev = store.resolve_for_date("NVDA", session_day)
+    assert up_ev == EarningsEvent("NVDA", q2_rep_d, "BMO")
+    assert past_ev == EarningsEvent("NVDA", days[q1_rep_idx], "AMC")
     sig_clean = swing_eng.evaluate_entry(
         symbol="NVDA",
         sector="Semiconductors",
@@ -816,7 +830,7 @@ def test_historical_earnings_poison_bar_zero_lookahead(tmp_path: Path) -> None:
         include_completed_as_of=False,
     )
     assert sig_clean is not None
-    assert sig_clean.setup == SetupType.PEAD_CONTINUATION
+    assert sig_clean.setup == SetupType.DONCHIAN_20D_RS
 
     # Poison `session_day`'s 16:00 ET `1d` bar to $0.01 across NVDA, QQQ, SPY, SGOV
     def _poison_session_bar(series: List[Bar]) -> List[Bar]:
@@ -978,10 +992,11 @@ def test_adaptive_vol_and_kaufman_er_edge_cases() -> None:
 
 def test_ablation_allowed_setups_isolation() -> None:
     """
-    Verifies `DailySwingSignalEngine` setup ablation hooks:
-      - `allowed_setups={SetupType.VCP_PIVOT_BREAKOUT}` blocks PEAD / Pullback / Donchian
-        and emits only `VCP_PIVOT_BREAKOUT` (supporting both `SetupType` and `str` inputs).
-      - `allowed_setups=set()` blocks all setups and emits `None`.
+    Verifies `DailySwingSignalEngine` setup ablation hooks after G8 pruning:
+      - `allowed_setups=None` or `{SetupType.DONCHIAN_20D_RS}` (or `["donchian_20d_rs"]`)
+        emits `DONCHIAN_20D_RS`.
+      - `allowed_setups` restricted to pruned setups (`VCP_PIVOT_BREAKOUT`, `DAILY_PULLBACK_EMA21`,
+        `PEAD_CONTINUATION`) or `set()` emits `None`.
       - Per-call `evaluate_entry(..., allowed_setups=...)` overrides without mutating engine state.
     """
     settings = AppSettings.load()
@@ -991,9 +1006,131 @@ def test_ablation_allowed_setups_isolation() -> None:
         for i, d_val in enumerate(days)
     ]
 
-    # Build a synthetic VCP breakout on the final day (`days[-1]`):
-    # Stage-2 climb through idx 68, wide range idx 69..83 (ATR20 wide), tight contraction idx 84..88 (ATR5 <= 0.9*ATR20),
-    # breakout close above 20d pivot high on idx 89 with RVOL >= 1.30x and strong close in range.
+    # Build a synthetic DONCHIAN_20D_RS breakout on `days[-1]`:
+    # Strong Stage-2 RS leader (rs_60 > +15%, rs_20 > +3%), closes below 135.5 for 20d then breaks to 138.6 on 2.5x RVOL.
+    donchian_bars: List[Bar] = []
+    for i, d_val in enumerate(days):
+        if i <= 68:
+            c = 100.0 + i * 0.45
+            donchian_bars.append(_make_daily_bar("DONX", d_val, c - 0.3, c + 1.0, c - 1.0, c, 10_000_000))
+        elif i <= 83:
+            c = 132.0 + (0.6 if i % 2 == 0 else -0.6)
+            donchian_bars.append(_make_daily_bar("DONX", d_val, c - 1.0, 136.0, 128.0, c, 10_000_000))
+        elif i <= 88:
+            c = 135.2
+            donchian_bars.append(_make_daily_bar("DONX", d_val, 134.8, 135.8, 134.6, c, 8_000_000))
+        else:
+            donchian_bars.append(_make_daily_bar("DONX", d_val, 135.8, 139.0, 135.5, 138.6, 25_000_000))
+
+    # 1. Default engine (allowed_setups=None) emits DONCHIAN_20D_RS
+    eng_all = DailySwingSignalEngine(
+        settings.strategy_cfg.entry, settings.strategy_cfg.regime, settings.strategy_cfg.swing
+    )
+    assert eng_all.allowed_setups is None
+    sig_don = eng_all.evaluate_entry(
+        symbol="DONX",
+        sector="Technology",
+        regime_light=RegimeLight.GREEN,
+        watchlist_score=85.0,
+        stock_daily_bars=donchian_bars,
+        qqq_daily_bars=qqq_bars,
+        as_of_date=days[-1],
+        include_completed_as_of=True,
+    )
+    assert sig_don is not None and sig_don.setup == SetupType.DONCHIAN_20D_RS
+
+    # 2. Explicit SetupType & string normalization for DONCHIAN_20D_RS
+    eng_don_only = DailySwingSignalEngine(
+        settings.strategy_cfg.entry,
+        settings.strategy_cfg.regime,
+        settings.strategy_cfg.swing,
+        allowed_setups=["donchian_20d_rs"],
+    )
+    assert eng_don_only.allowed_setups == {SetupType.DONCHIAN_20D_RS}
+    sig_don_iso = eng_don_only.evaluate_entry(
+        symbol="DONX",
+        sector="Technology",
+        regime_light=RegimeLight.GREEN,
+        watchlist_score=85.0,
+        stock_daily_bars=donchian_bars,
+        qqq_daily_bars=qqq_bars,
+        as_of_date=days[-1],
+        include_completed_as_of=True,
+    )
+    assert sig_don_iso is not None and sig_don_iso.setup == SetupType.DONCHIAN_20D_RS
+
+    # 3. Pruned setups & empty set emit None
+    for pruned in (
+        {SetupType.VCP_PIVOT_BREAKOUT},
+        {SetupType.DAILY_PULLBACK_EMA21},
+        {SetupType.PEAD_CONTINUATION},
+        set(),
+    ):
+        eng_pruned = DailySwingSignalEngine(
+            settings.strategy_cfg.entry,
+            settings.strategy_cfg.regime,
+            settings.strategy_cfg.swing,
+            allowed_setups=pruned,
+        )
+        assert (
+            eng_pruned.evaluate_entry(
+                symbol="DONX",
+                sector="Technology",
+                regime_light=RegimeLight.GREEN,
+                watchlist_score=85.0,
+                stock_daily_bars=donchian_bars,
+                qqq_daily_bars=qqq_bars,
+                as_of_date=days[-1],
+                include_completed_as_of=True,
+            )
+            is None
+        )
+
+    # 4. Per-call override on `eng_all` blocks DONCHIAN_20D_RS without mutating `eng_all.allowed_setups`
+    assert (
+        eng_all.evaluate_entry(
+            symbol="DONX",
+            sector="Technology",
+            regime_light=RegimeLight.GREEN,
+            watchlist_score=85.0,
+            stock_daily_bars=donchian_bars,
+            qqq_daily_bars=qqq_bars,
+            as_of_date=days[-1],
+            include_completed_as_of=True,
+            allowed_setups=set(),
+        )
+        is None
+    )
+    assert eng_all.allowed_setups is None
+
+
+def test_g8_production_verdict_donchian_only_and_fixed_baselines(monkeypatch: Any) -> None:
+    """
+    Explicitly locks the empirical 2021-2026 G8 ablation & challenger verdict:
+      1. `DailySwingSignalEngine` emits `DONCHIAN_20D_RS` and NEVER emits pruned
+         `VCP_PIVOT_BREAKOUT`, `DAILY_PULLBACK_EMA21`, or `PEAD_CONTINUATION`.
+      2. `DailyRegimeDetector().use_adaptive_vol is False` (fixed SMA50/SMA200 + Breadth + fixed vol).
+      3. `ScientificExitAndSizingEngine` defaults to fixed `4.0x 1d ATR` Chandelier
+         (`chandelier_atr_1d_multiplier == 4.0`, zero live calls to `adaptive.py`).
+      4. `ControlCenterApplication.get_strategy_summary()["entry_setups"]` lists only `DONCHIAN_20D_RS`.
+    """
+    from zy_quant.strategy import adaptive as adaptive_mod
+    from zy_quant.web.app import ctx as web_ctx
+
+    settings = AppSettings.load()
+    days = _trading_days_series(date(2024, 1, 2), 90)
+    # Fast benchmark so pure VCP / EMA21-pullback / PEAD tapes have rs_60 < 0.06 (cannot qualify for DONCHIAN_20D_RS)
+    qqq_fast = [
+        _make_daily_bar("QQQ", d_val, 380.0 + i * 1.90, 381.0 + i * 1.90, 379.0 + i * 1.90, 380.0 + i * 1.90, 40_000_000)
+        for i, d_val in enumerate(days)
+    ]
+    # Slow benchmark so DONCHIAN_20D_RS leader clears rs_60 >= 0.06 & rs_20 >= 0.02
+    qqq_slow = [
+        _make_daily_bar("QQQ", d_val, 400.0 + i * 0.25, 401.0 + i * 0.25, 399.0 + i * 0.25, 400.0 + i * 0.25, 40_000_000)
+        for i, d_val in enumerate(days)
+    ]
+
+    # Tape A: VCP contraction + 20d pivot breakout (rs_60 < 6% vs qqq_fast, rs_60 > 15% vs qqq_slow)
     vcp_bars: List[Bar] = []
     for i, d_val in enumerate(days):
         if i <= 68:
@@ -1003,12 +1140,28 @@ def test_ablation_allowed_setups_isolation() -> None:
             c = 132.0 + (0.6 if i % 2 == 0 else -0.6)
             vcp_bars.append(_make_daily_bar("VCPX", d_val, c - 1.0, 136.0, 128.0, c, 10_000_000))
         elif i <= 88:
-            c = 135.2
-            vcp_bars.append(_make_daily_bar("VCPX", d_val, 134.8, 135.8, 134.6, c, 8_000_000))
+            vcp_bars.append(_make_daily_bar("VCPX", d_val, 134.8, 135.8, 134.6, 135.2, 8_000_000))
         else:
             vcp_bars.append(_make_daily_bar("VCPX", d_val, 135.8, 139.0, 135.5, 138.6, 25_000_000))
 
-    # Build a synthetic PEAD continuation on `days[-1]` (report idx 86 AMC -> react idx 87 -> hold idx 88 -> breakout idx 89)
+    # Tape B: Daily EMA21 pullback & reclaim (never breaks 20d closing high -> strictly DAILY_PULLBACK_EMA21)
+    pb_bars: List[Bar] = []
+    for i, d_val in enumerate(days):
+        if i <= 85:
+            c = 100.0 + i * 0.45
+            pb_bars.append(_make_daily_bar("PBX", d_val, c - 0.3, c + 1.0, c - 1.0, c, 12_000_000))
+        elif i in (86, 87):
+            c = pb_bars[-1].close - 1.0
+            pb_bars.append(_make_daily_bar("PBX", d_val, c + 0.5, c + 0.8, c - 0.5, c, 8_000_000))
+        elif i == 88:
+            c = pb_bars[-1].close - 1.5
+            pb_bars.append(_make_daily_bar("PBX", d_val, c + 0.4, c + 0.6, c - 1.2, c, 7_000_000))
+        else:
+            prev_b = pb_bars[-1]
+            c = prev_b.high + 0.9
+            pb_bars.append(_make_daily_bar("PBX", d_val, prev_b.close, c + 0.3, prev_b.close - 0.2, c, 14_000_000))
+
+    # Tape C: AMC PEAD continuation (rs_60 < 6% vs qqq_fast)
     pead_bars: List[Bar] = []
     for i, d_val in enumerate(days):
         if i <= 86:
@@ -1025,128 +1178,81 @@ def test_ablation_allowed_setups_isolation() -> None:
             rb = pead_bars[87]
             c = rb.high + 1.5
             pead_bars.append(_make_daily_bar("PEADX", d_val, rb.close, c + 0.4, rb.low + 0.6, c, 26_000_000))
-    pead_past = EarningsEvent("PEADX", days[86], "AMC")
 
-    # 1. Default engine (allowed_setups=None) emits VCP on VCPX and PEAD on PEADX
-    eng_all = DailySwingSignalEngine(
+    eng = DailySwingSignalEngine(
         settings.strategy_cfg.entry, settings.strategy_cfg.regime, settings.strategy_cfg.swing
     )
-    assert eng_all.allowed_setups is None
-    sig_vcp = eng_all.evaluate_entry(
-        symbol="VCPX",
-        sector="Technology",
-        regime_light=RegimeLight.GREEN,
-        watchlist_score=85.0,
-        stock_daily_bars=vcp_bars,
-        qqq_daily_bars=qqq_bars,
+
+    # 1. Retained DONCHIAN_20D_RS fires; pruned VCP / EMA21 Pullback / PEAD NEVER fire
+    sig_ok = eng.evaluate_entry(
+        "VCPX", "Technology", RegimeLight.GREEN, 85.0, vcp_bars, qqq_slow,
+        as_of_date=days[-1], include_completed_as_of=True,
+    )
+    assert sig_ok is not None and sig_ok.setup == SetupType.DONCHIAN_20D_RS
+
+    assert eng.evaluate_entry(
+        "VCPX", "Technology", RegimeLight.GREEN, 85.0, vcp_bars, qqq_fast,
+        as_of_date=days[-1], include_completed_as_of=True,
+    ) is None
+    assert eng.evaluate_entry(
+        "PBX", "Technology", RegimeLight.GREEN, 85.0, pb_bars, qqq_slow,
+        as_of_date=days[-1], include_completed_as_of=True,
+    ) is None
+    assert eng.evaluate_entry(
+        "PEADX", "Semiconductors", RegimeLight.GREEN, 85.0, pead_bars, qqq_fast,
+        as_of_date=days[-1], past_earnings=EarningsEvent("PEADX", days[86], "AMC"),
+        include_completed_as_of=True,
+    ) is None
+
+    # 2 & 3. Fixed regime baseline (`use_adaptive_vol is False`) + fixed `4.0x 1d ATR` Chandelier + zero live calls to `adaptive.py`
+    def _forbid_adaptive(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("adaptive.py must NOT be called under production default baselines")
+
+    monkeypatch.setattr(adaptive_mod, "compute_adaptive_vol_thresholds", _forbid_adaptive)
+    monkeypatch.setattr(adaptive_mod, "compute_daily_efficiency_atr_mult", _forbid_adaptive)
+
+    det = DailyRegimeDetector(settings.strategy_cfg.regime, settings.strategy_cfg.swing)
+    assert det.use_adaptive_vol is False
+    assert eng.regime_detector.use_adaptive_vol is False
+    snap = eng.evaluate_regime(
+        qqq_daily=qqq_slow,
+        spy_daily=qqq_slow,
+        universe_daily={"VCPX": vcp_bars},
         as_of_date=days[-1],
         include_completed_as_of=True,
     )
-    assert sig_vcp is not None and sig_vcp.setup == SetupType.VCP_PIVOT_BREAKOUT
+    assert snap.light in (RegimeLight.GREEN, RegimeLight.YELLOW, RegimeLight.RED)
 
-    sig_pead = eng_all.evaluate_entry(
-        symbol="PEADX",
+    exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, SchwabZeroFeeModel())
+    assert exit_eng.cfg.chandelier_atr_1d_multiplier == 4.0
+    pos = OpenPosition(
+        symbol="NVDA",
         sector="Semiconductors",
-        regime_light=RegimeLight.GREEN,
-        watchlist_score=85.0,
-        stock_daily_bars=pead_bars,
-        qqq_daily_bars=qqq_bars,
-        as_of_date=days[-1],
-        past_earnings=pead_past,
-        include_completed_as_of=True,
+        shares=10.0,
+        initial_shares=10.0,
+        entry_price=100.0,
+        entry_time=datetime(2025, 2, 20, 20, 45, tzinfo=timezone.utc),
+        initial_stop=92.0,
+        current_stop=100.5,
+        highest_price=116.0,
+        risk_per_share=8.0,
+        breakeven_armed=True,
+        setup=SetupType.DONCHIAN_20D_RS.value,
     )
-    assert sig_pead is not None and sig_pead.setup == SetupType.PEAD_CONTINUATION
+    tier_25k = settings.tiers_cfg.get_active("tier_25k")
+    exit_eng.step_daily_position(
+        pos,
+        _make_daily_bar("NVDA", date(2025, 3, 10), 116.0, 120.0, 115.0, 119.0, 20_000_000),
+        atr_1d=2.0,
+        tier=tier_25k,
+    )
+    assert pos.current_stop == 112.0  # Fixed 4.0x 1d ATR: 120.0 - 4.0 * 2.0 = 112.0
 
-    # 2. Engine restricted to `{SetupType.VCP_PIVOT_BREAKOUT}` emits VCP on VCPX and blocks PEAD on PEADX
-    eng_vcp_only = DailySwingSignalEngine(
-        settings.strategy_cfg.entry,
-        settings.strategy_cfg.regime,
-        settings.strategy_cfg.swing,
-        allowed_setups={SetupType.VCP_PIVOT_BREAKOUT},
-    )
-    sig_vcp_iso = eng_vcp_only.evaluate_entry(
-        symbol="VCPX",
-        sector="Technology",
-        regime_light=RegimeLight.GREEN,
-        watchlist_score=85.0,
-        stock_daily_bars=vcp_bars,
-        qqq_daily_bars=qqq_bars,
-        as_of_date=days[-1],
-        include_completed_as_of=True,
-    )
-    assert sig_vcp_iso is not None and sig_vcp_iso.setup == SetupType.VCP_PIVOT_BREAKOUT
-
-    sig_pead_blocked = eng_vcp_only.evaluate_entry(
-        symbol="PEADX",
-        sector="Semiconductors",
-        regime_light=RegimeLight.GREEN,
-        watchlist_score=85.0,
-        stock_daily_bars=pead_bars,
-        qqq_daily_bars=qqq_bars,
-        as_of_date=days[-1],
-        past_earnings=pead_past,
-        include_completed_as_of=True,
-    )
-    assert sig_pead_blocked is None
-
-    # 3. String normalization + empty-set isolation (`allowed_setups=set()` emits None)
-    eng_str = DailySwingSignalEngine(
-        settings.strategy_cfg.entry,
-        settings.strategy_cfg.regime,
-        settings.strategy_cfg.swing,
-        allowed_setups=["pead_continuation"],
-    )
-    assert eng_str.allowed_setups == {SetupType.PEAD_CONTINUATION}
-    assert (
-        eng_str.evaluate_entry(
-            symbol="VCPX",
-            sector="Technology",
-            regime_light=RegimeLight.GREEN,
-            watchlist_score=85.0,
-            stock_daily_bars=vcp_bars,
-            qqq_daily_bars=qqq_bars,
-            as_of_date=days[-1],
-            include_completed_as_of=True,
-        )
-        is None
-    )
-
-    eng_empty = DailySwingSignalEngine(
-        settings.strategy_cfg.entry,
-        settings.strategy_cfg.regime,
-        settings.strategy_cfg.swing,
-        allowed_setups=set(),
-    )
-    assert (
-        eng_empty.evaluate_entry(
-            symbol="VCPX",
-            sector="Technology",
-            regime_light=RegimeLight.GREEN,
-            watchlist_score=85.0,
-            stock_daily_bars=vcp_bars,
-            qqq_daily_bars=qqq_bars,
-            as_of_date=days[-1],
-            include_completed_as_of=True,
-        )
-        is None
-    )
-
-    # 4. Per-call override on `eng_all` blocks VCP without mutating `eng_all.allowed_setups`
-    assert (
-        eng_all.evaluate_entry(
-            symbol="VCPX",
-            sector="Technology",
-            regime_light=RegimeLight.GREEN,
-            watchlist_score=85.0,
-            stock_daily_bars=vcp_bars,
-            qqq_daily_bars=qqq_bars,
-            as_of_date=days[-1],
-            include_completed_as_of=True,
-            allowed_setups=set(),
-        )
-        is None
-    )
-    assert eng_all.allowed_setups is None
+    # 4. ControlCenterApplication strategy summary exposes only the retained DONCHIAN_20D_RS setup
+    summary = web_ctx.get_strategy_summary()
+    assert summary["entry_setups"] == [
+        "Donchian 20d RS Leader (DONCHIAN_20D_RS — G8 2021-2026 Verified)",
+    ]
 
 
 def test_adaptive_challengers_poison_bar_zero_lookahead(tmp_path: Path) -> None:
@@ -1775,9 +1881,10 @@ def test_walk_forward_margin_vs_cash_and_pure_1d_poison_bar(tmp_path: Path) -> N
         preloaded_batch_1d=batch,
         symbols=["NVDA", "MSFT"],
     )
-    assert len(ablation["single_setups"]) == 4
-    assert len(ablation["minimal_pairs"]) == 6
-    assert ablation["anchor_setup"] in ablation["retained_setups"]
+    assert set(ablation["single_setups"].keys()) == {SetupType.DONCHIAN_20D_RS.value}
+    assert ablation["minimal_pairs"] == {}
+    assert ablation["anchor_setup"] == SetupType.DONCHIAN_20D_RS.value
+    assert ablation["retained_setups"] == [SetupType.DONCHIAN_20D_RS.value]
     assert set(ablation["retained_setups"]) | set(ablation["pruned_setups"]) == set(ablation["single_setups"].keys())
 
     challenger = run_g8_challenger_gate(

@@ -300,10 +300,7 @@ class ControlCenterApplication:
             "mode": "swing_1d",
             "timeframe": "1d + 15:45 ET Causal Partial Bar",
             "entry_setups": [
-                "VCP 20d Pivot Breakout",
-                "Daily EMA21 Pullback",
-                "Donchian 20d RS Leader",
-                "PEAD T+1..T+5 Continuation",
+                "Donchian 20d RS Leader (DONCHIAN_20D_RS — G8 2021-2026 Verified)",
             ],
             "initial_stop_rule": (
                 f"{x.initial_atr_1d_multiplier}x Wilder 1d ATR(14) "

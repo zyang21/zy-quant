@@ -29,12 +29,9 @@ WALK_FORWARD_FOLDS: List[Tuple[str, str, str]] = [
     ("holdout", "2025-01-01", "2026-11-30"),
 ]
 
-SWING_SETUPS: Tuple[SetupType, ...] = (
-    SetupType.VCP_PIVOT_BREAKOUT,
-    SetupType.DAILY_PULLBACK_EMA21,
-    SetupType.DONCHIAN_20D_RS,
-    SetupType.PEAD_CONTINUATION,
-)
+ACTIVE_SWING_SETUPS: Tuple[SetupType, ...] = (SetupType.DONCHIAN_20D_RS,)
+
+SWING_SETUPS: Tuple[SetupType, ...] = ACTIVE_SWING_SETUPS
 
 
 @dataclass(frozen=True)
@@ -463,7 +460,10 @@ def run_g8_setup_ablation(
 ) -> Dict[str, Any]:
     """
     G8 Multi-Cycle Setup Subtraction Ablation across 2021-2026:
-      1. Benchmarks all 4 individual setups, all 6 minimal pairs, and all 4 combined.
+      1. Benchmarks every active setup in `SWING_SETUPS` individually, in minimal pairs (when >= 2),
+         and combined (`all_4_combined` key preserved for CLI/report compatibility).
+         Post-G8 empirical pruning leaves `ACTIVE_SWING_SETUPS = (SetupType.DONCHIAN_20D_RS,)` as
+         the sole production anchor.
       2. Locks mandatory anchor = highest full-cycle PF single setup with `trades >= 10` and `PF > 1.0`
          (tie-break: lower MaxDD; fallback: highest PF with `trades > 0`).
       3. Greedy marginal addition over remaining setups: retains an extra setup only if it passes

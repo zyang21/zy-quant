@@ -195,7 +195,9 @@ def _build_swing_vcp_bars(
 ) -> tuple[List[Bar], List[Bar]]:
     """
     Constructs 270 completed Stage-2 daily bars (strictly `< session_date`) + today's RTH 15m
-    session bars that aggregate into a causal `VCP_PIVOT_BREAKOUT` partial daily bar at 15:45 ET.
+    session bars that aggregate into a causal `DONCHIAN_20D_RS` partial daily bar at 15:45 ET
+    (`rs_60 >= 0.06`, `rs_20 >= 0.02`, `curr.close > highest_close_20`, `prev.close <= highest_close_20`,
+    `rvol_now >= 1.20`, strong close `>= 60%` of range).
     """
     sess_d = session_utc.astimezone(ET_TZ).date()
     n_hist = 270
@@ -212,17 +214,18 @@ def _build_swing_vcp_bars(
         # Distinct wave phases guarantee low 60d pairwise correlation between NVDA and MSFT (< 0.75)
         w = math.sin(i * wave_freq + wave_phase)
         if i < n_hist - 20:
-            px = round(92.0 + i * 0.18 + w * 2.2, 2)
+            # Steep Stage-2 uptrend so 60d RS vs QQQ comfortably exceeds +6% (`rs_60 >= +8%`)
+            px = round(70.0 + i * 0.255 + w * 2.2, 2)
             hi, lo, op, vol = round(px + 2.0, 2), round(px - 2.0, 2), round(px - 0.3, 2), 20_000_000.0
         elif i < n_hist - 5:
-            # First 15 days of 20d base: wider daily swings (`atr_20 ~ 3.4`), pivot high <= 139.8
-            px = round(135.5 + (i - (n_hist - 20)) * 0.16 + w * 1.1, 2)
+            # First 15 days of 20d base: closes stay <= 138.8 while 20d RS vs QQQ exceeds +2%
+            px = round(133.8 + (i - (n_hist - 20)) * 0.28 + w * 1.0, 2)
             hi = min(139.8, round(px + 1.9, 2))
             lo = round(px - 1.9, 2)
             op = round(px - 0.2, 2)
             vol = 20_000_000.0
         else:
-            # Final 5 days before breakout: tight VCP contraction (`atr_5 ~ 1.0 <= 0.90 * atr_20`)
+            # Final 5 days before breakout: closes stay <= highest_close_20 (<= 138.85)
             px = round(138.6 + ((i % 2) * 0.25), 2)
             hi, lo, op, vol = round(px + 0.5, 2), round(px - 0.5, 2), round(px - 0.1, 2), 16_000_000.0
         daily.append(Bar(symbol, ts, op, hi, lo, px, vol))
@@ -362,7 +365,7 @@ def test_async_buy_submitted_partial_filled_and_idempotent_poll(tmp_path: Path) 
     assert "NVDA" in pos_map
     assert pos_map["NVDA"].shares == part_qty
     assert pos_map["NVDA"].entry_price == 140.85
-    assert pos_map["NVDA"].setup == SetupType.VCP_PIVOT_BREAKOUT.value
+    assert pos_map["NVDA"].setup == SetupType.DONCHIAN_20D_RS.value
     assert gw.protective_stops["NVDA"][0] == part_qty
 
     # 3. Broker push callback delivers FILLED_ALL for total planned_qty @ $140.92

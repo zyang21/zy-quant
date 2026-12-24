@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -84,16 +85,17 @@ class SwingWatchlistScorer:
         w = self.cfg.weights
         now = datetime.now(timezone.utc)
 
+        def _et_d(b: Bar) -> date:
+            return daily_bar_session_date(b.timestamp)
+
         if include_completed_as_of:
-            q_series = [
-                b for b in qqq_daily_bars if daily_bar_session_date(b.timestamp) <= as_of_date
-            ]
+            q_end = bisect_right(qqq_daily_bars, as_of_date, key=_et_d)
+            q_series = qqq_daily_bars[max(0, q_end - 65) : q_end]
             q_causal = q_series[:-1]
             q_curr_px = q_series[-1].close if q_series else 0.0
         else:
-            q_causal = [
-                b for b in qqq_daily_bars if daily_bar_session_date(b.timestamp) < as_of_date
-            ]
+            q_end = bisect_left(qqq_daily_bars, as_of_date, key=_et_d)
+            q_causal = qqq_daily_bars[max(0, q_end - 65) : q_end]
             q_quote = quotes.get("QQQ")
             q_curr_px = (
                 qqq_partial_bar.close
@@ -117,19 +119,17 @@ class SwingWatchlistScorer:
             q = quotes.get(sec.symbol)
             s_all = daily_bars_map.get(sec.symbol, [])
             if include_completed_as_of:
-                s_upto = [
-                    b for b in s_all if daily_bar_session_date(b.timestamp) <= as_of_date
-                ]
-                if not s_upto or daily_bar_session_date(s_upto[-1].timestamp) != as_of_date:
+                s_end = bisect_right(s_all, as_of_date, key=_et_d)
+                if s_end == 0 or _et_d(s_all[s_end - 1]) != as_of_date:
                     continue
+                s_upto = s_all[max(0, s_end - 205) : s_end]
                 s_today = s_upto[-1]
                 s_causal = s_upto[:-1]
                 curr_px = s_today.close
                 adv_bars = s_upto[-20:]
             else:
-                s_causal = [
-                    b for b in s_all if daily_bar_session_date(b.timestamp) < as_of_date
-                ]
+                s_end = bisect_left(s_all, as_of_date, key=_et_d)
+                s_causal = s_all[max(0, s_end - 205) : s_end]
                 p_bar = part_map.get(sec.symbol)
                 if q is None and p_bar is None and not s_causal:
                     continue
@@ -158,12 +158,15 @@ class SwingWatchlistScorer:
             ev = earn_map.get(sec.symbol)
             if ev is not None and ev.report_date >= as_of_date:
                 cal_d = (ev.report_date - as_of_date).days
-                trd_d = count_trading_days_between(as_of_date, ev.report_date)
-                if (
-                    cal_d < self.swing_cfg.pre_earnings_buffer_calendar_days
-                    or trd_d < self.swing_cfg.pre_earnings_buffer_trading_days
-                ):
+                pre_cal = self.swing_cfg.pre_earnings_buffer_calendar_days
+                pre_trd = self.swing_cfg.pre_earnings_buffer_trading_days
+                if cal_d < pre_cal:
+                    trd_d = count_trading_days_between(as_of_date, ev.report_date)
                     reasons.append(f"earnings buffer ({trd_d}td/{cal_d}cd, {ev.timing})")
+                elif cal_d <= max(pre_cal, pre_trd * 2 + 6):
+                    trd_d = count_trading_days_between(as_of_date, ev.report_date)
+                    if trd_d < pre_trd:
+                        reasons.append(f"earnings buffer ({trd_d}td/{cal_d}cd, {ev.timing})")
 
             # Closed-form Institutional Core + Stage-2/VCP + 20d/60d RS score:
             # Eliminates un-backtestable Futu `capital_flows` / `insiders` ghost-weight divergence

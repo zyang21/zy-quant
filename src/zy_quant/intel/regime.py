@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_left, bisect_right
 from datetime import date, datetime, timezone
 from typing import Mapping, Optional, Sequence
 
 from zy_quant.config import RegimeConfig, SwingPipelineConfig
 from zy_quant.intel.market_hours import daily_bar_session_date
 from zy_quant.models import Bar, RegimeLight, RegimeSnapshot
-from zy_quant.strategy.adaptive import compute_adaptive_vol_thresholds
 from zy_quant.strategy.indicators import compute_sma
 
 
@@ -39,12 +39,18 @@ class DailyRegimeDetector:
         as_of_date: Optional[date],
         partial_bar: Optional[Bar],
         include_completed_as_of: bool,
+        max_tail: Optional[int] = None,
     ) -> list[Bar]:
         if as_of_date is None:
-            return list(bars)
+            out = list(bars[-max_tail:]) if (max_tail and len(bars) > max_tail) else list(bars)
+            return out
         if include_completed_as_of:
-            return [b for b in bars if self._et_date(b) <= as_of_date]
-        out = [b for b in bars if self._et_date(b) < as_of_date]
+            end_idx = bisect_right(bars, as_of_date, key=self._et_date)
+            start_idx = max(0, end_idx - max_tail) if max_tail else 0
+            return list(bars[start_idx:end_idx])
+        end_idx = bisect_left(bars, as_of_date, key=self._et_date)
+        start_idx = max(0, end_idx - max_tail) if max_tail else 0
+        out = list(bars[start_idx:end_idx])
         if partial_bar is not None and self._et_date(partial_bar) == as_of_date:
             out.append(partial_bar)
         return out
@@ -103,7 +109,7 @@ class DailyRegimeDetector:
                 if sym in ("QQQ", "SPY", "SGOV", "BIL"):
                     continue
                 u_part = universe_partial_bars.get(sym) if universe_partial_bars else None
-                u_slice = self._slice_causal(ubars, as_of_date, u_part, include_completed_as_of)
+                u_slice = self._slice_causal(ubars, as_of_date, u_part, include_completed_as_of, max_tail=55)
                 if len(u_slice) >= 25:
                     counted += 1
                     u_c = [x.close for x in u_slice]
@@ -129,6 +135,8 @@ class DailyRegimeDetector:
 
         adaptive_enabled = self.use_adaptive_vol if use_adaptive_vol is None else bool(use_adaptive_vol)
         if adaptive_enabled:
+            from zy_quant.strategy.adaptive import compute_adaptive_vol_thresholds
+
             yellow_thresh, red_thresh = compute_adaptive_vol_thresholds(
                 q_closes,
                 fallback_yellow=self.cfg.vix_yellow_threshold,

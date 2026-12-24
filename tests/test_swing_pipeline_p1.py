@@ -212,7 +212,7 @@ def test_swing_poison_bar_zero_lookahead_and_dual_clock_backtester(tmp_path: Pat
     dec_1545_utc = datetime(2026, 11, 25, 15, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
 
     for idx, sym in enumerate(syms):
-        drift = 0.0018 if sym in ("QQQ", "SPY") else 0.0028
+        drift = 0.0009 if sym in ("QQQ", "SPY") else 0.0028
         b1d, b15 = _make_consistent_1d_and_15m_series(
             sym,
             n_days=270,
@@ -834,12 +834,13 @@ def test_gtc_modify_failure_short_flip_guard_fractional_gap_and_multifill_ledger
 
 def test_earnings_cache_resilience_amc_pead_yellow_sizing_and_web_swing_mode(tmp_path: Path) -> None:
     """
-    Regression tests for Review Findings #5, #6, & #8:
+    Regression tests for Review Findings #5, #6, & #8 + G8 Pruning Verdict:
       - `EarningsCalendarFeed` preserves valid disk cache when Nasdaq HTTP fails (never overwrites with `{}`)
-      - `PEAD_CONTINUATION` evaluates gap reaction bar on `T+1` for `AMC` earnings
+      - Pruned `PEAD_CONTINUATION` is no longer emitted, while `DONCHIAN_20D_RS` triggers cleanly
+        outside the `+14d` earnings blackout (and is vetoed inside `+14d`)
       - Un-splittable 1-share lot at `+1.8R` (`< +2.5R`) exits 100% before earnings
       - `YELLOW` (`0.65x`) & `tier_10k` `6%+` daily stops size cleanly without floor starvation
-      - `ControlCenterApplication.get_strategy_summary()` exposes `swing_1d` blueprint
+      - `ControlCenterApplication.get_strategy_summary()` exposes `swing_1d` blueprint with `DONCHIAN_20D_RS`
     """
     cache_file = tmp_path / "earnings_calendar.json"
     cache_file.write_text(
@@ -856,25 +857,61 @@ def test_earnings_cache_resilience_amc_pead_yellow_sizing_and_web_swing_mode(tmp
     disk_after = json.loads(cache_file.read_text(encoding="utf-8"))
     assert "NVDA" in disk_after["events"]  # Disk cache NOT wiped on HTTP 503!
 
-    # AMC PEAD Continuation: Wednesday AMC report (Nov 18) gaps up Thursday (Nov 19 = reaction_date), breaks out Monday Nov 23 (T+2)!
+    # Post-G8 pruning: `PEAD_CONTINUATION` is deleted; `DONCHIAN_20D_RS` triggers outside `+14d` blackout
     settings = AppSettings.load()
     swing_eng = DailySwingSignalEngine(settings.strategy_cfg.entry, settings.strategy_cfg.regime, settings.strategy_cfg.swing)
     qqq_d = _make_daily_series("QQQ", n_days=120, end_d=date(2026, 11, 23), start_px=480.0, daily_drift=0.001)
     nvda_d = _make_daily_series("NVDA", n_days=120, end_d=date(2026, 11, 18), start_px=130.0, daily_drift=0.0015)
     pre_c = nvda_d[-1].close
     nvda_d.extend([
-        # Thu Nov 19 (AMC reaction gap-up +6.5%!)
+        # Thu Nov 19 (AMC reaction gap-up +6.5%)
         Bar("NVDA", datetime(2026, 11, 19, 12, 0, tzinfo=timezone.utc), round(pre_c * 1.05, 2), round(pre_c * 1.07, 2), round(pre_c * 1.045, 2), round(pre_c * 1.065, 2), 18_000_000.0),
         # Fri Nov 20 (tight inside consolidation holding above gap low)
         Bar("NVDA", datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc), round(pre_c * 1.06, 2), round(pre_c * 1.068, 2), round(pre_c * 1.052, 2), round(pre_c * 1.064, 2), 9_000_000.0),
-        # Mon Nov 23 (T+2 PEAD continuation breakout above post-earnings high on 1.5x RVOL!)
+        # Mon Nov 23 (20d Donchian RS breakout on high RVOL, well outside upcoming +14d blackout)
         Bar("NVDA", datetime(2026, 11, 23, 12, 0, tzinfo=timezone.utc), round(pre_c * 1.066, 2), round(pre_c * 1.09, 2), round(pre_c * 1.062, 2), round(pre_c * 1.085, 2), 16_000_000.0),
     ])
-    pead_sig = swing_eng.evaluate_entry(
-        "NVDA", "Semiconductors", RegimeLight.GREEN, 85.0, nvda_d, qqq_d,
-        as_of_date=date(2026, 11, 23), recent_earnings=EarningsEvent("NVDA", date(2026, 11, 18), "AMC"), include_completed_as_of=True,
+    # 1. Requesting pruned `PEAD_CONTINUATION` explicitly emits None
+    assert (
+        swing_eng.evaluate_entry(
+            "NVDA", "Semiconductors", RegimeLight.GREEN, 85.0, nvda_d, qqq_d,
+            as_of_date=date(2026, 11, 23),
+            past_earnings=EarningsEvent("NVDA", date(2026, 11, 18), "AMC"),
+            allowed_setups={SetupType.PEAD_CONTINUATION},
+            include_completed_as_of=True,
+        )
+        is None
     )
-    assert pead_sig is not None and pead_sig.setup == SetupType.PEAD_CONTINUATION
+    # 2. Pure PEAD tape without 60d RS leadership (`qqq_fast` outruns `nvda_d`) also emits None (PEAD branch deleted)
+    qqq_fast = _make_daily_series("QQQ", n_days=120, end_d=date(2026, 11, 23), start_px=480.0, daily_drift=0.0035)
+    assert (
+        swing_eng.evaluate_entry(
+            "NVDA", "Semiconductors", RegimeLight.GREEN, 85.0, nvda_d, qqq_fast,
+            as_of_date=date(2026, 11, 23),
+            past_earnings=EarningsEvent("NVDA", date(2026, 11, 18), "AMC"),
+            include_completed_as_of=True,
+        )
+        is None
+    )
+    # 3. With RS leadership outside `+14d` blackout, `DONCHIAN_20D_RS` triggers cleanly
+    donchian_sig = swing_eng.evaluate_entry(
+        "NVDA", "Semiconductors", RegimeLight.GREEN, 85.0, nvda_d, qqq_d,
+        as_of_date=date(2026, 11, 23),
+        upcoming_earnings=EarningsEvent("NVDA", date(2027, 2, 24), "AMC"),
+        past_earnings=EarningsEvent("NVDA", date(2026, 11, 18), "AMC"),
+        include_completed_as_of=True,
+    )
+    assert donchian_sig is not None and donchian_sig.setup == SetupType.DONCHIAN_20D_RS
+    # 4. Inside `+14d` pre-earnings blackout, `DONCHIAN_20D_RS` is strictly vetoed
+    assert (
+        swing_eng.evaluate_entry(
+            "NVDA", "Semiconductors", RegimeLight.GREEN, 85.0, nvda_d, qqq_d,
+            as_of_date=date(2026, 11, 23),
+            upcoming_earnings=EarningsEvent("NVDA", date(2026, 12, 3), "AMC"),
+            include_completed_as_of=True,
+        )
+        is None
+    )
 
     # Un-splittable 1-share lot at +1.8R (< +2.5R) exits 100% before earnings!
     exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, SchwabZeroFeeModel())
