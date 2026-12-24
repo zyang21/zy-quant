@@ -415,16 +415,25 @@ def test_daemon_config_reload_signature_and_missing_dir_noop(tmp_path: Path) -> 
     # Unchanged files -> no reload
     assert daemon.refresh_config_if_needed() is False
 
-    # Mutate settings.local.json -> reloads once, then no-ops again
+    # Mutate settings.local.json -> reloads once (including market_data + broker fields), then no-ops again
     local_p = tmp_path / "config" / "settings.local.json"
     cfg_data = json.loads(local_p.read_text(encoding="utf-8"))
     cfg_data["account_tier"] = "tier_10k"
     cfg_data["broker_provider"] = "alpaca_paper"
+    cfg_data["alpaca"] = {"enabled": True, "api_key": "NEW_KEY", "secret_key": "NEW_SEC", "feed": "sip"}
     local_p.write_text(json.dumps(cfg_data, indent=2) + "\n  ", encoding="utf-8")
+
+    # Attach writable market_data attributes to verify Alpaca hot-reload in daemon
+    daemon.market_data.enabled = False  # type: ignore[attr-defined]
+    daemon.market_data.api_key = ""  # type: ignore[attr-defined]
+    daemon.market_data.secret_key = ""  # type: ignore[attr-defined]
+    daemon.market_data.feed = "iex"  # type: ignore[attr-defined]
 
     assert daemon.refresh_config_if_needed() is True
     assert daemon.settings.active_tier_key == "tier_10k"
     assert daemon.settings.runtime_cfg.broker_provider == "alpaca_paper"
+    assert daemon.market_data.api_key == "NEW_KEY"  # type: ignore[attr-defined]
+    assert daemon.market_data.feed == "sip"  # type: ignore[attr-defined]
     assert daemon.refresh_config_if_needed() is False
 
     # Absent config directory (isolated test fixture) -> safe no-op without replacing injected deps
@@ -600,16 +609,31 @@ def test_readonly_scan_zero_broker_calls_during_rth(
 ) -> None:
     settings = _make_isolated_settings(tmp_path)
     end_d = date(2026, 12, 22)
+    rth_utc = datetime(2026, 12, 22, 11, 30, tzinfo=ET_TZ).astimezone(timezone.utc)
     syms = ["QQQ", "SPY", "NVDA", "MSFT", "AAPL"]
     daily = _make_synthetic_daily_series(syms, end_d, num_days=270, bull_mode=True)
+    bars_15m = {
+        sym: [
+            Bar(
+                sym,
+                datetime(2026, 12, 22, 9, 30 + i * 15, tzinfo=ET_TZ).astimezone(timezone.utc),
+                daily[sym][-2].close,
+                daily[sym][-2].close * 1.01,
+                daily[sym][-2].close * 0.99,
+                daily[sym][-2].close * 1.005,
+                150_000.0,
+            )
+            for i in range(2)
+        ]
+        for sym in syms
+    }
     web_ctx = ControlCenterApplication(settings)
-    web_ctx.daemon.market_data = _MockMarketData(daily)
+    web_ctx.daemon.market_data = _MockMarketData(daily, bars_15m)
 
     connect_calls = 0
     reconcile_calls = 0
+    order_calls = 0
     step_calls = 0
-
-    monkeypatch.setattr(web_ctx.daemon.gateway, "connect", lambda: (connect_calls := connect_calls + 1) and True)
 
     def _fail_connect() -> bool:
         nonlocal connect_calls
@@ -621,12 +645,27 @@ def test_readonly_scan_zero_broker_calls_during_rth(
         reconcile_calls += 1
         return []
 
+    def _fail_order(*_a: Any, **_kw: Any) -> Optional[str]:
+        nonlocal order_calls
+        order_calls += 1
+        return "SHOULD-NOT-RUN"
+
     def _fail_step(*_a: Any, **_kw: Any) -> Dict[str, Any]:
         nonlocal step_calls
         step_calls += 1
         return {}
 
+    # Pin POST /api/scan's run_readonly_scan to a deterministic RTH timestamp (11:30 ET)
+    orig_ro_scan = web_ctx.daemon.swing_pipeline.run_readonly_scan
+    monkeypatch.setattr(
+        web_ctx.daemon.swing_pipeline,
+        "run_readonly_scan",
+        lambda now_utc=None, check_edgar=False, reconcile_orders=False: orig_ro_scan(
+            now_utc=rth_utc, check_edgar=check_edgar, reconcile_orders=reconcile_orders
+        ),
+    )
     monkeypatch.setattr(web_ctx.daemon.gateway, "connect", _fail_connect)
+    monkeypatch.setattr(web_ctx.daemon.gateway, "place_limit_order", _fail_order)
     monkeypatch.setattr(web_ctx.daemon, "reconcile_open_orders", _fail_reconcile)
     monkeypatch.setattr(web_ctx.daemon, "step_scheduled", _fail_step)
     monkeypatch.setattr(web_app_mod, "ctx", web_ctx)
@@ -636,8 +675,10 @@ def test_readonly_scan_zero_broker_calls_during_rth(
     assert resp.status_code == 200
     body = resp.json()["cycle"]
     assert body["readonly_scan"] is True
+    assert body["phase"] == "IDLE_GTC_ARMED"
     assert connect_calls == 0
     assert reconcile_calls == 0
+    assert order_calls == 0
     assert step_calls == 0
 
 

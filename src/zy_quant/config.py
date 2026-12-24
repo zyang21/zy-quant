@@ -6,6 +6,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -384,7 +385,7 @@ class AppSettings(BaseModel):
 
     def resolve_schwab_token_path(self) -> Path:
         if bool(os.getenv("PYTEST_CURRENT_TEST")) and self.root_dir == default_project_root():
-            return self.root_dir / "data" / ".pytest_isolated_nonexistent_tokens.json"
+            return Path(tempfile.gettempdir()) / f"zy_quant_pytest_isolated_{os.getpid()}.json"
         raw_p = Path(self.runtime_cfg.schwab.token_path or "data/.schwab_tokens.json")
         return raw_p if raw_p.is_absolute() else (self.root_dir / raw_p)
 

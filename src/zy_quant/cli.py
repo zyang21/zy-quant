@@ -75,8 +75,11 @@ class QuantCLI:
         web_cfg = self.settings.runtime_cfg.web
         resolved_host = host or web_cfg.host
         resolved_port = port or web_cfg.port
-        if auto_daemon is not None:
-            os.environ["ZY_AUTO_START_DAEMON"] = "1" if auto_daemon else "0"
+        if auto_daemon:
+            logging.getLogger("zy_quant.cli").warning(
+                "--auto-daemon is deprecated and ignored under single-writer architecture; "
+                "scheduled trading runs exclusively in `zy-quant daemon --scheduled`."
+            )
         if tier:
             os.environ["ZY_ACCOUNT_TIER"] = tier
         uvicorn.run("zy_quant.web.app:app", host=resolved_host, port=resolved_port, reload=False)
@@ -570,10 +573,16 @@ def main() -> None:
         configure_daemon_file_logging(cli.settings.root_dir)
         daemon = TradingDaemon(cli.settings)
         if args.once:
-            daemon.startup_reconcile()
-            out = daemon.step_scheduled(tier_override=args.tier, check_edgar=args.edgar, force_when_closed=True)
-            print(json.dumps(out, indent=2, ensure_ascii=False))
-            daemon.gateway.close()
+            try:
+                daemon.startup_reconcile()
+                out = daemon.step_scheduled(tier_override=args.tier, check_edgar=args.edgar, force_when_closed=True)
+                print(json.dumps(out, indent=2, ensure_ascii=False))
+            finally:
+                try:
+                    daemon.write_heartbeat("STOPPED", next_sleep_minutes=0, extra={"exit_reason": "ONCE_COMPLETE"})
+                except Exception:
+                    pass
+                daemon.gateway.close()
         else:
             daemon.run_forever(tier_override=args.tier, scheduled_auto_exit=args.scheduled)
     elif args.cmd == "history":

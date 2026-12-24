@@ -179,11 +179,9 @@ class TradingDaemon:
                 fresh.runtime_cfg.broker_provider != prev.runtime_cfg.broker_provider
                 or fresh.effective_trd_env != prev.effective_trd_env
                 or fresh.effective_account_mode != prev.effective_account_mode
-                or fresh.runtime_cfg.schwab.app_key != prev.runtime_cfg.schwab.app_key
-                or fresh.runtime_cfg.schwab.app_secret != prev.runtime_cfg.schwab.app_secret
-                or fresh.runtime_cfg.schwab.account_hash != prev.runtime_cfg.schwab.account_hash
-                or fresh.runtime_cfg.alpaca_trading.api_key != prev.runtime_cfg.alpaca_trading.api_key
-                or fresh.runtime_cfg.alpaca_trading.secret_key != prev.runtime_cfg.alpaca_trading.secret_key
+                or fresh.runtime_cfg.schwab.model_dump() != prev.runtime_cfg.schwab.model_dump()
+                or fresh.runtime_cfg.alpaca_trading.model_dump()
+                != prev.runtime_cfg.alpaca_trading.model_dump()
             )
             db_changed = fresh.resolve_db_path() != prev.resolve_db_path()
 
@@ -195,6 +193,15 @@ class TradingDaemon:
             self.exit_engine = ScientificExitAndSizingEngine(
                 fresh.strategy_cfg.exit_models, self.fee_model
             )
+
+            if hasattr(self.market_data, "api_key"):
+                apca = fresh.runtime_cfg.alpaca
+                self.market_data.enabled = apca.enabled  # type: ignore[attr-defined]
+                self.market_data.api_key = (apca.api_key or "").strip()  # type: ignore[attr-defined]
+                self.market_data.secret_key = (apca.secret_key or "").strip()  # type: ignore[attr-defined]
+                self.market_data.feed = (apca.feed or "iex").strip().lower()  # type: ignore[attr-defined]
+                if hasattr(self.market_data, "proxy_url"):
+                    self.market_data.proxy_url = (apca.proxy_url or "").strip()  # type: ignore[attr-defined]
 
             if db_changed:
                 self.store = StateStore(fresh.resolve_db_path())
@@ -1918,12 +1925,32 @@ class TradingDaemon:
                             reason,
                         )
                         break
-                    sleep_sec = self._clamp_scheduled_sleep_seconds(sleep_sec)
-                    self.write_heartbeat(
-                        "ACTIVE",
-                        next_sleep_minutes=max(1, int(round(sleep_sec / 60.0))),
-                        extra={"scheduled_auto_exit": True, "auto_exit_check": reason},
-                    )
+                    clamped_sec = self._clamp_scheduled_sleep_seconds(sleep_sec)
+                    if clamped_sec != sleep_sec:
+                        sleep_sec = clamped_sec
+                        prev_hb = self.store.get_flag("daemon_heartbeat") or {}
+                        merged_extra = {
+                            k: v
+                            for k, v in prev_hb.items()
+                            if k
+                            not in (
+                                "state",
+                                "alive",
+                                "pid",
+                                "next_sleep_minutes",
+                                "broker_provider",
+                                "broker_connected",
+                                "trd_env",
+                                "timestamp",
+                            )
+                        }
+                        merged_extra["scheduled_auto_exit"] = True
+                        merged_extra["auto_exit_check"] = reason
+                        self.write_heartbeat(
+                            "ACTIVE",
+                            next_sleep_minutes=max(1, int(round(sleep_sec / 60.0))),
+                            extra=merged_extra,
+                        )
 
                 for _ in range(sleep_sec):
                     if self._stop_requested:
