@@ -13,6 +13,12 @@ from typing import Optional
 import uvicorn
 
 from zy_quant.backtest.engine import BacktestEngine
+from zy_quant.backtest.walk_forward import (
+    preload_walk_forward_batch_1d,
+    run_g8_challenger_gate,
+    run_g8_setup_ablation,
+    run_walk_forward_suite,
+)
 from zy_quant.config import VALID_BROKER_PROVIDERS, AppSettings
 from zy_quant.fees import build_fee_model_for_provider
 from zy_quant.gateway.alpaca_adapter import AlpacaMarketDataAdapter
@@ -303,6 +309,180 @@ class QuantCLI:
                 f"  {t['exit_time'][:16]}  {t['symbol']:<6} {t['setup']:<14} qty={t['shares']}  "
                 f"${t['entry_price']} -> ${t['exit_price']}  net=${t['net_pnl_usd']:+.2f} ({t['r_multiple']:+.2f}R) [{t['exit_reason']}]"
             )
+
+    def run_walk_forward(
+        self,
+        tiers_csv: str = "tier_25k",
+        modes_csv: str = "MARGIN,CASH",
+        pit_csv: Optional[str] = None,
+        earnings_json: Optional[str] = None,
+        ablate: bool = False,
+        challengers: bool = False,
+        stress_2x: bool = False,
+        as_json: bool = False,
+    ) -> None:
+        tiers = [t.strip() for t in tiers_csv.split(",") if t.strip()] or ["tier_25k"]
+        modes = [m.strip().upper() for m in modes_csv.split(",") if m.strip()] or ["MARGIN", "CASH"]
+
+        bar_cache = HistoricalBarCache(self.settings.resolve_bar_cache_path())
+        fb_adapter = YahooMarketDataAdapter(
+            allow_synthetic_fallback=self.settings.runtime_cfg.allow_synthetic_fallback
+        )
+        data_adapter = AlpacaMarketDataAdapter(
+            alpaca_cfg=self.settings.runtime_cfg.alpaca,
+            bar_cache=bar_cache,
+            fallback=fb_adapter,
+        )
+        pit_filter = PointInTimeUniverseFilter.from_csv(Path(pit_csv)) if pit_csv else None
+        earnings_store = (
+            HistoricalEarningsStore.from_json(Path(earnings_json)) if earnings_json else None
+        )
+        batch_1d = preload_walk_forward_batch_1d(
+            self.settings, data_adapter, pit_filter=pit_filter
+        )
+
+        payload: dict = {
+            "walk_forward_suite": run_walk_forward_suite(
+                self.settings,
+                data_adapter,
+                tiers=tiers,
+                modes=modes,
+                pit_filter=pit_filter,
+                earnings_store=earnings_store,
+                include_stress_2x=stress_2x,
+                preloaded_batch_1d=batch_1d,
+            )
+        }
+        ablation_out: Optional[dict] = None
+        if ablate:
+            ablation_out = run_g8_setup_ablation(
+                self.settings,
+                data_adapter,
+                tier_key=tiers[0],
+                account_mode=modes[0],
+                pit_filter=pit_filter,
+                earnings_store=earnings_store,
+                preloaded_batch_1d=batch_1d,
+            )
+            payload["g8_setup_ablation"] = ablation_out
+        if challengers:
+            retained_override = (
+                ablation_out["retained_setups"]
+                if (ablation_out is not None and ablation_out.get("retained_setups"))
+                else None
+            )
+            payload["g8_challenger_gate"] = run_g8_challenger_gate(
+                self.settings,
+                data_adapter,
+                allowed_setups=retained_override,
+                tier_key=tiers[0],
+                account_mode=modes[0],
+                pit_filter=pit_filter,
+                earnings_store=earnings_store,
+                preloaded_batch_1d=batch_1d,
+            )
+
+        if as_json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return
+
+        suite = payload["walk_forward_suite"]
+        print("=" * 108)
+        print(
+            f" zy-quant Multi-Cycle Walk-Forward Validation  |  Tiers: {','.join(tiers)}  |  "
+            f"Modes: {','.join(modes)}  |  2x Stress: {'ON' if stress_2x else 'OFF'}"
+        )
+        print("=" * 108)
+        for run_key, run_data in suite["runs"].items():
+            print(f"\n[{run_key}]")
+            print(
+                f"  {'WINDOW':<22} {'MULT':<5} {'NET RET':>9} {'PF':>6} {'MAX DD':>8} "
+                f"{'TRADES':>7} {'WIN%':>6} {'FEES $':>9} {'SWEEP $':>9} {'QQQ%':>8} {'SPY%':>8}"
+            )
+            rows_to_print = [
+                ("full_2021_2026", run_data["full_cycle"]),
+                *list(run_data["regimes"].items()),
+                *list(run_data["walk_forward_folds"].items()),
+            ]
+            for win_name, mult_map in rows_to_print:
+                for m_key, m in mult_map.items():
+                    bench = m.get("risk_xray", {}).get("benchmarks_open_anchored_pct", {})
+                    q_txt = f"{bench['QQQ']:+.1f}%" if "QQQ" in bench else "—"
+                    s_txt = f"{bench['SPY']:+.1f}%" if "SPY" in bench else "—"
+                    print(
+                        f"  {win_name:<22} {m_key:<5} {m['net_return_pct']:>+8.2f}% {m['profit_factor']:>6.2f} "
+                        f"{-m['max_drawdown_pct']:>7.2f}% {m['total_closed_trades']:>7} "
+                        f"{m['win_rate_pct']:>5.1f}% {m['total_fees_usd']:>9.2f} "
+                        f"{m['sweep_carry_usd']:>+9.2f} {q_txt:>8} {s_txt:>8}"
+                    )
+
+            full_1x_xray = run_data["full_cycle"]["1x"].get("risk_xray", {})
+            dd_x = full_1x_xray.get("drawdown", {})
+            vol_x = full_1x_xray.get("volatility", {})
+            print(
+                f"  Risk X-Ray (1x Full): Max Underwater = {dd_x.get('max_underwater_trading_days', 0)} td  |  "
+                f"Ann Vol = {vol_x.get('portfolio_vol_ann_pct', 0.0):.2f}%  |  "
+                f"Euler Recon Err = {vol_x.get('reconciliation_error_pct', 0.0):.2e}%"
+            )
+            for idx_ep, ep in enumerate(dd_x.get("top_5_episodes", []), start=1):
+                rec_s = ep["recovery_date"] or "UNRECOVERED"
+                print(
+                    f"    DD #{idx_ep}: {ep['peak_date']} -> {ep['trough_date']} -> {rec_s}  "
+                    f"depth=-{ep['depth_pct']:.2f}%  underwater={ep['underwater_trading_days']} td"
+                )
+            top_vols = list(vol_x.get("holding_vol_contributions_pct", {}).items())[:5]
+            if top_vols:
+                vol_str = ", ".join(f"{sym}={val:+.2f}%" for sym, val in top_vols)
+                print(f"    Top Vol Contributors: {vol_str}")
+
+        if ablation_out is not None:
+            print("\n" + "=" * 108)
+            print(
+                f" G8 Setup Subtraction Ablation  |  Tier: {ablation_out['tier_key']} ({ablation_out['account_mode']})  |  "
+                f"Anchor: {ablation_out['anchor_setup']}"
+            )
+            print("-" * 108)
+            print(f"  {'SETUPS':<48} {'NET RET':>9} {'PF':>6} {'MAX DD':>8} {'TRADES':>7} {'WIN%':>6}")
+            for name, d in ablation_out["single_setups"].items():
+                fc = d["full_cycle"]
+                print(
+                    f"  {name:<48} {fc['net_return_pct']:>+8.2f}% {fc['profit_factor']:>6.2f} "
+                    f"{-fc['max_drawdown_pct']:>7.2f}% {fc['total_closed_trades']:>7} {fc['win_rate_pct']:>5.1f}%"
+                )
+            for name, d in ablation_out["minimal_pairs"].items():
+                fc = d["full_cycle"]
+                print(
+                    f"  {name:<48} {fc['net_return_pct']:>+8.2f}% {fc['profit_factor']:>6.2f} "
+                    f"{-fc['max_drawdown_pct']:>7.2f}% {fc['total_closed_trades']:>7} {fc['win_rate_pct']:>5.1f}%"
+                )
+            fc_all = ablation_out["all_4_combined"]["full_cycle"]
+            print(
+                f"  {'ALL_4_COMBINED':<48} {fc_all['net_return_pct']:>+8.2f}% {fc_all['profit_factor']:>6.2f} "
+                f"{-fc_all['max_drawdown_pct']:>7.2f}% {fc_all['total_closed_trades']:>7} {fc_all['win_rate_pct']:>5.1f}%"
+            )
+            print(f"  Retained Setups: {ablation_out['retained_setups']}")
+            print(f"  Pruned Setups  : {ablation_out['pruned_setups']}")
+
+        if "g8_challenger_gate" in payload:
+            cg = payload["g8_challenger_gate"]
+            print("\n" + "=" * 108)
+            print(
+                f" G8 Challenger vs Fixed Baseline Gate  |  Primary: {cg['primary_tier']} ({cg['primary_mode']})"
+            )
+            print("-" * 108)
+            print(f"  {'VARIANT':<22} {'NET RET':>9} {'PF':>6} {'MAX DD':>8} {'TRADES':>7} {'PASS':>6} {'VERDICT':>10}")
+            for v_name, v_data in cg["variants"].items():
+                fc = v_data["full_cycle"]
+                if v_name == "fixed_baseline":
+                    pass_s, verd_s = "—", "BASELINE"
+                else:
+                    vd = cg["verdicts"][v_name]
+                    pass_s = f"{vd['regimes_passed_count']}/4"
+                    verd_s = vd["verdict"]
+                print(
+                    f"  {v_name:<22} {fc['net_return_pct']:>+8.2f}% {fc['profit_factor']:>6.2f} "
+                    f"{-fc['max_drawdown_pct']:>7.2f}% {fc['total_closed_trades']:>7} {pass_s:>6} {verd_s:>10}"
+                )
 
     def run_config_show(self, consolidate_local: bool = False) -> None:
         local_path = self.settings.root_dir / "config" / "settings.local.json"
@@ -641,6 +821,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt.add_argument("--broker-fees", dest="broker_fees", default=None, choices=list(VALID_BROKER_PROVIDERS), help="Broker fee schedule override")
     p_bt.add_argument("--json", action="store_true")
 
+    p_wf = sub.add_parser("walk-forward", help="Run multi-cycle walk-forward validation, Risk X-Ray & G8 ablation/challenger gates")
+    p_wf.add_argument("--tiers", default="tier_25k", help="Comma-separated account tiers (default: tier_25k)")
+    p_wf.add_argument("--modes", default="MARGIN,CASH", help="Comma-separated account modes (default: MARGIN,CASH)")
+    p_wf.add_argument("--pit-csv", dest="pit_csv", default=None, help="Point-in-Time constituent CSV (symbol,start_date,end_date,sector)")
+    p_wf.add_argument("--earnings-json", dest="earnings_json", default=None, help="Multi-quarter historical earnings JSON")
+    p_wf.add_argument("--ablate", action="store_true", help="Run G8 entry setup subtraction ablation")
+    p_wf.add_argument("--challengers", action="store_true", help="Run G8 adaptive challenger vs fixed baseline gate")
+    p_wf.add_argument("--stress-2x", dest="stress_2x", action="store_true", help="Include isolated 2x realized friction stress replay")
+    p_wf.add_argument("--json", action="store_true")
+
     p_bf = sub.add_parser("backfill-bars", help="Backfill multi-year split-adjusted 1d bars into local SQLite BarCache")
     p_bf.add_argument("--from", dest="start_date", default="2019-12-01", help="Start date YYYY-MM-DD (default: 2019-12-01)")
     p_bf.add_argument("--to", dest="end_date", default="2026-11-30", help="End date YYYY-MM-DD (default: 2026-11-30)")
@@ -740,6 +930,17 @@ def main() -> None:
             clock_mode=args.clock_mode,
             broker_fees=args.broker_fees,
             earnings_json=args.earnings_json,
+        )
+    elif args.cmd == "walk-forward":
+        cli.run_walk_forward(
+            tiers_csv=args.tiers,
+            modes_csv=args.modes,
+            pit_csv=args.pit_csv,
+            earnings_json=args.earnings_json,
+            ablate=args.ablate,
+            challengers=args.challengers,
+            stress_2x=args.stress_2x,
+            as_json=args.json,
         )
     elif args.cmd == "backfill-bars":
         cli.run_backfill_bars(

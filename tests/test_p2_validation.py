@@ -9,6 +9,17 @@ from pathlib import Path
 from typing import Any, List
 
 from zy_quant.backtest.engine import BacktestEngine
+from zy_quant.backtest.walk_forward import (
+    _regime_passes_g8,
+    build_risk_xray,
+    compute_drawdown_xray,
+    compute_euler_holding_volatility,
+    compute_open_anchored_benchmark_returns,
+    run_g8_challenger_gate,
+    run_g8_setup_ablation,
+    run_walk_forward_suite,
+)
+from zy_quant.cli import build_parser
 from zy_quant.config import AlpacaDataConfig, AppSettings, UniverseSecurity
 from zy_quant.fees import SchwabZeroFeeModel
 from zy_quant.gateway.alpaca_adapter import AlpacaMarketDataAdapter, build_causal_partial_1d_bar
@@ -1284,6 +1295,529 @@ def test_adaptive_challengers_poison_bar_zero_lookahead(tmp_path: Path) -> None:
     assert res_poison.net_pnl_usd == res_clean.net_pnl_usd
     assert res_poison.trades == res_clean.trades
     assert res_poison.equity_curve == res_clean.equity_curve
+
+
+def test_drawdown_xray_top5_and_unrecovered_trailing_dd() -> None:
+    """
+    Verifies `compute_drawdown_xray`:
+      - Detects all 6 drawdown episodes, ranks Top 5 strictly by depth descending,
+      - Preserves exact peak/trough/recovery ISO dates & depths,
+      - Closes an unrecovered end-of-window trailing drawdown with `recovery_date=None`
+        and `underwater_trading_days = (n - 1) - peak_idx`,
+      - Reports exact `max_underwater_trading_days`, and handles empty/flat curves cleanly.
+    """
+    # Empty & monotonic rising curves
+    assert compute_drawdown_xray([]) == {
+        "top_5_episodes": [],
+        "max_underwater_trading_days": 0,
+        "total_episodes": 0,
+    }
+    rising = [
+        {"date": "2024-01-02", "equity_usd": 100.0},
+        {"date": "2024-01-03", "equity_usd": 105.0},
+        {"date": "2024-01-04", "equity_usd": 110.0},
+    ]
+    assert compute_drawdown_xray(rising) == {
+        "top_5_episodes": [],
+        "max_underwater_trading_days": 0,
+        "total_episodes": 0,
+    }
+
+    # Build 6 distinct drawdown episodes: 5 recovered + 1 unrecovered trailing episode
+    # Ep1: 100 -> 96 (-4.0%), recovered idx 2 (uw=2)
+    # Ep2: 100 -> 90 (-10.0%), recovered idx 5 (uw=3)
+    # Ep3: 105 -> 99.75 (-5.0%), recovered idx 7 (uw=2)
+    # Ep4: 110 -> 108.9 (-1.0%, ranked #6 -> excluded from Top 5), recovered idx 9 (uw=2)
+    # Ep5: 120 -> 96 (-20.0%, deepest), recovered idx 14 (uw=5)
+    # Ep6: 125 -> 100 (-20.0%? let's make -16.0% -> 105) unrecovered trailing from peak idx 15 to idx 21 (uw = 21 - 15 = 6, max_uw!)
+    equities = [
+        100.0,  # 0  peak Ep1
+        96.0,   # 1  trough Ep1 (-4%)
+        100.0,  # 2  recover Ep1, peak Ep2
+        94.0,   # 3
+        90.0,   # 4  trough Ep2 (-10%)
+        105.0,  # 5  recover Ep2, peak Ep3
+        99.75,  # 6  trough Ep3 (-5%)
+        110.0,  # 7  recover Ep3, peak Ep4
+        108.9,  # 8  trough Ep4 (-1%)
+        120.0,  # 9  recover Ep4, peak Ep5
+        112.0,  # 10
+        102.0,  # 11
+        96.0,   # 12 trough Ep5 (-20%)
+        108.0,  # 13
+        125.0,  # 14 recover Ep5 (uw=14-9=5), peak Ep6
+        120.0,  # 15
+        115.0,  # 16
+        105.0,  # 17 trough Ep6 (-16%)
+        110.0,  # 18
+        112.0,  # 19
+        118.0,  # 20 (n=21 -> last idx=20, uw=20-14=6)
+    ]
+    days = _trading_days_series(date(2024, 1, 2), len(equities))
+    curve = [
+        {"timestamp": f"{d.isoformat()}T20:45:00+00:00", "date": d.isoformat(), "equity_usd": eq}
+        for d, eq in zip(days, equities)
+    ]
+
+    xray = compute_drawdown_xray(curve, daily_equity_exact=equities)
+    assert xray["total_episodes"] == 6
+    assert xray["max_underwater_trading_days"] == 6
+    top5 = xray["top_5_episodes"]
+    assert len(top5) == 5
+
+    # Ranked by depth descending: -20%, -16% (unrecovered), -10%, -5%, -4% (-1% excluded)
+    assert [ep["depth_pct"] for ep in top5] == [20.0, 16.0, 10.0, 5.0, 4.0]
+
+    # Deepest recovered episode (Ep5)
+    assert top5[0] == {
+        "peak_date": days[9].isoformat(),
+        "trough_date": days[12].isoformat(),
+        "recovery_date": days[14].isoformat(),
+        "depth_pct": 20.0,
+        "underwater_trading_days": 5,
+    }
+
+    # Unrecovered trailing episode (Ep6)
+    assert top5[1] == {
+        "peak_date": days[14].isoformat(),
+        "trough_date": days[17].isoformat(),
+        "recovery_date": None,
+        "depth_pct": 16.0,
+        "underwater_trading_days": (len(equities) - 1) - 14,
+    }
+
+
+def _build_multi_asset_swing_bars(
+    start_d: date = date(2024, 1, 2),
+    n_days: int = 135,
+    day0_gap_idx: int | None = None,
+) -> tuple[List[date], dict[str, List[Bar]]]:
+    """
+    Deterministic multi-asset daily series (`QQQ`, `SPY`, `SGOV`, `NVDA`, `MSFT`) that produces
+    clean Stage-2 VCP/Donchian entries, exits (trailing/hard stop), and `SGOV` cash-sweep carry.
+    """
+    days = _trading_days_series(start_d, n_days)
+    qqq: List[Bar] = []
+    spy: List[Bar] = []
+    sgov: List[Bar] = []
+    nvda: List[Bar] = []
+    msft: List[Bar] = []
+
+    q_px = 400.0
+    s_px = 470.0
+    for i, d_val in enumerate(days):
+        q_prev = q_px
+        s_prev = s_px
+        q_px = q_px + (0.55 if i % 3 != 0 else -0.15)
+        s_px = s_px + (0.45 if i % 3 != 0 else -0.12)
+        q_open = q_prev + (12.0 if (day0_gap_idx is not None and i == day0_gap_idx) else -0.3)
+        s_open = s_prev + (14.0 if (day0_gap_idx is not None and i == day0_gap_idx) else -0.25)
+        if day0_gap_idx is not None and i == day0_gap_idx:
+            q_px = q_open + 1.5
+            s_px = s_open + 1.5
+        qqq.append(_make_daily_bar("QQQ", d_val, q_open, max(q_open, q_px) + 0.8, min(q_open, q_px) - 0.8, q_px, 40_000_000))
+        spy.append(_make_daily_bar("SPY", d_val, s_open, max(s_open, s_px) + 0.8, min(s_open, s_px) - 0.8, s_px, 50_000_000))
+        sg_px = 100.00 + i * 0.015
+        sgov.append(_make_daily_bar("SGOV", d_val, sg_px, sg_px + 0.02, sg_px - 0.01, sg_px, 5_000_000))
+
+        # NVDA: Stage-2 climb -> VCP contraction idx 78..82 -> breakout idx 83 -> rally -> sharp stop-out idx 104
+        if i <= 65:
+            c = 100.0 + i * 0.45
+            nvda.append(_make_daily_bar("NVDA", d_val, c - 0.3, c + 1.0, c - 1.0, c, 15_000_000))
+        elif i <= 77:
+            c = 130.0 + (0.7 if i % 2 == 0 else -0.7)
+            nvda.append(_make_daily_bar("NVDA", d_val, c - 0.8, 134.0, 126.0, c, 14_000_000))
+        elif i <= 82:
+            nvda.append(_make_daily_bar("NVDA", d_val, 133.2, 134.0, 132.9, 133.6, 10_000_000))
+        elif i == 83:
+            nvda.append(_make_daily_bar("NVDA", d_val, 134.0, 137.5, 133.8, 137.0, 34_000_000))
+        elif i <= 102:
+            prev_c = nvda[-1].close
+            step = 1.6 if i % 3 != 0 else -0.4
+            c = prev_c + step
+            nvda.append(_make_daily_bar("NVDA", d_val, prev_c + 0.1, max(prev_c, c) + 0.7, min(prev_c, c) - 0.5, c, 18_000_000))
+        elif i == 103:
+            prev_c = nvda[-1].close
+            c = prev_c * 0.84
+            nvda.append(_make_daily_bar("NVDA", d_val, prev_c * 0.88, prev_c * 0.89, c - 0.5, c, 45_000_000))
+        else:
+            prev_c = nvda[-1].close
+            c = prev_c + 0.3
+            nvda.append(_make_daily_bar("NVDA", d_val, prev_c, c + 0.5, prev_c - 0.4, c, 15_000_000))
+
+        # MSFT: Stage-2 climb -> VCP contraction idx 88..92 -> breakout idx 93 -> rally through end
+        if i <= 75:
+            c = 320.0 + i * 0.50
+            msft.append(_make_daily_bar("MSFT", d_val, c - 0.4, c + 1.1, c - 1.1, c, 18_000_000))
+        elif i <= 87:
+            c = 358.0 + (0.9 if i % 2 == 0 else -0.9)
+            msft.append(_make_daily_bar("MSFT", d_val, c - 1.0, 363.0, 353.0, c, 17_000_000))
+        elif i <= 92:
+            msft.append(_make_daily_bar("MSFT", d_val, 362.0, 362.9, 361.5, 362.4, 12_000_000))
+        elif i == 93:
+            msft.append(_make_daily_bar("MSFT", d_val, 363.0, 368.5, 362.8, 367.8, 42_000_000))
+        else:
+            prev_c = msft[-1].close
+            step = 1.4 if i % 4 != 0 else -0.8
+            c = prev_c + step
+            msft.append(_make_daily_bar("MSFT", d_val, prev_c + 0.2, max(prev_c, c) + 0.9, min(prev_c, c) - 0.8, c, 19_000_000))
+
+    return days, {"QQQ": qqq, "SPY": spy, "SGOV": sgov, "NVDA": nvda, "MSFT": msft}
+
+
+def test_holding_volatility_euler_reconciliation_and_flat_zero(tmp_path: Path) -> None:
+    """
+    Verifies Euler covariance volatility decomposition:
+      1. On a real multi-asset synthetic backtest (`NVDA`, `MSFT`, `SGOV` cash sweep),
+         per-day symbol P&L sums identically to exact equity delta (`< 1e-8`) and Euler
+         component volatilities sum to annualized portfolio volatility within `< 1e-6`.
+      2. On a flat zero-variance portfolio (and `< 2` days), returns `0.0` vol & `0.0` error.
+    """
+    # 1. Flat zero-variance & short-series edge cases
+    flat_res = compute_euler_holding_volatility(
+        initial_equity_usd=10_000.0,
+        daily_equity_exact=[10_000.0, 10_000.0, 10_000.0, 10_000.0],
+        daily_symbol_pnl=[{}, {}, {}, {}],
+    )
+    assert flat_res["portfolio_vol_ann_pct"] == 0.0
+    assert flat_res["holding_vol_contributions_pct"] == {}
+    assert flat_res["reconciliation_error_pct"] == 0.0
+
+    short_res = compute_euler_holding_volatility(10_000.0, [10_050.0], [{"NVDA": 50.0}])
+    assert short_res["portfolio_vol_ann_pct"] == 0.0
+    assert short_res["reconciliation_error_pct"] == 0.0
+
+    # 2. Real synthetic multi-asset backtest with SGOV sweep + NVDA + MSFT
+    settings = AppSettings.load()
+    settings.strategy_cfg.cash_sweep.enabled = True
+    settings.strategy_cfg.cash_sweep.symbol = "SGOV"
+
+    days, batch = _build_multi_asset_swing_bars()
+    cache = HistoricalBarCache(tmp_path / "euler_bt.db")
+    for blist in batch.values():
+        cache.upsert_bars("1d", blist)
+    adapter = AlpacaMarketDataAdapter(alpaca_cfg=AlpacaDataConfig(api_key="", secret_key=""), bar_cache=cache)
+    bt = BacktestEngine(settings, adapter, fee_model=SchwabZeroFeeModel())
+
+    res = bt.run_swing(
+        tier_key="tier_25k",
+        symbols=["NVDA", "MSFT"],
+        start_date=days[78].isoformat(),
+        end_date=days[-1].isoformat(),
+        clock_mode="1d",
+        preloaded_batch_1d=batch,
+    )
+    assert len(res.daily_equity_exact) == len(res.equity_curve) == len(res.daily_symbol_pnl)
+    assert len(res.daily_holding_marks) == len(res.equity_curve)
+    assert res.equity_curve[-1]["equity_usd"] == res.final_equity_usd
+
+    # Exact daily P&L conservation: sum_i pnl_{i,t} == eq_t - eq_{t-1}
+    prev_eq = res.initial_equity_usd
+    for eq_t, pnl_map in zip(res.daily_equity_exact, res.daily_symbol_pnl):
+        assert abs(sum(pnl_map.values()) - (eq_t - prev_eq)) < 1e-8
+        prev_eq = eq_t
+
+    xray = build_risk_xray(res)
+    vol = xray["volatility"]
+    assert vol["portfolio_vol_ann_pct"] > 0.0
+    assert len(vol["holding_vol_contributions_pct"]) >= 2
+    assert vol["reconciliation_error_pct"] < 1e-6
+    assert abs(sum(vol["holding_vol_contributions_pct"].values()) - vol["portfolio_vol_ann_pct"]) < 1e-6
+
+
+def test_benchmark_open_anchor_qqq_spy(tmp_path: Path) -> None:
+    """
+    Verifies `QQQ` and `SPY` benchmark returns are anchored strictly to the first evaluated
+    session OPEN (`(last_close / first_open) - 1`), and diverge from prior-close anchoring
+    when Day 0 gaps at the open.
+    """
+    settings = AppSettings.load()
+    settings.strategy_cfg.cash_sweep.enabled = False
+    gap_idx = 80
+    days, batch = _build_multi_asset_swing_bars(day0_gap_idx=gap_idx)
+
+    cache = HistoricalBarCache(tmp_path / "bench_bt.db")
+    adapter = AlpacaMarketDataAdapter(alpaca_cfg=AlpacaDataConfig(api_key="", secret_key=""), bar_cache=cache)
+    bt = BacktestEngine(settings, adapter, fee_model=SchwabZeroFeeModel())
+    res = bt.run_swing(
+        tier_key="tier_25k",
+        symbols=["NVDA", "MSFT"],
+        start_date=days[gap_idx].isoformat(),
+        end_date=days[115].isoformat(),
+        clock_mode="1d",
+        preloaded_batch_1d=batch,
+    )
+
+    bench_ret = compute_open_anchored_benchmark_returns(res.benchmark_bars_summary)
+    for sym in ("QQQ", "SPY"):
+        first_bar = batch[sym][gap_idx]
+        prior_bar = batch[sym][gap_idx - 1]
+        last_bar = batch[sym][115]
+
+        info = res.benchmark_bars_summary[sym]
+        assert info["first_date"] == days[gap_idx].isoformat()
+        assert info["first_open"] == first_bar.open
+        assert info["last_date"] == days[115].isoformat()
+        assert info["last_close"] == last_bar.close
+
+        expected_open_anchored = round(((last_bar.close / first_bar.open) - 1.0) * 100.0, 2)
+        prior_close_anchored = round(((last_bar.close / prior_bar.close) - 1.0) * 100.0, 2)
+        assert bench_ret[sym] == expected_open_anchored
+        assert abs(bench_ret[sym] - prior_close_anchored) > 1.5
+
+
+def test_stress_replay_2x_identical_trades_and_doubled_friction(tmp_path: Path) -> None:
+    """
+    Verifies isolated `2x` friction stress replay:
+      - `1x` and `2x` produce 100% identical trade entries, share quantities, exits, exit reasons,
+        and timestamps (ex-ante `edge_to_fee_multiple` & `1x` sizing held strictly constant).
+      - `total_fees_usd` doubles cleanly under `2.0x` and `final_equity_1x - final_equity_2x`
+        equals the `1x` total friction.
+      - `equity_curve[-1]["equity_usd"] == final_equity_usd` and Euler vol reconciles `< 1e-6`
+        under BOTH `1x` and `2x`.
+      - `AppSettings` is completely unmutated.
+    """
+    settings = AppSettings.load()
+    settings.strategy_cfg.cash_sweep.enabled = True
+    settings.strategy_cfg.cash_sweep.symbol = "SGOV"
+    orig_acct_mode = settings.runtime_cfg.account_mode
+    orig_broker = settings.runtime_cfg.broker_provider
+
+    days, batch = _build_multi_asset_swing_bars()
+    cache = HistoricalBarCache(tmp_path / "stress_bt.db")
+    adapter = AlpacaMarketDataAdapter(alpaca_cfg=AlpacaDataConfig(api_key="", secret_key=""), bar_cache=cache)
+    bt = BacktestEngine(settings, adapter, fee_model=SchwabZeroFeeModel())
+
+    res_1x = bt.run_swing(
+        tier_key="tier_25k",
+        symbols=["NVDA", "MSFT"],
+        start_date=days[78].isoformat(),
+        end_date=days[-1].isoformat(),
+        clock_mode="1d",
+        account_mode="MARGIN",
+        realized_friction_multiplier=1.0,
+        preloaded_batch_1d=batch,
+    )
+    res_2x = bt.run_swing(
+        tier_key="tier_25k",
+        symbols=["NVDA", "MSFT"],
+        start_date=days[78].isoformat(),
+        end_date=days[-1].isoformat(),
+        clock_mode="1d",
+        account_mode="MARGIN",
+        realized_friction_multiplier=2.0,
+        preloaded_batch_1d=batch,
+    )
+
+    assert len(res_1x.trades) >= 1
+    assert len(res_1x.trades) == len(res_2x.trades)
+    assert res_1x.realized_friction_multiplier == 1.0
+    assert res_2x.realized_friction_multiplier == 2.0
+
+    # 100% identical trade identity & timing
+    id_keys = ("symbol", "setup", "shares", "entry_price", "exit_price", "exit_reason", "entry_time", "exit_time")
+    for t1, t2 in zip(res_1x.trades, res_2x.trades):
+        assert {k: t1[k] for k in id_keys} == {k: t2[k] for k in id_keys}
+        assert t2["fee_usd"] >= t1["fee_usd"]
+        assert t2["net_pnl_usd"] <= t1["net_pnl_usd"]
+
+    # Doubled friction & exact equity gap
+    assert res_1x.total_fees_usd > 0.0
+    assert abs(res_2x.total_fees_usd - 2.0 * res_1x.total_fees_usd) <= 0.02
+    assert abs((res_1x.final_equity_usd - res_2x.final_equity_usd) - res_1x.total_fees_usd) <= 0.02
+
+    # Post-Step-4 EOD snapshot alignment & Euler reconciliation under both 1x and 2x
+    for r in (res_1x, res_2x):
+        assert r.equity_curve[-1]["equity_usd"] == r.final_equity_usd
+        assert abs(r.daily_equity_exact[-1] - r.final_equity_usd) <= 0.01
+        xray = build_risk_xray(r)
+        assert xray["volatility"]["reconciliation_error_pct"] < 1e-6
+
+    # Settings strictly unmutated
+    assert settings.runtime_cfg.account_mode == orig_acct_mode
+    assert settings.runtime_cfg.broker_provider == orig_broker
+
+
+def test_walk_forward_margin_vs_cash_and_pure_1d_poison_bar(tmp_path: Path) -> None:
+    """
+    Verifies:
+      1. `run_walk_forward_suite` executes both `MARGIN` and `CASH` (`1x` + `2x` stress)
+         using `preloaded_batch_1d` without mutating `settings.runtime_cfg.account_mode`.
+      2. `_regime_passes_g8` implements exact normal & degenerate (<5 trades / PF>=9.9) R7/R8 bars.
+      3. Pure-`1d` walk-forward causality (poison-bar test): mutating ANY bar strictly after
+         `decision_day` to `$0.01` leaves all decisions, trades, and equity on `<= decision_day`
+         100% invariant, and mutating the final session's close leaves all executed entries 100% invariant.
+      4. CLI `walk-forward` parser accepts all U6 flags cleanly.
+    """
+    settings = AppSettings.load()
+    settings.runtime_cfg.account_mode = "MARGIN"
+    settings.strategy_cfg.cash_sweep.enabled = True
+    settings.strategy_cfg.cash_sweep.symbol = "SGOV"
+
+    days, batch = _build_multi_asset_swing_bars()
+    cache = HistoricalBarCache(tmp_path / "wf_bt.db")
+    adapter = AlpacaMarketDataAdapter(alpaca_cfg=AlpacaDataConfig(api_key="", secret_key=""), bar_cache=cache)
+
+    w_start = days[78].isoformat()
+    w_mid = days[105].isoformat()
+    w_end = days[-1].isoformat()
+    suite = run_walk_forward_suite(
+        settings=settings,
+        data_adapter=adapter,
+        tiers=("tier_25k",),
+        modes=("MARGIN", "CASH"),
+        include_stress_2x=True,
+        preloaded_batch_1d=batch,
+        symbols=["NVDA", "MSFT"],
+        full_window=("full_synth", w_start, w_end),
+        regime_windows=[
+            ("reg_a", w_start, w_mid),
+            ("reg_b", days[106].isoformat(), w_end),
+        ],
+        walk_forward_folds=[
+            ("train_synth", w_start, w_mid),
+            ("holdout_synth", days[106].isoformat(), w_end),
+        ],
+    )
+    assert settings.runtime_cfg.account_mode == "MARGIN"
+    assert "tier_25k__MARGIN" in suite["runs"]
+    assert "tier_25k__CASH" in suite["runs"]
+    for mode_u in ("MARGIN", "CASH"):
+        rd = suite["runs"][f"tier_25k__{mode_u}"]
+        assert rd["account_mode"] == mode_u
+        assert set(rd["full_cycle"].keys()) == {"1x", "2x"}
+        assert rd["full_cycle"]["1x"]["account_mode"] == mode_u
+        assert rd["full_cycle"]["2x"]["realized_friction_multiplier"] == 2.0
+        assert "risk_xray" in rd["full_cycle"]["1x"]
+        assert rd["full_cycle"]["1x"]["risk_xray"]["volatility"]["reconciliation_error_pct"] < 1e-6
+
+    # Exact R7/R8 `_regime_passes_g8` unit checks
+    base_norm = {"total_closed_trades": 20, "profit_factor": 1.20, "max_drawdown_pct": 12.0, "net_return_pct": 8.0}
+    assert _regime_passes_g8({**base_norm, "profit_factor": 1.25}, base_norm) is True
+    assert _regime_passes_g8({**base_norm, "profit_factor": 1.24}, base_norm) is False
+    assert _regime_passes_g8({**base_norm, "max_drawdown_pct": 10.0, "profit_factor": 1.20}, base_norm) is True
+    assert _regime_passes_g8({**base_norm, "max_drawdown_pct": 10.0, "profit_factor": 1.19}, base_norm) is False
+
+    base_deg = {"total_closed_trades": 3, "profit_factor": 9.99, "max_drawdown_pct": 6.0, "net_return_pct": 4.0}
+    assert _regime_passes_g8({**base_deg, "net_return_pct": 5.0, "max_drawdown_pct": 6.5}, base_deg) is True
+    assert _regime_passes_g8({**base_deg, "net_return_pct": 5.0, "max_drawdown_pct": 6.6}, base_deg) is False
+    assert _regime_passes_g8({**base_deg, "max_drawdown_pct": 4.0, "net_return_pct": 4.0}, base_deg) is True
+    assert _regime_passes_g8({**base_deg, "max_drawdown_pct": 4.0, "net_return_pct": 3.9}, base_deg) is False
+
+    # Pure-1d Poison-Bar Causality Test:
+    # (a) Poisoning every bar strictly after `decision_day` leaves the run through `decision_day` 100% invariant
+    decision_idx = 104
+    decision_day = days[decision_idx]
+    poisoned_future = {
+        sym: [
+            Bar(b.symbol, b.timestamp, 0.01, 0.01, 0.01, 0.01, 1.0) if idx_b > decision_idx else b
+            for idx_b, b in enumerate(blist)
+        ]
+        for sym, blist in batch.items()
+    }
+    bt = BacktestEngine(settings, adapter, fee_model=SchwabZeroFeeModel())
+    r_clean = bt.run_swing(
+        tier_key="tier_25k",
+        symbols=["NVDA", "MSFT"],
+        start_date=days[78].isoformat(),
+        end_date=decision_day.isoformat(),
+        clock_mode="1d",
+        preloaded_batch_1d=batch,
+    )
+    r_future_poison = bt.run_swing(
+        tier_key="tier_25k",
+        symbols=["NVDA", "MSFT"],
+        start_date=days[78].isoformat(),
+        end_date=decision_day.isoformat(),
+        clock_mode="1d",
+        preloaded_batch_1d=poisoned_future,
+    )
+    assert r_future_poison.final_equity_usd == r_clean.final_equity_usd
+    assert r_future_poison.trades == r_clean.trades
+    assert r_future_poison.equity_curve == r_clean.equity_curve
+    assert r_future_poison.daily_symbol_pnl == r_clean.daily_symbol_pnl
+
+    # (b) Poisoning the final session's close (keeping open/high/low intact) cannot retroactively alter executed entries
+    final_idx = 90
+    poisoned_last_close = {
+        sym: [
+            Bar(b.symbol, b.timestamp, b.open, b.high, b.low, 0.01, b.volume) if idx_b == final_idx else b
+            for idx_b, b in enumerate(blist)
+        ]
+        for sym, blist in batch.items()
+    }
+    r_end_clean = bt.run_swing(
+        tier_key="tier_25k",
+        symbols=["NVDA", "MSFT"],
+        start_date=days[78].isoformat(),
+        end_date=days[final_idx].isoformat(),
+        clock_mode="1d",
+        preloaded_batch_1d=batch,
+    )
+    r_end_poison = bt.run_swing(
+        tier_key="tier_25k",
+        symbols=["NVDA", "MSFT"],
+        start_date=days[78].isoformat(),
+        end_date=days[final_idx].isoformat(),
+        clock_mode="1d",
+        preloaded_batch_1d=poisoned_last_close,
+    )
+    # Executed entry prices & timestamps through `final_idx` (all filled at <= final_idx Open) are 100% invariant
+    assert [t["entry_time"] for t in r_end_poison.trades] == [t["entry_time"] for t in r_end_clean.trades]
+    assert r_end_poison.equity_curve[:-1] == r_end_clean.equity_curve[:-1]
+
+    # End-to-end smoke check of G8 setup ablation & challenger gate on preloaded synthetic 1d batch
+    ablation = run_g8_setup_ablation(
+        settings=settings,
+        data_adapter=adapter,
+        tier_key="tier_25k",
+        account_mode="MARGIN",
+        preloaded_batch_1d=batch,
+        symbols=["NVDA", "MSFT"],
+    )
+    assert len(ablation["single_setups"]) == 4
+    assert len(ablation["minimal_pairs"]) == 6
+    assert ablation["anchor_setup"] in ablation["retained_setups"]
+    assert set(ablation["retained_setups"]) | set(ablation["pruned_setups"]) == set(ablation["single_setups"].keys())
+
+    challenger = run_g8_challenger_gate(
+        settings=settings,
+        data_adapter=adapter,
+        allowed_setups=ablation["retained_setups"],
+        tier_key="tier_25k",
+        account_mode="MARGIN",
+        preloaded_batch_1d=batch,
+        cross_check_tiers=("tier_10k",),
+        symbols=["NVDA", "MSFT"],
+    )
+    assert set(challenger["variants"].keys()) == {"fixed_baseline", "adaptive_vol", "adaptive_chandelier", "both"}
+    for ch_key in ("adaptive_vol", "adaptive_chandelier", "both"):
+        assert challenger["verdicts"][ch_key]["verdict"] in ("ADOPT", "REJECT")
+    assert "tier_10k__MARGIN" in challenger["cross_checks"]
+    assert "tier_25k__CASH" in challenger["cross_checks"]
+
+    # CLI walk-forward argument parsing smoke check
+    parsed = build_parser().parse_args(
+        [
+            "walk-forward",
+            "--tiers",
+            "tier_3k,tier_25k",
+            "--modes",
+            "MARGIN,CASH",
+            "--ablate",
+            "--challengers",
+            "--stress-2x",
+            "--json",
+        ]
+    )
+    assert parsed.cmd == "walk-forward"
+    assert parsed.tiers == "tier_3k,tier_25k"
+    assert parsed.modes == "MARGIN,CASH"
+    assert parsed.ablate is True
+    assert parsed.challengers is True
+    assert parsed.stress_2x is True
+    assert parsed.json is True
+
 
 
 

@@ -61,6 +61,12 @@ class BacktestResult:
     equity_curve: List[Dict[str, Any]] = field(default_factory=list)
     trades: List[Dict[str, Any]] = field(default_factory=list)
     sweep_carry_usd: float = 0.0
+    daily_equity_exact: List[float] = field(default_factory=list)
+    daily_symbol_pnl: List[Dict[str, float]] = field(default_factory=list)
+    daily_holding_marks: List[Dict[str, float]] = field(default_factory=list)
+    benchmark_bars_summary: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    account_mode: str = "MARGIN"
+    realized_friction_multiplier: float = 1.0
 
 
 def _historical_tbill_annual_rate(d_val: date, fallback_rate: float = 0.042) -> float:
@@ -153,6 +159,9 @@ class BacktestEngine:
         allowed_setups: Optional[Collection[SetupType | str]] = None,
         use_adaptive_vol: bool = False,
         use_adaptive_chandelier: bool = False,
+        account_mode: Optional[str] = None,
+        realized_friction_multiplier: float = 1.0,
+        preloaded_batch_1d: Optional[Dict[str, List[Bar]]] = None,
     ) -> BacktestResult:
         eff_clock = "hybrid_1545" if clock_mode == "hybrid_1545" else "1d"
         return self._run_swing_backtest(
@@ -167,6 +176,9 @@ class BacktestEngine:
             allowed_setups=allowed_setups,
             use_adaptive_vol=use_adaptive_vol,
             use_adaptive_chandelier=use_adaptive_chandelier,
+            account_mode=account_mode,
+            realized_friction_multiplier=realized_friction_multiplier,
+            preloaded_batch_1d=preloaded_batch_1d,
         )
 
     def run(
@@ -184,6 +196,9 @@ class BacktestEngine:
         allowed_setups: Optional[Collection[SetupType | str]] = None,
         use_adaptive_vol: bool = False,
         use_adaptive_chandelier: bool = False,
+        account_mode: Optional[str] = None,
+        realized_friction_multiplier: float = 1.0,
+        preloaded_batch_1d: Optional[Dict[str, List[Bar]]] = None,
     ) -> BacktestResult:
         if clock_mode in ("1d", "hybrid_1545"):
             return self._run_swing_backtest(
@@ -198,6 +213,9 @@ class BacktestEngine:
                 allowed_setups=allowed_setups,
                 use_adaptive_vol=use_adaptive_vol,
                 use_adaptive_chandelier=use_adaptive_chandelier,
+                account_mode=account_mode,
+                realized_friction_multiplier=realized_friction_multiplier,
+                preloaded_batch_1d=preloaded_batch_1d,
             )
 
         # When clock_mode == "auto":
@@ -216,6 +234,9 @@ class BacktestEngine:
             allowed_setups=allowed_setups,
             use_adaptive_vol=use_adaptive_vol,
             use_adaptive_chandelier=use_adaptive_chandelier,
+            account_mode=account_mode,
+            realized_friction_multiplier=realized_friction_multiplier,
+            preloaded_batch_1d=preloaded_batch_1d,
         )
         if res_swing.green_bars + res_swing.rest_bars > 0 or chosen_clock == "1d":
             return res_swing
@@ -231,6 +252,9 @@ class BacktestEngine:
             allowed_setups=allowed_setups,
             use_adaptive_vol=use_adaptive_vol,
             use_adaptive_chandelier=use_adaptive_chandelier,
+            account_mode=account_mode,
+            realized_friction_multiplier=realized_friction_multiplier,
+            preloaded_batch_1d=preloaded_batch_1d,
         )
 
     def _run_swing_backtest(
@@ -248,6 +272,9 @@ class BacktestEngine:
         allowed_setups: Optional[Collection[SetupType | str]] = None,
         use_adaptive_vol: bool = False,
         use_adaptive_chandelier: bool = False,
+        account_mode: Optional[str] = None,
+        realized_friction_multiplier: float = 1.0,
+        preloaded_batch_1d: Optional[Dict[str, List[Bar]]] = None,
     ) -> BacktestResult:
         """
         Dual-Clock Daily Swing Backtester (`swing_1d`):
@@ -262,6 +289,8 @@ class BacktestEngine:
         """
         resolved_tier_key = tier_key or self.settings.active_tier_key
         tier = self.settings.tiers_cfg.get_active(resolved_tier_key)
+        acct_mode = (account_mode or self.settings.effective_account_mode).strip().upper()
+        friction_mult = max(0.0, float(realized_friction_multiplier))
         initial_eq = tier.reference_equity_usd
         cash = initial_eq
         earnings_store = (
@@ -277,6 +306,7 @@ class BacktestEngine:
         fetch_days = days if start_d is None else max(days, (now_et_d - start_d).days + 10)
         history_1d_days = max(self.settings.strategy_cfg.swing.min_daily_history_bars, fetch_days + 240)
 
+        use_preloaded = preloaded_batch_1d is not None and clock_mode == "1d"
         has_batch_api = hasattr(self.data, "get_bars_batch") and bool(
             getattr(self.data, "has_credentials", lambda: False)()
         )
@@ -284,9 +314,10 @@ class BacktestEngine:
         wide_cached = (
             bar_cache_obj is not None and bar_cache_obj.stats().get("distinct_symbols", 0) >= 25
         )
+        wide_preloaded = use_preloaded and len(preloaded_batch_1d or {}) >= 25
         universe_map = {u.symbol: u for u in self.settings.watchlist_cfg.universe}
         target_symbols = symbols or self._default_backtest_symbols(
-            wide_data_available=(has_batch_api or wide_cached),
+            wide_data_available=(has_batch_api or wide_cached or wide_preloaded),
             pit_filter=pit_filter,
         )
         sweep_cfg = self.settings.strategy_cfg.cash_sweep
@@ -309,7 +340,10 @@ class BacktestEngine:
             else None
         )
 
-        if hasattr(self.data, "get_bars_batch") and (has_batch_api or wide_cached):
+        if use_preloaded and preloaded_batch_1d is not None:
+            batch_1d = preloaded_batch_1d
+            batch_15m: Dict[str, List[Bar]] = {}
+        elif hasattr(self.data, "get_bars_batch") and (has_batch_api or wide_cached):
             batch_1d = self.data.get_bars_batch(  # type: ignore[attr-defined]
                 all_syms, timeframe="1d", days=history_1d_days, start_dt=start_1d_dt, end_dt=end_dt
             )
@@ -363,7 +397,11 @@ class BacktestEngine:
                 else (
                     "LOCAL_BAR_CACHE"
                     if has_cache_bars and qqq_1d
-                    else ("YAHOO_FALLBACK" if used_yahoo else "MISSING_DATA")
+                    else (
+                        "PRELOADED_1D_BATCH"
+                        if use_preloaded and qqq_1d
+                        else ("YAHOO_FALLBACK" if used_yahoo else "MISSING_DATA")
+                    )
                 )
             )
         )
@@ -391,6 +429,8 @@ class BacktestEngine:
                 data_source=data_source,
                 is_synthetic_data=used_synth,
                 data_warnings=warnings_list or ["Insufficient daily market data for swing backtest."],
+                account_mode=acct_mode,
+                realized_friction_multiplier=friction_mult,
             )
 
         def _intraday_et_d(b: Bar) -> date:
@@ -443,6 +483,8 @@ class BacktestEngine:
         total_fees = 0.0
         gross_pnl_total = 0.0
         sweep_carry_total = 0.0
+        extra_friction_cum = 0.0
+        extra_sweep_friction_cum = 0.0
         swept_shares = 0
         swept_px = max(1.0, float(sweep_cfg.default_share_price_usd or 100.30))
         prev_sweep_px: Optional[float] = None
@@ -452,6 +494,9 @@ class BacktestEngine:
         green_days = 0
         rest_days = 0
         equity_curve: List[Dict[str, Any]] = []
+        daily_equity_exact: List[float] = []
+        daily_symbol_pnl: List[Dict[str, float]] = []
+        daily_holding_marks: List[Dict[str, float]] = []
         eval_days: List[date] = []
 
         def _causal_sweep_price_for_day(d_val: date, dec_ts_utc: datetime) -> Optional[float]:
@@ -484,7 +529,15 @@ class BacktestEngine:
             et_dt = datetime.combine(d_val, dt_time(dec_mins // 60, dec_mins % 60), tzinfo=ET_TZ)
             return et_dt.astimezone(timezone.utc)
 
-        def _record_exit(sym: str, pos: OpenPosition, sell_qty: float, exit_px: float, reason_str: str, exit_dt: datetime, exit_d: date) -> None:
+        def _record_exit(
+            sym: str,
+            pos: OpenPosition,
+            sell_qty: float,
+            exit_px: float,
+            reason_str: str,
+            exit_dt: datetime,
+            exit_d: date,
+        ) -> float:
             nonlocal cash, total_fees, gross_pnl_total, cooldown_until_d, cooldown_watermark_idx
             sell_fee = self.fee_model.estimate_leg(sell_qty, exit_px, OrderSide.SELL).total_friction_usd
             net_proceeds = sell_qty * exit_px - sell_fee
@@ -496,10 +549,13 @@ class BacktestEngine:
             alloc_buy = float(pos.metadata.get("buy_fee_usd", 0.0)) * (sell_qty / max(1e-6, pos.initial_shares))
             leg_gross = (exit_px - pos.entry_price) * sell_qty
             leg_fee = alloc_buy + sell_fee
-            leg_net = leg_gross - leg_fee
+            leg_net_1x = leg_gross - leg_fee
+            leg_fee_stressed = leg_fee * friction_mult
+            leg_net_stressed = leg_gross - leg_fee_stressed
             gross_pnl_total += leg_gross
-            daily_realized_pnl[exit_d] = daily_realized_pnl.get(exit_d, 0.0) + leg_net
-            r_mult = leg_net / max(0.01, pos.risk_per_share * sell_qty)
+            daily_realized_pnl[exit_d] = daily_realized_pnl.get(exit_d, 0.0) + leg_net_1x
+            r_mult_1x = leg_net_1x / max(0.01, pos.risk_per_share * sell_qty)
+            r_mult_stressed = leg_net_stressed / max(0.01, pos.risk_per_share * sell_qty)
             closed_trades.append(
                 {
                     "symbol": sym,
@@ -508,9 +564,9 @@ class BacktestEngine:
                     "entry_price": round(pos.entry_price, 2),
                     "exit_price": round(exit_px, 2),
                     "gross_pnl_usd": round(leg_gross, 2),
-                    "fee_usd": round(leg_fee, 2),
-                    "net_pnl_usd": round(leg_net, 2),
-                    "r_multiple": round(r_mult, 2),
+                    "fee_usd": round(leg_fee_stressed, 2),
+                    "net_pnl_usd": round(leg_net_stressed, 2),
+                    "r_multiple": round(r_mult_stressed, 2),
                     "exit_reason": reason_str,
                     "entry_time": pos.entry_time.isoformat(),
                     "exit_time": exit_dt.isoformat(),
@@ -519,7 +575,7 @@ class BacktestEngine:
             pos.shares = round(pos.shares - sell_qty, 6)
             if pos.shares <= 1e-5:
                 del positions[sym]
-                if reason_str == "INITIAL_ATR_STOP" and r_mult < -0.05 and sl_cfg.enabled:
+                if reason_str == "INITIAL_ATR_STOP" and r_mult_1x < -0.05 and sl_cfg.enabled:
                     stop_episode_dates.append(exit_d)
                     unconsumed = stop_episode_dates[cooldown_watermark_idx:]
                     in_win = [
@@ -528,6 +584,7 @@ class BacktestEngine:
                     if len(in_win) >= sl_cfg.max_stops_in_window:
                         cooldown_until_d = add_trading_days(exit_d, sl_cfg.cooldown_trading_days)
                         cooldown_watermark_idx = len(stop_episode_dates)
+            return sell_fee
 
         for cur_d in session_dates:
             if end_d and cur_d > end_d:
@@ -535,7 +592,8 @@ class BacktestEngine:
             eval_days.append(cur_d)
             dec_utc = _decision_cutoff_utc(cur_d)
             swept_sold_today = False
-            acct_mode = self.settings.effective_account_mode
+            day_sym_pnl_1x: Dict[str, float] = {}
+            day_sym_extra_fee: Dict[str, float] = {}
 
             # Accrue causal overnight Treasury cash-sweep yield on `swept_shares` held from prior trading day
             # (applying `after_tax_yield_haircut` for 10% NRA W-8BEN dividend withholding realism)
@@ -561,6 +619,7 @@ class BacktestEngine:
                 cash += day_carry
                 gross_pnl_total += day_carry
                 sweep_carry_total += day_carry
+                day_sym_pnl_1x[sweep_sym] = day_sym_pnl_1x.get(sweep_sym, 0.0) + day_carry
             prev_sweep_px = cur_bar_sw_px if cur_bar_sw_px is not None else swept_px
 
             # 0. In pure `1d` mode, execute T-1 queued entries at `cur_d` Open (09:30 ET)
@@ -589,12 +648,23 @@ class BacktestEngine:
                         cash -= sw_sell_fee
                         total_fees += sw_sell_fee
                         sweep_carry_total -= sw_sell_fee
+                        day_sym_pnl_1x[sweep_sym] = day_sym_pnl_1x.get(sweep_sym, 0.0) - sw_sell_fee
+                        extra_sw = (friction_mult - 1.0) * sw_sell_fee
+                        if extra_sw != 0.0:
+                            day_sym_extra_fee[sweep_sym] = day_sym_extra_fee.get(sweep_sym, 0.0) + extra_sw
+                            extra_friction_cum += extra_sw
+                            extra_sweep_friction_cum += extra_sw
                         swept_shares -= sh_liq
                         swept_sold_today = True
                     if cost > cash:
                         continue
                     cash -= cost
                     total_fees += buy_fee
+                    day_sym_pnl_1x[q_plan.symbol] = day_sym_pnl_1x.get(q_plan.symbol, 0.0) - buy_fee
+                    extra_buy = (friction_mult - 1.0) * buy_fee
+                    if extra_buy != 0.0:
+                        day_sym_extra_fee[q_plan.symbol] = day_sym_extra_fee.get(q_plan.symbol, 0.0) + extra_buy
+                        extra_friction_cum += extra_buy
                     buy_dates.append(cur_d)
                     safe_stop = min(q_plan.initial_stop, round(fill_px * 0.99, 2))
                     positions[q_plan.symbol] = OpenPosition(
@@ -668,6 +738,7 @@ class BacktestEngine:
                     if use_adaptive_chandelier
                     else None
                 )
+                prev_mark = float(pos.metadata.get("last_mark_price") or pos.entry_price)
                 pos.metadata["last_mark_price"] = step_bar.close
                 upcoming_pos_ev, _ = earnings_store.resolve_for_date(sym, cur_d)
                 act = self.exit_engine.step_daily_position(
@@ -680,25 +751,44 @@ class BacktestEngine:
                     chandelier_atr_mult_override=chandelier_mult,
                 )
                 if act.should_exit and act.shares_to_sell > 0:
-                    _record_exit(
+                    sell_qty = act.shares_to_sell
+                    exit_px = act.exit_price
+                    sell_fee = _record_exit(
                         sym,
                         pos,
-                        act.shares_to_sell,
-                        act.exit_price,
+                        sell_qty,
+                        exit_px,
                         act.reason.value if act.reason else "EXIT",
                         dec_utc,
                         cur_d,
                     )
+                    day_sym_pnl_1x[sym] = (
+                        day_sym_pnl_1x.get(sym, 0.0)
+                        + sell_qty * (exit_px - prev_mark)
+                        - sell_fee
+                    )
+                    extra_sell = (friction_mult - 1.0) * sell_fee
+                    if extra_sell != 0.0:
+                        day_sym_extra_fee[sym] = day_sym_extra_fee.get(sym, 0.0) + extra_sell
+                        extra_friction_cum += extra_sell
+                    rem_pos = positions.get(sym)
+                    if rem_pos is not None and rem_pos.shares > 0.0:
+                        day_sym_pnl_1x[sym] = (
+                            day_sym_pnl_1x.get(sym, 0.0)
+                            + rem_pos.shares * (step_bar.close - prev_mark)
+                        )
+                else:
+                    day_sym_pnl_1x[sym] = (
+                        day_sym_pnl_1x.get(sym, 0.0)
+                        + pos.shares * (step_bar.close - prev_mark)
+                    )
 
-            # Mark-to-market equity
+            # Pre-Step-3 1.0x mark-to-market equity (used strictly for Step 3 sizing, risk checks, and Step 4 reserve)
             pos_mkt = sum(
                 p.shares * float(p.metadata.get("last_mark_price") or p.entry_price)
                 for p in positions.values()
             )
             curr_eq = cash + pos_mkt
-            peak_equity = max(peak_equity, curr_eq)
-            dd_now = ((peak_equity - curr_eq) / peak_equity) * 100.0 if peak_equity > 0 else 0.0
-            max_dd_pct = max(max_dd_pct, dd_now)
 
             # 2. Evaluate Daily Macro & Breadth Regime
             include_today_1d = clock_mode == "1d"
@@ -717,14 +807,6 @@ class BacktestEngine:
                 green_days += 1
             else:
                 rest_days += 1
-
-            equity_curve.append(
-                {
-                    "timestamp": dec_utc.isoformat(),
-                    "equity_usd": round(curr_eq, 2),
-                    "regime": regime.light.value,
-                }
-            )
 
             # 3. Entry Evaluation (SwingWatchlistScorer + Daily Loss Breaker + StoplossGuard + Heat + Correlation)
             can_eval_entries = (
@@ -929,6 +1011,12 @@ class BacktestEngine:
                             cash -= sw_sell_fee
                             total_fees += sw_sell_fee
                             sweep_carry_total -= sw_sell_fee
+                            day_sym_pnl_1x[sweep_sym] = day_sym_pnl_1x.get(sweep_sym, 0.0) - sw_sell_fee
+                            extra_sw = (friction_mult - 1.0) * sw_sell_fee
+                            if extra_sw != 0.0:
+                                day_sym_extra_fee[sweep_sym] = day_sym_extra_fee.get(sweep_sym, 0.0) + extra_sw
+                                extra_friction_cum += extra_sw
+                                extra_sweep_friction_cum += extra_sw
                             swept_shares -= sh_liq
                             swept_sold_today = True
                         if cost > cash:
@@ -936,6 +1024,11 @@ class BacktestEngine:
                         cash -= cost
                         avail_cash = cash
                         total_fees += buy_fee
+                        day_sym_pnl_1x[sym] = day_sym_pnl_1x.get(sym, 0.0) - buy_fee
+                        extra_buy = (friction_mult - 1.0) * buy_fee
+                        if extra_buy != 0.0:
+                            day_sym_extra_fee[sym] = day_sym_extra_fee.get(sym, 0.0) + extra_buy
+                            extra_friction_cum += extra_buy
                         buy_dates.append(cur_d)
                         positions[sym] = OpenPosition(
                             symbol=sym,
@@ -974,15 +1067,54 @@ class BacktestEngine:
                         cash -= sw_buy_spread_cost
                         total_fees += sw_buy_spread_cost
                         sweep_carry_total -= sw_buy_spread_cost
+                        day_sym_pnl_1x[sweep_sym] = day_sym_pnl_1x.get(sweep_sym, 0.0) - sw_buy_spread_cost
+                        extra_sw_buy = (friction_mult - 1.0) * sw_buy_spread_cost
+                        if extra_sw_buy != 0.0:
+                            day_sym_extra_fee[sweep_sym] = day_sym_extra_fee.get(sweep_sym, 0.0) + extra_sw_buy
+                            extra_friction_cum += extra_sw_buy
+                            extra_sweep_friction_cum += extra_sw_buy
                         swept_shares += add_sw_sh
                         swept_last_buy_d = cur_d
+
+            # 5. True Post-Step-4 EOD Equity, Conservation Symbol P&L & Holdings Snapshot
+            eod_pos_mkt = sum(
+                p.shares * float(p.metadata.get("last_mark_price") or p.entry_price)
+                for p in positions.values()
+            )
+            eod_eq_stressed = (cash + eod_pos_mkt) - extra_friction_cum
+            peak_equity = max(peak_equity, eod_eq_stressed)
+            dd_now = ((peak_equity - eod_eq_stressed) / peak_equity) * 100.0 if peak_equity > 0 else 0.0
+            max_dd_pct = max(max_dd_pct, dd_now)
+            equity_curve.append(
+                {
+                    "timestamp": dec_utc.isoformat(),
+                    "date": cur_d.isoformat(),
+                    "equity_usd": round(eod_eq_stressed, 2),
+                    "regime": regime.light.value,
+                }
+            )
+            daily_equity_exact.append(eod_eq_stressed)
+            day_sym_pnl_stressed = {
+                s: day_sym_pnl_1x.get(s, 0.0) - day_sym_extra_fee.get(s, 0.0)
+                for s in (set(day_sym_pnl_1x) | set(day_sym_extra_fee))
+            }
+            daily_symbol_pnl.append(day_sym_pnl_stressed)
+            holdings_map: Dict[str, float] = {
+                s: round(p.shares * float(p.metadata.get("last_mark_price") or p.entry_price), 2)
+                for s, p in positions.items()
+            }
+            if swept_shares > 0:
+                holdings_map[sweep_sym] = round(swept_shares * swept_px, 2)
+            daily_holding_marks.append(holdings_map)
 
         final_pos_val = sum(
             p.shares * float(p.metadata.get("last_mark_price") or p.entry_price)
             for p in positions.values()
         )
-        final_eq = cash + final_pos_val
+        final_eq = (cash + final_pos_val) - extra_friction_cum
         net_pnl = final_eq - initial_eq
+        total_fees_out = total_fees * friction_mult
+        sweep_carry_out = sweep_carry_total - extra_sweep_friction_cum
         wins = sum(1 for t in closed_trades if t["net_pnl_usd"] > 0)
         win_rate = (wins / len(closed_trades) * 100.0) if closed_trades else 0.0
         avg_r = sum(t["r_multiple"] for t in closed_trades) / len(closed_trades) if closed_trades else 0.0
@@ -991,7 +1123,23 @@ class BacktestEngine:
         profit_factor = (
             (gross_wins / gross_losses) if gross_losses > 0.01 else (9.99 if gross_wins > 0 else 0.0)
         )
-        fee_drag = (total_fees / abs(gross_pnl_total)) * 100.0 if abs(gross_pnl_total) > 0.01 else 0.0
+        fee_drag = (total_fees_out / abs(gross_pnl_total)) * 100.0 if abs(gross_pnl_total) > 0.01 else 0.0
+
+        benchmark_bars_summary: Dict[str, Dict[str, Any]] = {}
+        if eval_days:
+            first_eval_d = eval_days[0]
+            last_eval_d = eval_days[-1]
+            for bench_sym, bench_bars in (("QQQ", qqq_1d), ("SPY", spy_1d)):
+                in_win = [b for b in bench_bars if first_eval_d <= _daily_d(b) <= last_eval_d]
+                if in_win:
+                    first_b = in_win[0]
+                    last_b = in_win[-1]
+                    benchmark_bars_summary[bench_sym] = {
+                        "first_date": _daily_d(first_b).isoformat(),
+                        "first_open": float(first_b.open),
+                        "last_date": _daily_d(last_b).isoformat(),
+                        "last_close": float(last_b.close),
+                    }
 
         return BacktestResult(
             tier_key=resolved_tier_key,
@@ -1000,7 +1148,7 @@ class BacktestEngine:
             final_equity_usd=round(final_eq, 2),
             net_return_pct=round((net_pnl / initial_eq) * 100.0, 2),
             gross_pnl_usd=round(gross_pnl_total, 2),
-            total_fees_usd=round(total_fees, 2),
+            total_fees_usd=round(total_fees_out, 2),
             net_pnl_usd=round(net_pnl, 2),
             fee_drag_of_gross_pct=round(fee_drag, 2) if math.isfinite(fee_drag) else 0.0,
             total_closed_trades=len(closed_trades),
@@ -1018,5 +1166,11 @@ class BacktestEngine:
             data_warnings=warnings_list,
             equity_curve=equity_curve,
             trades=closed_trades,
-            sweep_carry_usd=round(sweep_carry_total, 2),
+            sweep_carry_usd=round(sweep_carry_out, 2),
+            daily_equity_exact=daily_equity_exact,
+            daily_symbol_pnl=daily_symbol_pnl,
+            daily_holding_marks=daily_holding_marks,
+            benchmark_bars_summary=benchmark_bars_summary,
+            account_mode=acct_mode,
+            realized_friction_multiplier=friction_mult,
         )
