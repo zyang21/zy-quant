@@ -429,12 +429,13 @@ def _regime_passes_g8(
     cand_net_ret = float(cand_metrics.get("net_return_pct", 0.0))
     base_net_ret = float(base_metrics.get("net_return_pct", 0.0))
 
-    delta_pf = cand_pf - base_pf
-    delta_maxdd = cand_dd - base_dd
+    delta_pf = round(cand_pf - base_pf, 6)
+    delta_maxdd = round(cand_dd - base_dd, 6)
+    delta_ret = round(cand_net_ret - base_net_ret, 6)
 
     if cand_trades < 5 or base_trades < 5 or cand_pf >= 9.9 or base_pf >= 9.9:
-        return (delta_maxdd <= -2.0 and cand_net_ret >= base_net_ret) or (
-            (cand_net_ret - base_net_ret) >= 1.0 and delta_maxdd <= 0.5
+        return (delta_maxdd <= -2.0 and delta_ret >= 0.0) or (
+            delta_ret >= 1.0 and delta_maxdd <= 0.5
         )
     return (delta_pf >= 0.05) or (delta_maxdd <= -2.0 and delta_pf >= 0.0)
 
@@ -442,8 +443,14 @@ def _regime_passes_g8(
 def _full_cycle_non_degraded(
     cand_full: Mapping[str, Any], base_full: Mapping[str, Any]
 ) -> bool:
-    full_delta_pf = float(cand_full.get("profit_factor", 0.0)) - float(base_full.get("profit_factor", 0.0))
-    full_delta_maxdd = float(cand_full.get("max_drawdown_pct", 0.0)) - float(base_full.get("max_drawdown_pct", 0.0))
+    full_delta_pf = round(
+        float(cand_full.get("profit_factor", 0.0)) - float(base_full.get("profit_factor", 0.0)),
+        6,
+    )
+    full_delta_maxdd = round(
+        float(cand_full.get("max_drawdown_pct", 0.0)) - float(base_full.get("max_drawdown_pct", 0.0)),
+        6,
+    )
     return (full_delta_pf >= 0.0) or (full_delta_maxdd <= -2.0 and full_delta_pf >= -0.02)
 
 

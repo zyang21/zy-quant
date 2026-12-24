@@ -1926,5 +1926,33 @@ def test_walk_forward_margin_vs_cash_and_pure_1d_poison_bar(tmp_path: Path) -> N
     assert parsed.json is True
 
 
+def test_g8_threshold_exact_float_boundary_precision() -> None:
+    """
+    Regression for IEEE-754 boundary precision in G8 gates:
+    `1.15 - 1.10 == 0.04999999999999982`, `2.3 - 1.3 == 0.9999999999999998`,
+    and `1.28 - 1.30 == -0.020000000000000018` must satisfy exact `>= 0.05`,
+    `>= 1.0`, and `>= -0.02` thresholds.
+    """
+    from zy_quant.backtest.walk_forward import _full_cycle_non_degraded, _regime_passes_g8
+
+    assert _regime_passes_g8(
+        {"total_closed_trades": 20, "profit_factor": 1.15, "max_drawdown_pct": 10.0, "net_return_pct": 10.0},
+        {"total_closed_trades": 20, "profit_factor": 1.10, "max_drawdown_pct": 10.0, "net_return_pct": 9.0},
+    )
+    assert _regime_passes_g8(
+        {"total_closed_trades": 20, "profit_factor": 1.65, "max_drawdown_pct": 10.0, "net_return_pct": 10.0},
+        {"total_closed_trades": 20, "profit_factor": 1.60, "max_drawdown_pct": 10.0, "net_return_pct": 9.0},
+    )
+    assert _regime_passes_g8(
+        {"total_closed_trades": 2, "profit_factor": 9.99, "max_drawdown_pct": 5.5, "net_return_pct": 2.3},
+        {"total_closed_trades": 2, "profit_factor": 9.99, "max_drawdown_pct": 5.0, "net_return_pct": 1.3},
+    )
+    assert _full_cycle_non_degraded(
+        {"profit_factor": 1.28, "max_drawdown_pct": 10.0},
+        {"profit_factor": 1.30, "max_drawdown_pct": 12.0},
+    )
+
+
+
 
 

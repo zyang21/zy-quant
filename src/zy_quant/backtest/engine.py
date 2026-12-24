@@ -341,7 +341,16 @@ class BacktestEngine:
         )
 
         if use_preloaded and preloaded_batch_1d is not None:
-            batch_1d = preloaded_batch_1d
+            # Ensure chronological ascending order once on entry so bisect slicing is strictly causal
+            batch_1d = {
+                s_k: (
+                    list(b_list)
+                    if len(b_list) < 2
+                    or all(b_list[i].timestamp <= b_list[i + 1].timestamp for i in range(len(b_list) - 1))
+                    else sorted(b_list, key=lambda b: b.timestamp)
+                )
+                for s_k, b_list in preloaded_batch_1d.items()
+            }
             batch_15m: Dict[str, List[Bar]] = {}
         elif hasattr(self.data, "get_bars_batch") and (has_batch_api or wide_cached):
             batch_1d = self.data.get_bars_batch(  # type: ignore[attr-defined]

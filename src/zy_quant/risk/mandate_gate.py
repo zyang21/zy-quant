@@ -70,7 +70,7 @@ def resolve_single_asset_cap_pct(tier: TierProfile, sector: str) -> float:
     Single source of truth for per-position notional concentration cap across
     Sizing, Live Risk Gate, and Backtest Engine:
       - Multi-slot / swing-governed tiers (`enforce_swing_caps` or `>= 3` slots):
-        `<= 25%` single equity (`max_single_equity_pct`) or `<= 35%` `Sector_ETF` (`max_sector_etf_pct`).
+        `<= tier.max_single_equity_pct` single equity or `<= tier.max_sector_etf_pct` `Sector_ETF`.
       - Single-slot smoke-test tier (`tier_1k`): uses `tier.max_position_pct`.
     """
     is_etf = sector.endswith("_ETF")

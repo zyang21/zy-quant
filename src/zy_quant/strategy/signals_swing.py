@@ -50,7 +50,7 @@ def build_strictly_causal_daily_series(
     include_completed_as_of: bool = False,
 ) -> List[Bar]:
     """
-    Zero-lookahead causal daily series builder:
+    Zero-lookahead causal daily series builder (requires `daily_bars` sorted chronologically ascending):
       - Default (`include_completed_as_of=False`, used in live 15:40 ET Phase 3 & Hybrid Clock):
         retains ONLY `bar_date < as_of_date` (`bisect_left` semantics!) and appends `partial_today_bar`
         built strictly from `[09:30 ET .. decision_ts]`. Mutating `as_of_date`'s 16:00 ET `1d` bar

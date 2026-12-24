@@ -457,7 +457,7 @@ class QuantCLI:
                 )
             fc_all = ablation_out["all_4_combined"]["full_cycle"]
             print(
-                f"  {'ALL_4_COMBINED':<48} {fc_all['net_return_pct']:>+8.2f}% {fc_all['profit_factor']:>6.2f} "
+                f"  {'ALL_ACTIVE_COMBINED':<48} {fc_all['net_return_pct']:>+8.2f}% {fc_all['profit_factor']:>6.2f} "
                 f"{-fc_all['max_drawdown_pct']:>7.2f}% {fc_all['total_closed_trades']:>7} {fc_all['win_rate_pct']:>5.1f}%"
             )
             print(f"  Retained Setups: {ablation_out['retained_setups']}")
