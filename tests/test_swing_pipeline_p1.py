@@ -56,7 +56,6 @@ from zy_quant.storage.bar_cache import HistoricalBarCache
 from zy_quant.storage.state_store import StateStore
 from zy_quant.strategy.base import StrategyPipelineProtocol
 from zy_quant.strategy.exit_models import ScientificExitAndSizingEngine
-from zy_quant.strategy.signals import IntradaySignalEngine
 from zy_quant.strategy.signals_swing import DailySwingSignalEngine
 
 
@@ -93,9 +92,7 @@ def test_strategy_protocol_conformance_and_phase_clock_early_close() -> None:
     swing_eng = DailySwingSignalEngine(
         settings.strategy_cfg.entry, settings.strategy_cfg.regime, settings.strategy_cfg.swing
     )
-    intra_eng = IntradaySignalEngine(settings.strategy_cfg.entry, settings.strategy_cfg.regime)
     assert isinstance(swing_eng, StrategyPipelineProtocol)
-    assert isinstance(intra_eng, StrategyPipelineProtocol)
 
     # Regular session Wednesday 2026-11-25
     assert resolve_swing_phase(datetime(2026, 11, 25, 9, 22, tzinfo=ET_TZ).astimezone(timezone.utc)) == PipelinePhase.PRE_OPEN_SYNC
@@ -215,7 +212,7 @@ def test_swing_poison_bar_zero_lookahead_and_dual_clock_backtester(tmp_path: Pat
     dec_1545_utc = datetime(2026, 11, 25, 15, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
 
     for idx, sym in enumerate(syms):
-        drift = 0.0018 if sym in ("QQQ", "SPY") else 0.0028
+        drift = 0.0009 if sym in ("QQQ", "SPY") else 0.0028
         b1d, b15 = _make_consistent_1d_and_15m_series(
             sym,
             n_days=270,
@@ -305,10 +302,10 @@ def test_swing_poison_bar_zero_lookahead_and_dual_clock_backtester(tmp_path: Pat
     }
 
     bt_clean = BacktestEngine(settings, ad_clean).run(
-        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=40, mode="swing_1d", clock_mode="hybrid_1545", earnings_events=bt_earn
+        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=40, clock_mode="hybrid_1545", earnings_events=bt_earn
     )
     bt_poison = BacktestEngine(settings, ad_poison).run(
-        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=40, mode="swing_1d", clock_mode="hybrid_1545", earnings_events=bt_earn
+        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=40, clock_mode="hybrid_1545", earnings_events=bt_earn
     )
     assert bt_clean.clock_mode == "hybrid_1545"
     assert len(bt_clean.trades) >= 1  # Non-vacuous: real swing trades executed & closed!
@@ -319,7 +316,7 @@ def test_swing_poison_bar_zero_lookahead_and_dual_clock_backtester(tmp_path: Pat
 
     # 3. Clock-Parity Verification Gate (`< 0.3%` return drift between `1d` and `hybrid_1545`)!
     bt_1d_parity = BacktestEngine(settings, ad_clean).run(
-        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=40, mode="swing_1d", clock_mode="1d", earnings_events=bt_earn
+        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=40, clock_mode="1d", earnings_events=bt_earn
     )
     assert bt_1d_parity.clock_mode == "1d"
     assert len(bt_1d_parity.trades) >= 1
@@ -327,7 +324,7 @@ def test_swing_poison_bar_zero_lookahead_and_dual_clock_backtester(tmp_path: Pat
 
     # 4. Multi-month pure `1d` Primary Clock speed & coverage check
     bt_1d = BacktestEngine(settings, ad_clean).run(
-        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=180, mode="swing_1d", clock_mode="1d"
+        tier_key="tier_10k", symbols=["NVDA", "XOM", "JPM"], days=180, clock_mode="1d"
     )
     assert bt_1d.clock_mode == "1d"
     assert (bt_1d.green_bars + bt_1d.rest_bars) >= 150
@@ -837,12 +834,13 @@ def test_gtc_modify_failure_short_flip_guard_fractional_gap_and_multifill_ledger
 
 def test_earnings_cache_resilience_amc_pead_yellow_sizing_and_web_swing_mode(tmp_path: Path) -> None:
     """
-    Regression tests for Review Findings #5, #6, & #8:
+    Regression tests for Review Findings #5, #6, & #8 + G8 Pruning Verdict:
       - `EarningsCalendarFeed` preserves valid disk cache when Nasdaq HTTP fails (never overwrites with `{}`)
-      - `PEAD_CONTINUATION` evaluates gap reaction bar on `T+1` for `AMC` earnings
+      - Pruned `PEAD_CONTINUATION` is no longer emitted, while `DONCHIAN_20D_RS` triggers cleanly
+        outside the `+14d` earnings blackout (and is vetoed inside `+14d`)
       - Un-splittable 1-share lot at `+1.8R` (`< +2.5R`) exits 100% before earnings
       - `YELLOW` (`0.65x`) & `tier_10k` `6%+` daily stops size cleanly without floor starvation
-      - `ControlCenterApplication.get_strategy_summary()` exposes `swing_1d` blueprint
+      - `ControlCenterApplication.get_strategy_summary()` exposes `swing_1d` blueprint with `DONCHIAN_20D_RS`
     """
     cache_file = tmp_path / "earnings_calendar.json"
     cache_file.write_text(
@@ -859,25 +857,61 @@ def test_earnings_cache_resilience_amc_pead_yellow_sizing_and_web_swing_mode(tmp
     disk_after = json.loads(cache_file.read_text(encoding="utf-8"))
     assert "NVDA" in disk_after["events"]  # Disk cache NOT wiped on HTTP 503!
 
-    # AMC PEAD Continuation: Wednesday AMC report (Nov 18) gaps up Thursday (Nov 19 = reaction_date), breaks out Monday Nov 23 (T+2)!
+    # Post-G8 pruning: `PEAD_CONTINUATION` is deleted; `DONCHIAN_20D_RS` triggers outside `+14d` blackout
     settings = AppSettings.load()
     swing_eng = DailySwingSignalEngine(settings.strategy_cfg.entry, settings.strategy_cfg.regime, settings.strategy_cfg.swing)
     qqq_d = _make_daily_series("QQQ", n_days=120, end_d=date(2026, 11, 23), start_px=480.0, daily_drift=0.001)
     nvda_d = _make_daily_series("NVDA", n_days=120, end_d=date(2026, 11, 18), start_px=130.0, daily_drift=0.0015)
     pre_c = nvda_d[-1].close
     nvda_d.extend([
-        # Thu Nov 19 (AMC reaction gap-up +6.5%!)
+        # Thu Nov 19 (AMC reaction gap-up +6.5%)
         Bar("NVDA", datetime(2026, 11, 19, 12, 0, tzinfo=timezone.utc), round(pre_c * 1.05, 2), round(pre_c * 1.07, 2), round(pre_c * 1.045, 2), round(pre_c * 1.065, 2), 18_000_000.0),
         # Fri Nov 20 (tight inside consolidation holding above gap low)
         Bar("NVDA", datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc), round(pre_c * 1.06, 2), round(pre_c * 1.068, 2), round(pre_c * 1.052, 2), round(pre_c * 1.064, 2), 9_000_000.0),
-        # Mon Nov 23 (T+2 PEAD continuation breakout above post-earnings high on 1.5x RVOL!)
+        # Mon Nov 23 (20d Donchian RS breakout on high RVOL, well outside upcoming +14d blackout)
         Bar("NVDA", datetime(2026, 11, 23, 12, 0, tzinfo=timezone.utc), round(pre_c * 1.066, 2), round(pre_c * 1.09, 2), round(pre_c * 1.062, 2), round(pre_c * 1.085, 2), 16_000_000.0),
     ])
-    pead_sig = swing_eng.evaluate_entry(
-        "NVDA", "Semiconductors", RegimeLight.GREEN, 85.0, nvda_d, qqq_d,
-        as_of_date=date(2026, 11, 23), recent_earnings=EarningsEvent("NVDA", date(2026, 11, 18), "AMC"), include_completed_as_of=True,
+    # 1. Requesting pruned `PEAD_CONTINUATION` explicitly emits None
+    assert (
+        swing_eng.evaluate_entry(
+            "NVDA", "Semiconductors", RegimeLight.GREEN, 85.0, nvda_d, qqq_d,
+            as_of_date=date(2026, 11, 23),
+            past_earnings=EarningsEvent("NVDA", date(2026, 11, 18), "AMC"),
+            allowed_setups={SetupType.PEAD_CONTINUATION},
+            include_completed_as_of=True,
+        )
+        is None
     )
-    assert pead_sig is not None and pead_sig.setup == SetupType.PEAD_CONTINUATION
+    # 2. Pure PEAD tape without 60d RS leadership (`qqq_fast` outruns `nvda_d`) also emits None (PEAD branch deleted)
+    qqq_fast = _make_daily_series("QQQ", n_days=120, end_d=date(2026, 11, 23), start_px=480.0, daily_drift=0.0035)
+    assert (
+        swing_eng.evaluate_entry(
+            "NVDA", "Semiconductors", RegimeLight.GREEN, 85.0, nvda_d, qqq_fast,
+            as_of_date=date(2026, 11, 23),
+            past_earnings=EarningsEvent("NVDA", date(2026, 11, 18), "AMC"),
+            include_completed_as_of=True,
+        )
+        is None
+    )
+    # 3. With RS leadership outside `+14d` blackout, `DONCHIAN_20D_RS` triggers cleanly
+    donchian_sig = swing_eng.evaluate_entry(
+        "NVDA", "Semiconductors", RegimeLight.GREEN, 85.0, nvda_d, qqq_d,
+        as_of_date=date(2026, 11, 23),
+        upcoming_earnings=EarningsEvent("NVDA", date(2027, 2, 24), "AMC"),
+        past_earnings=EarningsEvent("NVDA", date(2026, 11, 18), "AMC"),
+        include_completed_as_of=True,
+    )
+    assert donchian_sig is not None and donchian_sig.setup == SetupType.DONCHIAN_20D_RS
+    # 4. Inside `+14d` pre-earnings blackout, `DONCHIAN_20D_RS` is strictly vetoed
+    assert (
+        swing_eng.evaluate_entry(
+            "NVDA", "Semiconductors", RegimeLight.GREEN, 85.0, nvda_d, qqq_d,
+            as_of_date=date(2026, 11, 23),
+            upcoming_earnings=EarningsEvent("NVDA", date(2026, 12, 3), "AMC"),
+            include_completed_as_of=True,
+        )
+        is None
+    )
 
     # Un-splittable 1-share lot at +1.8R (< +2.5R) exits 100% before earnings!
     exit_eng = ScientificExitAndSizingEngine(settings.strategy_cfg.exit_models, SchwabZeroFeeModel())
@@ -896,13 +930,13 @@ def test_earnings_cache_resilience_amc_pead_yellow_sizing_and_web_swing_mode(tmp
     sig_200 = EntrySignal("META", "Communication", SetupType.VCP_PIVOT_BREAKOUT, datetime(2026, 11, 23, 20, 45, tzinfo=timezone.utc), 200.0, 5.5, 195.0, 1.6, 84.0, "test")
     plan_green, st_g = exit_eng.build_swing_position_plan(sig_200, 10000.0, 10000.0, tier_10k, position_scale=1.0)
     plan_yellow, st_y = exit_eng.build_swing_position_plan(sig_200, 10000.0, 10000.0, tier_10k, position_scale=0.65)
-    assert st_g == "APPROVED" and plan_green is not None and plan_green.shares == 8.0
-    assert st_y == "APPROVED" and plan_yellow is not None and plan_yellow.shares == 5.0
+    assert st_g == "APPROVED" and plan_green is not None and plan_green.shares == 12.0
+    assert st_y == "APPROVED" and plan_yellow is not None and plan_yellow.shares == 8.0
 
     # Web strategy blueprint reflects `swing_1d`
     from zy_quant.web.app import ctx as web_ctx
 
-    bp = web_ctx.get_strategy_summary(mode_override="swing_1d")
+    bp = web_ctx.get_strategy_summary()
     assert bp["mode"] == "swing_1d"
     assert "GTC STOP" in bp["initial_stop_rule"]
 
@@ -977,7 +1011,7 @@ def test_round2_rpc_failure_safety_phase_sleep_tier1k_and_hkd_isolation(tmp_path
         cache_1k.upsert_bars("1d", b1d)
     ad_1k = AlpacaMarketDataAdapter(AlpacaDataConfig(api_key="", secret_key=""), bar_cache=cache_1k)
     bt_1k = BacktestEngine(settings, ad_1k).run(
-        tier_key="tier_1k", symbols=["NVDA", "XOM"], days=90, mode="swing_1d", clock_mode="1d",
+        tier_key="tier_1k", symbols=["NVDA", "XOM"], days=90, clock_mode="1d",
         earnings_events={"NVDA": EarningsEvent("NVDA", date(2026, 11, 20), "AMC"), "XOM": EarningsEvent("XOM", date(2026, 11, 20), "AMC")},
     )
     assert bt_1k.total_fees_usd > 0.0  # Real swing orders executed on tier_1k!
@@ -1127,7 +1161,7 @@ def test_round3_filled_gtc_stop_guard_cancel_safety_and_phantom_position_guard(t
 
     # Case A: `cancel_order` returns False -> full SELL must abort (0 `place_limit_order` calls, STOP-XOM-1 kept!)
     tier_10k = settings.tiers_cfg.get_active("tier_10k")
-    pipe._execute_eod_decision_dag(now_eod, target_d, "tier_10k", tier_10k, ["XOM"], check_edgar=False)
+    pipe._execute_eod_decision_dag(now_eod, target_d, "tier_10k", tier_10k, ["XOM"])
     assert sell_attempts == []
     assert store.get_positions()["XOM"].broker_stop_order_id == "STOP-XOM-1"
 
@@ -1149,7 +1183,7 @@ def test_round3_filled_gtc_stop_guard_cancel_safety_and_phantom_position_guard(t
         return res
 
     daemon.exit_engine.step_daily_position = _step_with_concurrent_jpm_close  # type: ignore[method-assign]
-    pipe._execute_eod_decision_dag(now_eod + timedelta(minutes=1), target_d, "tier_10k", tier_10k, ["XOM"], check_edgar=False)
+    pipe._execute_eod_decision_dag(now_eod + timedelta(minutes=1), target_d, "tier_10k", tier_10k, ["XOM"])
 
     final_positions = store.get_positions()
     assert "JPM" not in final_positions  # Closed JPM was NOT resurrected!
@@ -1248,7 +1282,7 @@ def test_round4_historical_gtc_rearm_zero_fill_stop_clear_partial_scale_out_and_
     daemon.gateway.place_limit_order = lambda sym, side, qty, px, remark="": (call_log.append(("SELL_LIM", qty)) or None)  # type: ignore[method-assign]
 
     tier_10k = settings.tiers_cfg.get_active("tier_10k")
-    pipe._execute_eod_decision_dag(now_t, target_d, "tier_10k", tier_10k, ["AVGO"], check_edgar=False)
+    pipe._execute_eod_decision_dag(now_t, target_d, "tier_10k", tier_10k, ["AVGO"])
     # Sequence MUST be: (1) reduce GTC stop to 10 sh -> (2) submit 10 sh LIMIT SELL (rejected) -> (3) restore GTC stop to 20 sh!
     assert call_log == [("STOP_QTY", 10.0), ("SELL_LIM", 10.0), ("STOP_QTY", 20.0)]
     assert store.get_positions()["AVGO"].broker_stop_order_id == "GTC-AVGO-20"
@@ -1573,7 +1607,7 @@ def test_round5_sip_cache_isolation_scoped_stop_reconcile_eod_retry_readonly_sca
     store_rat.upsert_position(
         OpenPosition("XOM", "Energy", 10.0, 10.0, 150.0, at_1545_utc - timedelta(days=5), 140.0, 140.0, 152.0, 10.0, broker_stop_order_id="GTC-OLD-140")
     )
-    pipe_rat._execute_eod_decision_dag(at_1545_utc, target_d, "tier_10k", tier_10k, ["XOM"], check_edgar=False)
+    pipe_rat._execute_eod_decision_dag(at_1545_utc, target_d, "tier_10k", tier_10k, ["XOM"])
     p_rat = store_rat.get_positions()["XOM"]
     assert p_rat.current_stop == 140.0  # Reverted because broker GTC stop modify RPC failed!
     assert p_rat.breakeven_armed is False
@@ -1586,9 +1620,8 @@ def test_shared_pure_risk_kernel_closed_form_sizing_and_zero_divergence_watchlis
          (including `limit_price` cushion, `0.5 * est_round_trip_fee`, and open `active_buys` without double-subtraction),
          `max_daily_loss_pct == 0.0` safety, and case-insensitive `open_positions`.
       2. `SwingWatchlistScorer` enforces calibrated `min_watch_score == 67.5` (`(62 - 18.20) / 0.65`)
-         and produces 100.0% identical scores whether `capital_flows` / `insiders` are populated or empty.
+         and produces 100.0% deterministic pure price/vol scores with zero ghost-weight divergence.
     """
-    from zy_quant.models import CapitalFlowSnapshot, InsiderActivity
     from zy_quant.risk.mandate_gate import (
         evaluate_pure_portfolio_risk,
         resolve_single_asset_cap_pct,
@@ -1644,13 +1677,6 @@ def test_shared_pure_risk_kernel_closed_form_sizing_and_zero_divergence_watchlis
     d_map = {"NVDA": nvda_d}
 
     bt_scored = scorer.rank_swing_universe({}, d_map, qqq_d, RegimeLight.GREEN, as_of)
-    live_scored = scorer.rank_swing_universe(
-        {},
-        d_map,
-        qqq_d,
-        RegimeLight.GREEN,
-        as_of,
-        capital_flows={"NVDA": CapitalFlowSnapshot("NVDA", 5e7, 1e7, 3e7, 1e7)},
-        insiders={"NVDA": InsiderActivity("NVDA", open_market_buy_count_14d=4)},
-    )
+    live_scored = scorer.rank_swing_universe({}, d_map, qqq_d, RegimeLight.GREEN, as_of)
     assert [(c.symbol, c.total_score) for c in bt_scored] == [(c.symbol, c.total_score) for c in live_scored]
+    assert all(c.big_flow_component_score == 0.0 and c.insider_component_score == 0.0 for c in bt_scored)

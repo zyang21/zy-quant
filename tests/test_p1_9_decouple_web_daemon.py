@@ -37,7 +37,6 @@ from zy_quant.intel.market_hours import (
 )
 from zy_quant.models import (
     Bar,
-    CapitalFlowSnapshot,
     EarningsEvent,
     OpenPosition,
     OrderSide,
@@ -165,14 +164,6 @@ class _MockMarketData(MarketDataAdapter):
 
     def get_vix_level(self) -> float:
         return 16.0
-
-    def get_capital_flow(self, symbol: str) -> CapitalFlowSnapshot:
-        return CapitalFlowSnapshot(
-            symbol=symbol.upper(),
-            super_large_net_usd=0.0,
-            large_net_usd=0.0,
-            timestamp=datetime.now(timezone.utc),
-        )
 
 
 # =============================================================================
@@ -493,7 +484,6 @@ def test_web_single_writer_passive_observer_409_memo_and_ttl(
             pass
 
     monkeypatch.setattr("zy_quant.runtime.daemon.create_broker_gateway", lambda _s: _SpyGateway())
-    monkeypatch.setattr(web_app_mod, "create_broker_gateway", lambda _s: _SpyGateway())
 
     orig_reconcile = TradingDaemon.startup_reconcile
 
@@ -660,8 +650,8 @@ def test_readonly_scan_zero_broker_calls_during_rth(
     monkeypatch.setattr(
         web_ctx.daemon.swing_pipeline,
         "run_readonly_scan",
-        lambda now_utc=None, check_edgar=False, reconcile_orders=False: orig_ro_scan(
-            now_utc=rth_utc, check_edgar=check_edgar, reconcile_orders=reconcile_orders
+        lambda now_utc=None, reconcile_orders=False: orig_ro_scan(
+            now_utc=rth_utc, reconcile_orders=reconcile_orders
         ),
     )
     monkeypatch.setattr(web_ctx.daemon.gateway, "connect", _fail_connect)

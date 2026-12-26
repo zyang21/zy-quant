@@ -44,7 +44,6 @@ needs_rth_watch = any(
 
 ok, reason = evaluate_pre_wake_gate(
     now_utc=now_utc,
-    strategy_mode=settings.strategy_cfg.mode,
     open_gap_done=open_guard_done,
     post_close_done=settlement_done,
     needs_rth_watch=needs_rth_watch,

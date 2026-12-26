@@ -1,153 +1,14 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_left, bisect_right
 from datetime import date, datetime, timezone
 from typing import Mapping, Optional, Sequence
 
 from zy_quant.config import RegimeConfig, SwingPipelineConfig
-from zy_quant.intel.market_hours import ET_TZ, daily_bar_session_date
+from zy_quant.intel.market_hours import daily_bar_session_date
 from zy_quant.models import Bar, RegimeLight, RegimeSnapshot
-from zy_quant.strategy.indicators import compute_session_vwap, compute_sma
-
-
-class MarketRegimeDetector:
-    """
-    Step 1: Market Regime Traffic Light (SPY / QQQ + VIX)
-    - GREEN: QQQ >= session VWAP, QQQ >= 20-day SMA, VIX < yellow_threshold, no sharp dump
-        -> Unlocks 15m entry scanner (scan cadence = 15m)
-    - YELLOW / RED: Locks all new buy orders (0 trades, 0 fee churn),
-        switches empty-position daemon cadence to 2 hours (120m) to score Relative Strength & refresh watchlist.
-    """
-
-    def __init__(self, cfg: RegimeConfig) -> None:
-        self.cfg = cfg
-
-    def evaluate(
-        self,
-        qqq_intraday_15m: Sequence[Bar],
-        qqq_daily: Sequence[Bar],
-        spy_daily: Sequence[Bar],
-        vix_level: float = 18.0,
-    ) -> RegimeSnapshot:
-        now = datetime.now(timezone.utc)
-        if not qqq_intraday_15m or not qqq_daily:
-            return RegimeSnapshot(
-                light=RegimeLight.RED,
-                qqq_price=0.0,
-                qqq_vwap=0.0,
-                qqq_sma20=0.0,
-                qqq_intraday_return=0.0,
-                spy_price=0.0,
-                spy_sma20=0.0,
-                vix_level=vix_level,
-                recommended_scan_minutes=self.cfg.rest_watchlist_interval_minutes,
-                reason="Insufficient benchmark market data — fail-closed RED",
-                evaluated_at=now,
-            )
-
-        qqq_px = qqq_intraday_15m[-1].close
-        vwap_series = compute_session_vwap(qqq_intraday_15m)
-        qqq_vwap = vwap_series[-1] if vwap_series else qqq_px
-
-        qqq_closes_d = [b.close for b in qqq_daily]
-        qqq_sma20 = compute_sma(qqq_closes_d, self.cfg.daily_sma_period)
-
-        spy_closes_d = [b.close for b in spy_daily] if spy_daily else [qqq_px]
-        spy_px = spy_closes_d[-1]
-        spy_sma20 = compute_sma(spy_closes_d, self.cfg.daily_sma_period)
-
-        # Compute today's intraday return against prior completed daily close (anchored to ET_TZ)
-        last_ts = qqq_intraday_15m[-1].timestamp
-        session_d = last_ts.date() if last_ts.tzinfo is None else last_ts.astimezone(ET_TZ).date()
-        last_d_date = daily_bar_session_date(qqq_daily[-1].timestamp)
-        if last_d_date < session_d:
-            prev_close = qqq_daily[-1].close
-        elif len(qqq_daily) >= 2:
-            prev_close = qqq_daily[-2].close
-        else:
-            prev_close = qqq_intraday_15m[0].open
-        intraday_ret = (qqq_px - prev_close) / prev_close if prev_close > 0 else 0.0
-
-        # Hard RED triggers
-        if vix_level >= self.cfg.vix_red_threshold:
-            return RegimeSnapshot(
-                light=RegimeLight.RED,
-                qqq_price=qqq_px,
-                qqq_vwap=qqq_vwap,
-                qqq_sma20=qqq_sma20,
-                qqq_intraday_return=intraday_ret,
-                spy_price=spy_px,
-                spy_sma20=spy_sma20,
-                vix_level=vix_level,
-                recommended_scan_minutes=self.cfg.rest_watchlist_interval_minutes,
-                reason=f"VIX panic ({vix_level:.1f} >= {self.cfg.vix_red_threshold}) -> Rest & 2h RS scan",
-                evaluated_at=now,
-            )
-
-        if intraday_ret <= self.cfg.sharp_intraday_drop_pct:
-            return RegimeSnapshot(
-                light=RegimeLight.RED,
-                qqq_price=qqq_px,
-                qqq_vwap=qqq_vwap,
-                qqq_sma20=qqq_sma20,
-                qqq_intraday_return=intraday_ret,
-                spy_price=spy_px,
-                spy_sma20=spy_sma20,
-                vix_level=vix_level,
-                recommended_scan_minutes=self.cfg.rest_watchlist_interval_minutes,
-                reason=f"QQQ sharp drop ({intraday_ret*100:.2f}%) -> Rest & 2h RS watchlist refresh",
-                evaluated_at=now,
-            )
-
-        if qqq_px < qqq_vwap and qqq_px < qqq_sma20:
-            return RegimeSnapshot(
-                light=RegimeLight.RED,
-                qqq_price=qqq_px,
-                qqq_vwap=qqq_vwap,
-                qqq_sma20=qqq_sma20,
-                qqq_intraday_return=intraday_ret,
-                spy_price=spy_px,
-                spy_sma20=spy_sma20,
-                vix_level=vix_level,
-                recommended_scan_minutes=self.cfg.rest_watchlist_interval_minutes,
-                reason="QQQ below both session VWAP and 20-day SMA -> Bearish rest mode",
-                evaluated_at=now,
-            )
-
-        # GREEN check: QQQ above session VWAP + above SMA20 + SPY supportive + VIX calm
-        if (
-            qqq_px >= qqq_vwap
-            and qqq_px >= qqq_sma20
-            and vix_level < self.cfg.vix_yellow_threshold
-        ):
-            return RegimeSnapshot(
-                light=RegimeLight.GREEN,
-                qqq_price=qqq_px,
-                qqq_vwap=qqq_vwap,
-                qqq_sma20=qqq_sma20,
-                qqq_intraday_return=intraday_ret,
-                spy_price=spy_px,
-                spy_sma20=spy_sma20,
-                vix_level=vix_level,
-                recommended_scan_minutes=self.cfg.green_scan_interval_minutes,
-                reason="QQQ holding above VWAP & 20d SMA with calm VIX -> Long setups unlocked",
-                evaluated_at=now,
-            )
-
-        # Otherwise YELLOW caution
-        return RegimeSnapshot(
-            light=RegimeLight.YELLOW,
-            qqq_price=qqq_px,
-            qqq_vwap=qqq_vwap,
-            qqq_sma20=qqq_sma20,
-            qqq_intraday_return=intraday_ret,
-            spy_price=spy_px,
-            spy_sma20=spy_sma20,
-            vix_level=vix_level,
-            recommended_scan_minutes=self.cfg.yellow_watchlist_interval_minutes,
-            reason="Mixed index regime (QQQ split between VWAP/SMA20 or elevated VIX) -> Hold stops (3m), 45m watchlist scan",
-            evaluated_at=now,
-        )
+from zy_quant.strategy.indicators import compute_sma
 
 
 class DailyRegimeDetector:
@@ -160,11 +21,13 @@ class DailyRegimeDetector:
 
     def __init__(
         self,
-        regime_cfg: RegimeConfig,
+        regime_cfg: Optional[RegimeConfig] = None,
         swing_cfg: Optional[SwingPipelineConfig] = None,
+        use_adaptive_vol: bool = False,
     ) -> None:
-        self.cfg = regime_cfg
+        self.cfg = regime_cfg or RegimeConfig()
         self.swing_cfg = swing_cfg or SwingPipelineConfig()
+        self.use_adaptive_vol = bool(use_adaptive_vol)
 
     @staticmethod
     def _et_date(b: Bar) -> date:
@@ -176,12 +39,18 @@ class DailyRegimeDetector:
         as_of_date: Optional[date],
         partial_bar: Optional[Bar],
         include_completed_as_of: bool,
+        max_tail: Optional[int] = None,
     ) -> list[Bar]:
         if as_of_date is None:
-            return list(bars)
+            out = list(bars[-max_tail:]) if (max_tail and len(bars) > max_tail) else list(bars)
+            return out
         if include_completed_as_of:
-            return [b for b in bars if self._et_date(b) <= as_of_date]
-        out = [b for b in bars if self._et_date(b) < as_of_date]
+            end_idx = bisect_right(bars, as_of_date, key=self._et_date)
+            start_idx = max(0, end_idx - max_tail) if max_tail else 0
+            return list(bars[start_idx:end_idx])
+        end_idx = bisect_left(bars, as_of_date, key=self._et_date)
+        start_idx = max(0, end_idx - max_tail) if max_tail else 0
+        out = list(bars[start_idx:end_idx])
         if partial_bar is not None and self._et_date(partial_bar) == as_of_date:
             out.append(partial_bar)
         return out
@@ -197,6 +66,7 @@ class DailyRegimeDetector:
         universe_partial_bars: Optional[Mapping[str, Optional[Bar]]] = None,
         vix_level: Optional[float] = None,
         include_completed_as_of: bool = False,
+        use_adaptive_vol: Optional[bool] = None,
     ) -> RegimeSnapshot:
         now = datetime.now(timezone.utc)
         q_bars = self._slice_causal(qqq_daily, as_of_date, qqq_partial_bar, include_completed_as_of)
@@ -239,7 +109,7 @@ class DailyRegimeDetector:
                 if sym in ("QQQ", "SPY", "SGOV", "BIL"):
                     continue
                 u_part = universe_partial_bars.get(sym) if universe_partial_bars else None
-                u_slice = self._slice_causal(ubars, as_of_date, u_part, include_completed_as_of)
+                u_slice = self._slice_causal(ubars, as_of_date, u_part, include_completed_as_of, max_tail=55)
                 if len(u_slice) >= 25:
                     counted += 1
                     u_c = [x.close for x in u_slice]
@@ -263,7 +133,20 @@ class DailyRegimeDetector:
                     var_r = sum((r - m_r) ** 2 for r in rets) / (len(rets) - 1)
                     vol_est = round(max(11.0, min(80.0, math.sqrt(var_r * 252.0) * 100.0 * 1.10)), 2)
 
-        if vol_est >= self.cfg.vix_red_threshold or (
+        adaptive_enabled = self.use_adaptive_vol if use_adaptive_vol is None else bool(use_adaptive_vol)
+        if adaptive_enabled:
+            from zy_quant.strategy.adaptive import compute_adaptive_vol_thresholds
+
+            yellow_thresh, red_thresh = compute_adaptive_vol_thresholds(
+                q_closes,
+                fallback_yellow=self.cfg.vix_yellow_threshold,
+                fallback_red=self.cfg.vix_red_threshold,
+            )
+        else:
+            yellow_thresh = self.cfg.vix_yellow_threshold
+            red_thresh = self.cfg.vix_red_threshold
+
+        if vol_est >= red_thresh or (
             q_px < q_sma200 and s_px < s_sma200 and breadth_pct < self.swing_cfg.breadth_red_pct
         ):
             return RegimeSnapshot(
@@ -291,7 +174,7 @@ class DailyRegimeDetector:
         if (
             q_px >= q_sma50
             and (q_sma50 >= q_sma200 * 0.995 or breadth_pct >= self.swing_cfg.breadth_green_pct)
-            and vol_est < self.cfg.vix_yellow_threshold
+            and vol_est < yellow_thresh
         ):
             return RegimeSnapshot(
                 light=RegimeLight.GREEN,

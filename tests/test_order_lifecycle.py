@@ -1,11 +1,10 @@
 from __future__ import annotations
 
+import math
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
-
-import pandas as pd
 
 from zy_quant.config import AppSettings
 from zy_quant.gateway.alpaca_paper_adapter import (
@@ -17,16 +16,15 @@ from zy_quant.gateway.schwab_adapter import (
     map_schwab_order_status,
     parse_schwab_order_dict,
 )
+from zy_quant.intel.market_hours import ET_TZ, add_trading_days
 from zy_quant.models import (
     Bar,
     BrokerOrderUpdate,
-    CapitalFlowSnapshot,
     OrderSide,
     OrderStatus,
     PositionPlan,
     QuoteSnapshot,
     SetupType,
-    WatchlistCandidate,
 )
 from zy_quant.risk.mandate_gate import MandateRiskGate
 from zy_quant.runtime.alerts import AlertNotifier
@@ -40,6 +38,9 @@ class FakeAsyncBrokerGateway(MarketDataAdapter, BrokerExecutionAdapter):
     def __init__(self, has_account: bool = True, trd_env: str = "SIMULATE") -> None:
         self._has_account = has_account
         self.trd_env_name = trd_env
+        self.last_order_sync_ok = True
+        self.last_position_sync_ok = True
+        self.last_stop_sync_ok = True
         self._callbacks: List[Callable[[BrokerOrderUpdate], Any]] = []
         self.open_orders: Dict[str, BrokerOrderUpdate] = {}
         self.cancelled_order_ids: List[str] = []
@@ -89,12 +90,12 @@ class FakeAsyncBrokerGateway(MarketDataAdapter, BrokerExecutionAdapter):
         self, symbol: str, side: OrderSide, shares: float, limit_price: float, remark: str = ""
     ) -> Optional[str]:
         self._next_oid += 1
-        oid = f"FUTU-{self._next_oid}"
+        oid = f"BRK-{self._next_oid}"
         upd = BrokerOrderUpdate(
             broker_order_id=oid,
             symbol=symbol,
             side=side,
-            order_type="NORMAL",
+            order_type="LIMIT",
             status=OrderStatus.SUBMITTED,
             raw_status="SUBMITTED",
             qty=shares,
@@ -105,12 +106,12 @@ class FakeAsyncBrokerGateway(MarketDataAdapter, BrokerExecutionAdapter):
         )
         self.open_orders[oid] = upd
         if self.push_synchronously_before_return:
-            # Simulate fast socket thread delivering FILLED_ALL before place_order returns on main thread!
+            # Simulate fast callback delivering FILLED before place_limit_order returns on main thread!
             fast_fill = BrokerOrderUpdate(
                 broker_order_id=oid,
                 symbol=symbol,
                 side=side,
-                order_type="NORMAL",
+                order_type="LIMIT",
                 status=OrderStatus.FILLED,
                 raw_status="FILLED_ALL",
                 qty=shares,
@@ -131,6 +132,7 @@ class FakeAsyncBrokerGateway(MarketDataAdapter, BrokerExecutionAdapter):
     ) -> Optional[str]:
         oid = existing_order_id or f"STOP-{symbol}-9001"
         self.protective_stops[symbol] = (shares, stop_price, oid)
+        self.last_stop_sync_ok = True
         return oid
 
     def cancel_order(self, order_id: str) -> bool:
@@ -159,109 +161,122 @@ class FakeAsyncBrokerGateway(MarketDataAdapter, BrokerExecutionAdapter):
         return self.bars_1d.get(symbol, [])
 
     def get_quote(self, symbol: str) -> Optional[QuoteSnapshot]:
+        b15 = self.bars_15m.get(symbol)
+        b1d = self.bars_1d.get(symbol)
+        px = b15[-1].close if b15 else (b1d[-1].close if b1d else 141.0)
         return QuoteSnapshot(
             symbol=symbol,
-            last_price=140.0,
-            bid=139.98,
-            ask=140.02,
+            last_price=px,
+            bid=round(px - 0.02, 2),
+            ask=round(px + 0.02, 2),
             avg_daily_dollar_vol=2_000_000_000.0,
-            timestamp=datetime(2026, 11, 25, 16, 0, tzinfo=timezone.utc),
-        )
-
-    def get_capital_flow(self, symbol: str) -> Optional[CapitalFlowSnapshot]:
-        return CapitalFlowSnapshot(
-            symbol=symbol,
-            super_large_inflow=5_000_000.0,
-            super_large_outflow=1_000_000.0,
-            large_inflow=3_000_000.0,
-            large_outflow=1_000_000.0,
+            timestamp=datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc),
         )
 
     def get_vix_level(self) -> float:
         return 16.5
 
 
-def _build_orb_breakout_bars(symbol: str, day_utc: datetime) -> tuple[List[Bar], List[Bar]]:
-    """Constructs clean daily uptrend + 15m 30m-ORB breakout bars inside prime window (10:15 ET)."""
+def _make_swing_test_settings() -> AppSettings:
+    settings = AppSettings.load()
+    settings.strategy_cfg.cash_sweep.enabled = False
+    settings.watchlist_cfg.universe = [
+        u for u in settings.watchlist_cfg.universe if u.symbol in ("QQQ", "SPY", "NVDA", "MSFT")
+    ]
+    return settings
+
+
+def _build_swing_vcp_bars(
+    symbol: str,
+    session_utc: datetime,
+    wave_freq: float,
+    wave_phase: float,
+    is_benchmark: bool = False,
+) -> tuple[List[Bar], List[Bar]]:
+    """
+    Constructs 270 completed Stage-2 daily bars (strictly `< session_date`) + today's RTH 15m
+    session bars that aggregate into a causal `DONCHIAN_20D_RS` partial daily bar at 15:45 ET
+    (`rs_60 >= 0.06`, `rs_20 >= 0.02`, `curr.close > highest_close_20`, `prev.close <= highest_close_20`,
+    `rvol_now >= 1.20`, strong close `>= 60%` of range).
+    """
+    sess_d = session_utc.astimezone(ET_TZ).date()
+    n_hist = 270
+    hist_dates = [add_trading_days(sess_d, -(n_hist - i)) for i in range(n_hist)]
+
     daily: List[Bar] = []
-    for i in range(25):
-        dt = day_utc - timedelta(days=26 - i)
-        px = 125.0 + i * 0.6
-        daily.append(Bar(symbol, dt, px - 0.5, px + 1.0, px - 1.0, px, 10_000_000.0))
+    for i, d_cur in enumerate(hist_dates):
+        ts = datetime(d_cur.year, d_cur.month, d_cur.day, 5, 0, tzinfo=timezone.utc)
+        if is_benchmark:
+            px = round(420.0 + i * 0.25 + math.sin(i * 0.23) * 1.2, 2)
+            daily.append(Bar(symbol, ts, px - 1.0, px + 1.5, px - 1.5, px, 40_000_000.0))
+            continue
 
+        # Distinct wave phases guarantee low 60d pairwise correlation between NVDA and MSFT (< 0.75)
+        w = math.sin(i * wave_freq + wave_phase)
+        if i < n_hist - 20:
+            # Steep Stage-2 uptrend so 60d RS vs QQQ comfortably exceeds +6% (`rs_60 >= +8%`)
+            px = round(70.0 + i * 0.255 + w * 2.2, 2)
+            hi, lo, op, vol = round(px + 2.0, 2), round(px - 2.0, 2), round(px - 0.3, 2), 20_000_000.0
+        elif i < n_hist - 5:
+            # First 15 days of 20d base: closes stay <= 138.8 while 20d RS vs QQQ exceeds +2%
+            px = round(133.8 + (i - (n_hist - 20)) * 0.28 + w * 1.0, 2)
+            hi = min(139.8, round(px + 1.9, 2))
+            lo = round(px - 1.9, 2)
+            op = round(px - 0.2, 2)
+            vol = 20_000_000.0
+        else:
+            # Final 5 days before breakout: closes stay <= highest_close_20 (<= 138.85)
+            px = round(138.6 + ((i % 2) * 0.25), 2)
+            hi, lo, op, vol = round(px + 0.5, 2), round(px - 0.5, 2), round(px - 0.1, 2), 16_000_000.0
+        daily.append(Bar(symbol, ts, op, hi, lo, px, vol))
+
+    # Build completed RTH 15m session bars for `sess_d` (09:30..15:30 ET -> 25 bars, all completed by 15:45 ET)
     bars_15m: List[Bar] = []
-    prev_day = day_utc - timedelta(days=1)
-    # 22 prior-day 15m bars with ~1.25 ATR:
-    # satisfies tier_1k expected_move >= 3.2% AND sizes 5 shares ($705 >= $450 min notional)
-    for k in range(22):
-        ts = prev_day.replace(hour=14, minute=30) + timedelta(minutes=15 * k)
-        base = 138.5 + (k % 2) * 0.15
-        bars_15m.append(Bar(symbol, ts, base, base + 0.65, base - 0.60, base + 0.05, 200_000.0))
+    n_bars = 25
+    if is_benchmark:
+        base_c = daily[-1].close + 0.8
+        for k in range(n_bars):
+            ts_et = datetime.combine(sess_d, time(9, 30), tzinfo=ET_TZ) + timedelta(minutes=15 * k)
+            bars_15m.append(
+                Bar(symbol, ts_et.astimezone(timezone.utc), base_c - 0.4, base_c + 0.6, base_c - 0.6, base_c, 1_600_000.0)
+            )
+    else:
+        # Breakout above prior 20d pivot high (<= 139.8) -> close 141.0, strong range close, RVOL ~ 1.85x
+        per_vol = 37_000_000.0 / float(n_bars)
+        for k in range(n_bars):
+            ts_et = datetime.combine(sess_d, time(9, 30), tzinfo=ET_TZ) + timedelta(minutes=15 * k)
+            frac = (k + 1) / float(n_bars)
+            bo = round(139.2 + (141.0 - 139.2) * (k / float(n_bars)), 2)
+            bc = round(139.2 + (141.0 - 139.2) * frac, 2)
+            bh = 141.2 if k == n_bars - 1 else max(bo, bc)
+            bl = 139.1 if k == 0 else min(bo, bc)
+            bars_15m.append(Bar(symbol, ts_et.astimezone(timezone.utc), bo, bh, bl, bc, per_vol))
 
-    # Today's session (EST = UTC-5 in Nov):
-    # Bar #1 (09:30 ET = 14:30 UTC), Bar #2 (09:45 ET = 14:45 UTC) -> ORB high = 140.00
-    t0 = day_utc.replace(hour=14, minute=30, second=0, microsecond=0)
-    bars_15m.append(Bar(symbol, t0, 139.0, 139.8, 138.8, 139.5, 220_000.0))
-    bars_15m.append(Bar(symbol, t0 + timedelta(minutes=15), 139.5, 140.0, 139.2, 139.8, 230_000.0))
-    # Bar #3 (10:00 ET = 15:00 UTC): fresh breakout above 140.00 on 2.5x RVOL!
-    bars_15m.append(
-        Bar(symbol, t0 + timedelta(minutes=30), 139.9, 141.2, 139.8, 141.0, 620_000.0)
-    )
     return bars_15m, daily
 
 
-def _seed_bullish_market_and_watchlist(
-    gw: FakeAsyncBrokerGateway, store: StateStore, now_utc: datetime
-) -> None:
-    qqq_15m, qqq_1d = _build_orb_breakout_bars("QQQ", now_utc)
-    _, spy_1d = _build_orb_breakout_bars("SPY", now_utc)
-    nvda_15m, nvda_1d = _build_orb_breakout_bars("NVDA", now_utc)
-    msft_15m, msft_1d = _build_orb_breakout_bars("MSFT", now_utc)
+def _seed_bullish_swing_market(gw: FakeAsyncBrokerGateway, now_utc: datetime) -> None:
+    qqq_15m, qqq_1d = _build_swing_vcp_bars("QQQ", now_utc, 0.23, 0.0, is_benchmark=True)
+    spy_15m, spy_1d = _build_swing_vcp_bars("SPY", now_utc, 0.23, 0.4, is_benchmark=True)
+    nvda_15m, nvda_1d = _build_swing_vcp_bars("NVDA", now_utc, 0.47, 0.0, is_benchmark=False)
+    msft_15m, msft_1d = _build_swing_vcp_bars("MSFT", now_utc, 1.13, 1.7, is_benchmark=False)
 
     gw.bars_15m["QQQ"] = qqq_15m
     gw.bars_1d["QQQ"] = qqq_1d
+    gw.bars_15m["SPY"] = spy_15m
     gw.bars_1d["SPY"] = spy_1d
     gw.bars_15m["NVDA"] = nvda_15m
     gw.bars_1d["NVDA"] = nvda_1d
     gw.bars_15m["MSFT"] = msft_15m
     gw.bars_1d["MSFT"] = msft_1d
 
-    store.save_watchlist_scores(
-        [
-            WatchlistCandidate(
-                symbol="NVDA",
-                sector="Semiconductors",
-                price=141.0,
-                total_score=86.0,
-                passed_hard_filters=True,
-                filter_reason="PASS",
-                etf_component_score=29.0,
-                institutional_component_score=18.0,
-                stability_rs_component_score=13.0,
-                big_flow_component_score=16.0,
-                insider_component_score=10.0,
-                relative_strength_vs_qqq=2.5,
-                big_order_net_usd=6_000_000.0,
-                updated_at=now_utc,
-            ),
-            WatchlistCandidate(
-                symbol="MSFT",
-                sector="Technology",
-                price=141.0,
-                total_score=82.0,
-                passed_hard_filters=True,
-                filter_reason="PASS",
-                etf_component_score=29.0,
-                institutional_component_score=18.0,
-                stability_rs_component_score=12.0,
-                big_flow_component_score=14.0,
-                insider_component_score=9.0,
-                relative_strength_vs_qqq=1.8,
-                big_order_net_usd=4_000_000.0,
-                updated_at=now_utc,
-            ),
-        ]
-    )
+
+def _new_test_daemon(
+    settings: AppSettings, store: StateStore, gw: FakeAsyncBrokerGateway
+) -> TradingDaemon:
+    daemon = TradingDaemon(settings, store=store, gateway=gw, notifier=AlertNotifier())
+    daemon.earnings_feed.get_upcoming_events = lambda **kw: {}  # type: ignore[method-assign]
+    return daemon
 
 
 def test_sqlite_legacy_orders_schema_migrates_idempotently(tmp_path: Path) -> None:
@@ -303,17 +318,16 @@ def test_sqlite_legacy_orders_schema_migrates_idempotently(tmp_path: Path) -> No
 
 
 def test_async_buy_submitted_partial_filled_and_idempotent_poll(tmp_path: Path) -> None:
-    settings = AppSettings.load()
+    settings = _make_swing_test_settings()
     store = StateStore(tmp_path / "sim_async.db")
     gw = FakeAsyncBrokerGateway(has_account=True, trd_env="SIMULATE")
-    now_utc = datetime(2026, 11, 25, 15, 5, tzinfo=timezone.utc)
-    _seed_bullish_market_and_watchlist(gw, store, now_utc)
+    now_utc = datetime(2026, 11, 25, 15, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
+    _seed_bullish_swing_market(gw, now_utc)
 
-    daemon = TradingDaemon(settings, store=store, gateway=gw, notifier=AlertNotifier())
-    daemon._last_watchlist_scan_at = now_utc
+    daemon = _new_test_daemon(settings, store, gw)
 
-    # 1. Run cycle on tier_10k: orders are SUBMITTED, NOT immediately FILLED!
-    res = daemon.run_cycle(tier_override="tier_10k", now_override=now_utc)
+    # 1. Run EOD swing pipeline on tier_10k: orders are SUBMITTED, NOT immediately FILLED!
+    res = daemon.step_scheduled(tier_override="tier_10k", now_override=now_utc)
     assert len(res["entries"]) == 2
     assert res["next_sleep_minutes"] == 1  # Fast 1m wake-up while orders are in-flight
 
@@ -329,14 +343,14 @@ def test_async_buy_submitted_partial_filled_and_idempotent_poll(tmp_path: Path) 
     assert planned_qty >= 2.0
     oid = nvda_ord["broker_order_id"]
 
-    # 2. Futu push callback delivers PARTIAL_FILLED (4 shares @ $140.85)
+    # 2. Broker push callback delivers PARTIAL_FILLED (4 shares @ $140.85)
     part_qty = 4.0 if planned_qty > 4.0 else 1.0
     gw.emit_push(
         BrokerOrderUpdate(
             broker_order_id=oid,
             symbol="NVDA",
             side=OrderSide.BUY,
-            order_type="NORMAL",
+            order_type="LIMIT",
             status=OrderStatus.PARTIAL_FILLED,
             raw_status="FILLED_PART",
             qty=planned_qty,
@@ -351,16 +365,16 @@ def test_async_buy_submitted_partial_filled_and_idempotent_poll(tmp_path: Path) 
     assert "NVDA" in pos_map
     assert pos_map["NVDA"].shares == part_qty
     assert pos_map["NVDA"].entry_price == 140.85
-    assert pos_map["NVDA"].setup == "ORB_30M"
+    assert pos_map["NVDA"].setup == SetupType.DONCHIAN_20D_RS.value
     assert gw.protective_stops["NVDA"][0] == part_qty
 
-    # 3. Futu push callback delivers FILLED_ALL for total planned_qty @ $140.92
+    # 3. Broker push callback delivers FILLED_ALL for total planned_qty @ $140.92
     gw.emit_push(
         BrokerOrderUpdate(
             broker_order_id=oid,
             symbol="NVDA",
             side=OrderSide.BUY,
-            order_type="NORMAL",
+            order_type="LIMIT",
             status=OrderStatus.FILLED,
             raw_status="FILLED_ALL",
             qty=planned_qty,
@@ -386,39 +400,41 @@ def test_async_buy_submitted_partial_filled_and_idempotent_poll(tmp_path: Path) 
 
 
 def test_in_flight_slot_lock_and_unfilled_ttl_expiry_releases_budget(tmp_path: Path) -> None:
-    settings = AppSettings.load()
+    settings = _make_swing_test_settings()
     store = StateStore(tmp_path / "ttl_slot.db")
     gw = FakeAsyncBrokerGateway(has_account=True, trd_env="SIMULATE")
-    now_utc = datetime(2026, 11, 25, 15, 5, tzinfo=timezone.utc)
-    _seed_bullish_market_and_watchlist(gw, store, now_utc)
+    now_utc = datetime(2026, 11, 25, 15, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
+    _seed_bullish_swing_market(gw, now_utc)
 
-    daemon = TradingDaemon(settings, store=store, gateway=gw, notifier=AlertNotifier())
-    daemon._last_watchlist_scan_at = now_utc
+    daemon = _new_test_daemon(settings, store, gw)
 
     # tier_1k allows only max_concurrent_positions=1, max_trades_per_day=2
-    res1 = daemon.run_cycle(tier_override="tier_1k", now_override=now_utc)
-    assert len(res1["entries"]) == 1  # NVDA takes the single in-flight slot; MSFT is blocked!
-    assert len(store.get_active_orders(side=OrderSide.BUY)) == 1
+    res1 = daemon.step_scheduled(tier_override="tier_1k", now_override=now_utc)
+    assert len(res1["entries"]) == 1  # First leader takes the single in-flight slot; second is blocked!
+    active_buys = store.get_active_orders(side=OrderSide.BUY)
+    assert len(active_buys) == 1
+    taken_sym = active_buys[0]["symbol"]
+    other_sym = "MSFT" if taken_sym == "NVDA" else "NVDA"
 
-    # Verify MandateRiskGate explicitly blocks MSFT while NVDA order is SUBMITTED
+    # Verify MandateRiskGate explicitly blocks the other symbol while first order is SUBMITTED
     tier_1k = settings.tiers_cfg.get_active("tier_1k")
     gate = MandateRiskGate(store, settings.strategy_cfg.daemon)
-    msft_plan = PositionPlan(
-        symbol="MSFT",
-        sector="Technology",
-        shares=5.0,
+    other_plan = PositionPlan(
+        symbol=other_sym,
+        sector="Technology" if other_sym == "MSFT" else "Semiconductors",
+        shares=2.0,
         entry_price=141.0,
         limit_price=141.08,
-        initial_stop=137.5,
-        risk_per_share=3.5,
-        total_risk_usd=17.5,
-        notional_usd=705.0,
-        estimated_round_trip_fee_usd=4.1,
+        initial_stop=135.5,
+        risk_per_share=5.5,
+        total_risk_usd=11.0,
+        notional_usd=282.0,
+        estimated_round_trip_fee_usd=0.05,
         expected_reward_r=2.5,
         expectancy_r=0.55,
-        setup=SetupType.ORB_30M,
+        setup=SetupType.VCP_PIVOT_BREAKOUT,
     )
-    decision = gate.check_entry(msft_plan, tier_1k, 1000.0, {}, now=now_utc + timedelta(seconds=30))
+    decision = gate.check_entry(other_plan, tier_1k, 1000.0, {}, now=now_utc + timedelta(seconds=30))
     assert decision.allowed is False
     assert "in-flight" in decision.reason.lower()
 
@@ -430,9 +446,9 @@ def test_in_flight_slot_lock_and_unfilled_ttl_expiry_releases_budget(tmp_path: P
     assert store.get_positions() == {}
 
     # Because 0 shares filled ($0 fee), the expired order does NOT burn the trade budget,
-    # and the slot is unlocked for MSFT!
+    # and the slot is unlocked for the next candidate!
     decision_after = gate.check_entry(
-        msft_plan, tier_1k, 1000.0, {}, now=now_utc + timedelta(seconds=105)
+        other_plan, tier_1k, 1000.0, {}, now=now_utc + timedelta(seconds=105)
     )
     assert decision_after.allowed is True
 
@@ -440,15 +456,14 @@ def test_in_flight_slot_lock_and_unfilled_ttl_expiry_releases_budget(tmp_path: P
 def test_partial_fill_ttl_timeout_cancels_remainder_and_locks_partial_position(
     tmp_path: Path,
 ) -> None:
-    settings = AppSettings.load()
+    settings = _make_swing_test_settings()
     store = StateStore(tmp_path / "partial_ttl.db")
     gw = FakeAsyncBrokerGateway(has_account=True, trd_env="SIMULATE")
-    now_utc = datetime(2026, 11, 25, 15, 5, tzinfo=timezone.utc)
-    _seed_bullish_market_and_watchlist(gw, store, now_utc)
+    now_utc = datetime(2026, 11, 25, 15, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
+    _seed_bullish_swing_market(gw, now_utc)
 
-    daemon = TradingDaemon(settings, store=store, gateway=gw, notifier=AlertNotifier())
-    daemon._last_watchlist_scan_at = now_utc
-    daemon.run_cycle(tier_override="tier_10k", now_override=now_utc)
+    daemon = _new_test_daemon(settings, store, gw)
+    daemon.step_scheduled(tier_override="tier_10k", now_override=now_utc)
 
     nvda_ord = next(o for o in store.get_active_orders(side=OrderSide.BUY) if o["symbol"] == "NVDA")
     oid = nvda_ord["broker_order_id"]
@@ -459,7 +474,7 @@ def test_partial_fill_ttl_timeout_cancels_remainder_and_locks_partial_position(
             broker_order_id=oid,
             symbol="NVDA",
             side=OrderSide.BUY,
-            order_type="NORMAL",
+            order_type="LIMIT",
             status=OrderStatus.PARTIAL_FILLED,
             raw_status="FILLED_PART",
             qty=float(nvda_ord["shares"]),
@@ -485,34 +500,36 @@ def test_partial_fill_ttl_timeout_cancels_remainder_and_locks_partial_position(
 
 
 def test_fast_push_before_place_order_returns_and_server_side_stop_fill(tmp_path: Path) -> None:
-    settings = AppSettings.load()
+    settings = _make_swing_test_settings()
     store = StateStore(tmp_path / "fast_push.db")
     gw = FakeAsyncBrokerGateway(has_account=True, trd_env="REAL")
     gw.push_synchronously_before_return = True
-    now_utc = datetime(2026, 11, 25, 15, 5, tzinfo=timezone.utc)
-    _seed_bullish_market_and_watchlist(gw, store, now_utc)
+    now_utc = datetime(2026, 11, 25, 15, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
+    _seed_bullish_swing_market(gw, now_utc)
 
-    daemon = TradingDaemon(settings, store=store, gateway=gw, notifier=AlertNotifier())
-    daemon._last_watchlist_scan_at = now_utc
-    daemon.run_cycle(tier_override="tier_1k", now_override=now_utc)
+    daemon = _new_test_daemon(settings, store, gw)
+    daemon.step_scheduled(tier_override="tier_1k", now_override=now_utc)
 
     # Even though push fired inside place_limit_order() before broker_oid returned,
     # remark == client_order_id matched it AND status stayed FILLED (not overwritten to SUBMITTED)!
-    orders = store.query_orders(symbol="NVDA")
+    pos_map = store.get_positions()
+    assert len(pos_map) == 1
+    sym = next(iter(pos_map.keys()))
+    orders = store.query_orders(symbol=sym)
     assert len(orders) == 1
     assert orders[0]["status"] == OrderStatus.FILLED.value
-    pos = store.get_positions()["NVDA"]
+    pos = pos_map[sym]
     stop_oid = pos.broker_stop_order_id
     assert stop_oid is not None
 
-    # Now simulate Futu executing the server-side STOP_LIMIT order on a sharp drop with exact REAL fee
+    # Now simulate broker executing the server-side STOP order on a sharp drop with exact REAL fee
     gw.exact_fees[stop_oid] = 2.37
     gw.emit_push(
         BrokerOrderUpdate(
             broker_order_id=stop_oid,
-            symbol="NVDA",
+            symbol=sym,
             side=OrderSide.SELL,
-            order_type="STOP_LIMIT",
+            order_type="STOP",
             status=OrderStatus.FILLED,
             raw_status="FILLED_ALL",
             qty=pos.shares,
@@ -523,8 +540,8 @@ def test_fast_push_before_place_order_returns_and_server_side_stop_fill(tmp_path
         )
     )
 
-    assert "NVDA" not in store.get_positions()
-    closed = store.query_closed_trades(symbol="NVDA")
+    assert sym not in store.get_positions()
+    closed = store.query_closed_trades(symbol=sym)
     assert len(closed) == 1
     assert closed[0]["exit_reason"] == "INITIAL_ATR_STOP"
     # Round-trip fee = $0.00 Schwab BUY fee + exact REAL sell_fee ($2.37)
@@ -567,42 +584,42 @@ def test_schwab_and_alpaca_order_status_mappers_and_row_parsers() -> None:
 
 
 def test_paper_local_mode_preserves_immediate_virtual_execution(tmp_path: Path) -> None:
-    settings = AppSettings.load()
+    settings = _make_swing_test_settings()
     store = StateStore(tmp_path / "paper_local.db")
     gw = FakeAsyncBrokerGateway(has_account=False, trd_env="SIMULATE")
-    now_utc = datetime(2026, 11, 25, 15, 5, tzinfo=timezone.utc)
-    _seed_bullish_market_and_watchlist(gw, store, now_utc)
+    now_utc = datetime(2026, 11, 25, 15, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
+    _seed_bullish_swing_market(gw, now_utc)
 
-    daemon = TradingDaemon(settings, store=store, gateway=gw, notifier=AlertNotifier())
-    daemon._last_watchlist_scan_at = now_utc
-    res = daemon.run_cycle(tier_override="tier_1k", now_override=now_utc)
+    daemon = _new_test_daemon(settings, store, gw)
+    res = daemon.step_scheduled(tier_override="tier_1k", now_override=now_utc)
 
     assert len(res["entries"]) == 1
-    assert "NVDA" in store.get_positions()
-    orders = store.query_orders(symbol="NVDA")
+    pos_map = store.get_positions()
+    assert len(pos_map) == 1
+    sym = next(iter(pos_map.keys()))
+    orders = store.query_orders(symbol=sym)
     assert orders[0]["status"] == OrderStatus.FILLED.value
     assert orders[0]["broker_order_id"] == "PAPER-LOCAL"
 
 
 def test_unfilled_sell_exit_ttl_timeout_rearms_server_side_protective_stop(tmp_path: Path) -> None:
-    settings = AppSettings.load()
+    settings = _make_swing_test_settings()
     store = StateStore(tmp_path / "sell_ttl.db")
     gw = FakeAsyncBrokerGateway(has_account=True, trd_env="REAL")
-    now_utc = datetime(2026, 11, 25, 15, 5, tzinfo=timezone.utc)
-    _seed_bullish_market_and_watchlist(gw, store, now_utc)
+    now_utc = datetime(2026, 11, 25, 15, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
+    _seed_bullish_swing_market(gw, now_utc)
 
-    daemon = TradingDaemon(settings, store=store, gateway=gw, notifier=AlertNotifier())
-    daemon._last_watchlist_scan_at = now_utc
+    daemon = _new_test_daemon(settings, store, gw)
 
-    # 1. Enter NVDA and fill
-    daemon.run_cycle(tier_override="tier_10k", now_override=now_utc)
-    buy_ord = store.get_active_orders(side=OrderSide.BUY)[0]
+    # 1. Enter NVDA via EOD swing pipeline and fill
+    daemon.step_scheduled(tier_override="tier_10k", now_override=now_utc)
+    buy_ord = next(o for o in store.get_active_orders(side=OrderSide.BUY) if o["symbol"] == "NVDA")
     gw.emit_push(
         BrokerOrderUpdate(
             broker_order_id=buy_ord["broker_order_id"],
             symbol="NVDA",
             side=OrderSide.BUY,
-            order_type="NORMAL",
+            order_type="LIMIT",
             status=OrderStatus.FILLED,
             raw_status="FILLED_ALL",
             qty=buy_ord["shares"],
@@ -615,15 +632,26 @@ def test_unfilled_sell_exit_ttl_timeout_rearms_server_side_protective_stop(tmp_p
     pos = store.get_positions()["NVDA"]
     assert pos.broker_stop_order_id is not None
 
-    # 2. Force Time-Barrier SELL submission by setting bars_held_15m = time_stop_bars_15m - 1 on a flat bar
-    pos.bars_held_15m = settings.strategy_cfg.exit_models.time_stop_bars_15m - 1
+    # 2. Force Daily Time-Barrier SELL submission by setting days_held = time_stop_trading_days - 1 on next trading day
+    pos.days_held = settings.strategy_cfg.exit_models.time_stop_trading_days - 1
+    pos.metadata["last_swing_date"] = "2026-11-25"
     store.upsert_position(pos)
-    flat_ts = gw.bars_15m["NVDA"][-1].timestamp + timedelta(minutes=15)
-    gw.bars_15m["NVDA"].append(Bar("NVDA", flat_ts, 141.0, 141.2, 140.8, 141.05, 200_000.0))
 
-    t_sell = now_utc + timedelta(minutes=15)
-    daemon.run_cycle(tier_override="tier_10k", now_override=t_sell)
-    sell_ord = store.get_active_orders(side=OrderSide.SELL)[0]
+    # Advance to Black Friday 2026-11-27 early-close EOD window (12:45 ET) with flat bar at $141.05 (< +0.25R)
+    t_sell = datetime(2026, 11, 27, 12, 45, tzinfo=ET_TZ).astimezone(timezone.utc)
+    for sym_k in ("QQQ", "SPY", "NVDA", "MSFT"):
+        last_c = gw.bars_15m[sym_k][-1].close
+        gw.bars_1d[sym_k].append(
+            Bar(sym_k, datetime(2026, 11, 25, 5, 0, tzinfo=timezone.utc), last_c - 0.5, last_c + 0.5, last_c - 0.5, last_c, 20_000_000.0)
+        )
+        t_fri_bar = datetime(2026, 11, 27, 12, 15, tzinfo=ET_TZ).astimezone(timezone.utc)
+        flat_px = 141.05 if sym_k == "NVDA" else last_c
+        gw.bars_15m[sym_k].append(
+            Bar(sym_k, t_fri_bar, flat_px, flat_px + 0.15, flat_px - 0.15, flat_px, 2_000_000.0)
+        )
+
+    daemon.step_scheduled(tier_override="tier_10k", now_override=t_sell)
+    sell_ord = next(o for o in store.get_active_orders(side=OrderSide.SELL) if o["symbol"] == "NVDA")
     # Old protective stop was cancelled to unlock shares for the SELL limit order
     assert store.get_positions()["NVDA"].broker_stop_order_id is None
 

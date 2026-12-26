@@ -13,7 +13,7 @@ import httpx
 from zy_quant.config import AlpacaDataConfig, resolve_outbound_proxy_url
 from zy_quant.gateway.base import MarketDataAdapter
 from zy_quant.intel.market_hours import is_trading_day, session_close_time
-from zy_quant.models import Bar, CapitalFlowSnapshot, QuoteSnapshot
+from zy_quant.models import Bar, QuoteSnapshot
 from zy_quant.storage.bar_cache import HistoricalBarCache
 
 logger = logging.getLogger(__name__)
@@ -457,7 +457,37 @@ class AlpacaMarketDataAdapter(MarketDataAdapter):
         # 2. Execute full fetch only for uncached symbols, and surgical delta fetches for head/tail gaps!
         direct_fetched = _download_window(full_fetch_syms, eff_start, eff_end)
         if head_gap_syms and head_gap_end is not None:
-            _download_window(head_gap_syms, eff_start, head_gap_end)
+            head_pre_closes: Dict[str, tuple[datetime, datetime, float]] = {}
+            if self.bar_cache is not None:
+                for s in head_gap_syms:
+                    b_cov = self.bar_cache.coverage_bounds(s, timeframe)
+                    if b_cov is not None:
+                        c_old = self.bar_cache.get_close_at(s, timeframe, b_cov[0])
+                        if c_old is not None and c_old > 0:
+                            head_pre_closes[s] = (b_cov[0], b_cov[1], c_old)
+            head_fetched = _download_window(head_gap_syms, eff_start, head_gap_end)
+            if self.bar_cache is not None and head_pre_closes:
+                head_resync: List[str] = []
+                resync_end = eff_end
+                for s, (anchor_ts, max_ts, old_c) in head_pre_closes.items():
+                    if self.last_bars_feed.get((s, timeframe)) != "sip":
+                        continue
+                    for nb in head_fetched.get(s, []):
+                        if int(nb.timestamp.timestamp()) == int(anchor_ts.timestamp()):
+                            if abs(nb.close - old_c) / old_c > 0.002:
+                                logger.warning(
+                                    "[SPLIT/DIVIDEND GUARD] Detected %.2f%% head adjustment drift on %s (%s); re-syncing cached series",
+                                    ((nb.close - old_c) / old_c) * 100.0,
+                                    s,
+                                    timeframe,
+                                )
+                                self.bar_cache.delete_symbol(s, timeframe)
+                                head_resync.append(s)
+                                if max_ts > resync_end:
+                                    resync_end = max_ts
+                            break
+                if head_resync:
+                    _download_window(head_resync, eff_start, resync_end)
         if tail_gap_syms and tail_gap_start is not None:
             # Overlap by 2 days on 1d / 30m on 15m to detect retroactive stock-split / dividend price cliffs!
             overlap_pad = timedelta(days=3) if timeframe == "1d" else timedelta(minutes=30)
@@ -575,23 +605,6 @@ class AlpacaMarketDataAdapter(MarketDataAdapter):
             return snaps[symbol.upper()]
         if self.fallback is not None:
             return self.fallback.get_quote(symbol)
-        return None
-
-    def get_capital_flow(self, symbol: str) -> Optional[CapitalFlowSnapshot]:
-        bars = self.get_bars(symbol, timeframe="15m", days=3)
-        if bars:
-            recent = bars[-16:]
-            inflow = sum(b.close * b.volume * 0.35 for b in recent if b.close >= b.open)
-            outflow = sum(b.close * b.volume * 0.35 for b in recent if b.close < b.open)
-            return CapitalFlowSnapshot(
-                symbol=symbol,
-                super_large_inflow=inflow * 0.45,
-                super_large_outflow=outflow * 0.45,
-                large_inflow=inflow * 0.55,
-                large_outflow=outflow * 0.55,
-            )
-        if self.fallback is not None:
-            return self.fallback.get_capital_flow(symbol)
         return None
 
     def get_vix_level(self) -> float:

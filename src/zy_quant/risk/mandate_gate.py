@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from zy_quant.config import DaemonConfig, TierProfile
 from zy_quant.intel.market_hours import (
@@ -13,7 +13,9 @@ from zy_quant.intel.market_hours import (
 )
 from zy_quant.models import Bar, OpenPosition, OrderSide, PositionPlan
 from zy_quant.risk.correlation import compute_max_pairwise_correlation
-from zy_quant.storage.state_store import StateStore
+
+if TYPE_CHECKING:
+    from zy_quant.storage.state_store import StateStore
 
 
 @dataclass
@@ -68,7 +70,7 @@ def resolve_single_asset_cap_pct(tier: TierProfile, sector: str) -> float:
     Single source of truth for per-position notional concentration cap across
     Sizing, Live Risk Gate, and Backtest Engine:
       - Multi-slot / swing-governed tiers (`enforce_swing_caps` or `>= 3` slots):
-        `<= 25%` single equity (`max_single_equity_pct`) or `<= 35%` `Sector_ETF` (`max_sector_etf_pct`).
+        `<= tier.max_single_equity_pct` single equity or `<= tier.max_sector_etf_pct` `Sector_ETF`.
       - Single-slot smoke-test tier (`tier_1k`): uses `tier.max_position_pct`.
     """
     is_etf = sector.endswith("_ETF")

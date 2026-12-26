@@ -62,7 +62,6 @@ export class BacktestLabView {
             <option value="auto">Clock: Auto (1d / Hybrid)</option>
             <option value="1d">Swing 1d Primary Clock</option>
             <option value="hybrid_1545">Swing 1d + 15:45 ET Hybrid</option>
-            <option value="intraday_15m">Legacy Intraday 15m</option>
           </select>
           <button class="btn btn-accent" id="btRunBtn">Run Backtest</button>
         </div>
@@ -121,7 +120,7 @@ export class BacktestLabView {
     document.getElementById('btProfileBadge').textContent = s.profile;
     document.getElementById('btRuleGrid').innerHTML = `
       <div class="rule-item">
-        <div class="rk">Entry Triggers (${esc(s.timeframe || '15m')})</div>
+        <div class="rk">Entry Triggers (${esc(s.timeframe || '1d')})</div>
         <div class="rv">${esc((s.entry_setups || []).join(' · '))}</div>
       </div>
       <div class="rule-item">

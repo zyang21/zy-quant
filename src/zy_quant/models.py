@@ -106,45 +106,6 @@ class QuoteSnapshot:
 
 
 @dataclass
-class CapitalFlowSnapshot:
-    """Institutional block capital flow snapshot."""
-
-    symbol: str
-    super_large_inflow: float
-    super_large_outflow: float
-    large_inflow: float
-    large_outflow: float
-    medium_net: float = 0.0
-    small_net: float = 0.0
-
-    @property
-    def big_order_net_inflow(self) -> float:
-        return (self.super_large_inflow - self.super_large_outflow) + (
-            self.large_inflow - self.large_outflow
-        )
-
-    @property
-    def big_order_inflow_ratio(self) -> float:
-        gross = (
-            self.super_large_inflow
-            + self.super_large_outflow
-            + self.large_inflow
-            + self.large_outflow
-        )
-        if gross <= 0:
-            return 0.0
-        return self.big_order_net_inflow / gross
-
-
-@dataclass
-class InsiderActivity:
-    symbol: str
-    open_market_buy_count_14d: int = 0
-    net_shares_bought_14d: float = 0.0
-    latest_filing_date: Optional[str] = None
-
-
-@dataclass
 class RegimeSnapshot:
     light: RegimeLight
     qqq_price: float

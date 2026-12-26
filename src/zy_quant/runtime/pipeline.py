@@ -368,7 +368,6 @@ class DailySwingPipeline:
         now_utc: Optional[datetime] = None,
         tier_override: Optional[str] = None,
         force_rerun: bool = False,
-        check_edgar: bool = False,
     ) -> Dict[str, Any]:
         """Executes a single deterministic phase of the 4-Phase Daily Swing DAG."""
         d = self.daemon
@@ -496,7 +495,7 @@ class DailySwingPipeline:
 
         elif phase == PipelinePhase.EOD_DECISION_WINDOW:
             eod_out = self._execute_eod_decision_dag(
-                now, now_et.date(), tier_key, tier, pool_syms, check_edgar, force_rerun=force_rerun
+                now, now_et.date(), tier_key, tier, pool_syms, force_rerun=force_rerun
             )
             summary.update(eod_out)
             # Only latch EOD_DECISION_WINDOW as COMPLETED once all required exits are filled/settled
@@ -660,7 +659,6 @@ class DailySwingPipeline:
         tier_key: str,
         tier: Any,
         pool_syms: List[str],
-        check_edgar: bool,
         force_rerun: bool = False,
     ) -> Dict[str, Any]:
         """
@@ -874,7 +872,6 @@ class DailySwingPipeline:
                 d.commit_ratcheted_position(pos, prev_stop=prev_stop, prev_breakeven=prev_be)
 
         # --- Step (c): 100-Stock Daily RS Ranking & Swing Entry Signals ---
-        _ = check_edgar  # Preserved for signature compatibility; swing_1d uses zero-divergence price/vol scoring
         scored_candidates = self.swing_scorer.rank_swing_universe(
             quotes=quotes,
             daily_bars_map=daily_bars_map,
@@ -1505,7 +1502,6 @@ class DailySwingPipeline:
     def run_readonly_scan(
         self,
         now_utc: Optional[datetime] = None,
-        check_edgar: bool = False,
         reconcile_orders: bool = False,
     ) -> Dict[str, Any]:
         """
@@ -1535,7 +1531,6 @@ class DailySwingPipeline:
         earn_events = d.earnings_feed.get_upcoming_events(
             symbols=pool_syms, ref_day=session_date, allow_network=(d.bar_cache is not None)
         )
-        _ = check_edgar
 
         now_m = now_et.hour * 60 + now_et.minute
         close_t = session_close_time(session_date)
@@ -1668,12 +1663,11 @@ class DailySwingPipeline:
         now_utc: Optional[datetime] = None,
         tier_override: Optional[str] = None,
         force_eod_when_closed: bool = False,
-        check_edgar: bool = False,
     ) -> Dict[str, Any]:
         now = now_utc or datetime.now(timezone.utc)
         phase = resolve_swing_phase(now)
         if phase == PipelinePhase.MARKET_CLOSED and force_eod_when_closed:
-            return self.run_readonly_scan(now_utc=now, check_edgar=check_edgar)
+            return self.run_readonly_scan(now_utc=now)
         return self.run_phase(
-            phase, now_utc=now, tier_override=tier_override, force_rerun=False, check_edgar=check_edgar
+            phase, now_utc=now, tier_override=tier_override, force_rerun=False
         )

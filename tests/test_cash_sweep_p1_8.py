@@ -97,9 +97,6 @@ class _SweepMockMarketData(MarketDataAdapter):
             blist[-1].timestamp,
         )
 
-    def get_capital_flow(self, symbol: str) -> None:
-        return None
-
     def get_vix_level(self) -> float:
         return 15.0
 

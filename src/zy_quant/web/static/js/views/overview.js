@@ -222,26 +222,19 @@ export class OverviewView {
     ].join('');
 
     // Market Regime Traffic Light
-    const isSwingMode = (reg.mode || p.strategy_mode || 'swing_1d') === 'swing_1d';
     const light = reg.light || 'YELLOW';
-    const lightMap = isSwingMode
-      ? {
-          GREEN: { variant: 'up', label: 'GREEN · STAGE-2 BULLISH', guide: 'QQQ holds above its 50-day trend with healthy 100-stock breadth (≥50% > SMA50) and calm volatility. Daily swing entries are unlocked at 100% scale.' },
-          YELLOW: { variant: 'warn', label: 'YELLOW · SELECTIVE ALPHA', guide: 'Mixed macro trend or breadth consolidation. New swing entries are restricted to independent RS leaders at 0.65x position scale.' },
-          RED: { variant: 'down', label: 'RED · DEFENSIVE CASH', guide: 'Macro downtrend (QQQ & SPY < SMA200 with weak breadth) or panic volatility. New swing buys are locked ($0 churn) while GTC stops guard holdings.' },
-        }
-      : {
-          GREEN: { variant: 'up', label: 'GREEN · BULLISH TREND', guide: 'Broad Nasdaq (QQQ) is holding above both today’s volume-weighted average price (VWAP) and its 20-day trend with calm volatility. Intraday buy triggers are unlocked.' },
-          YELLOW: { variant: 'warn', label: 'YELLOW · CONSOLIDATION', guide: 'Market signals are mixed (QQQ split between intraday VWAP and 20-day trend, or moderate volatility). New buys are paused; existing positions remain protected.' },
-          RED: { variant: 'down', label: 'RED · DEFENSIVE LOCK', guide: 'Elevated market volatility or index downtrend detected. All new buy orders are locked ($0 fee churn) while the engine tracks relative-strength leaders.' },
-        };
+    const lightMap = {
+      GREEN: { variant: 'up', label: 'GREEN · STAGE-2 BULLISH', guide: 'QQQ holds above its 50-day trend with healthy 100-stock breadth (≥50% > SMA50) and calm volatility. Daily swing entries are unlocked at 100% scale.' },
+      YELLOW: { variant: 'warn', label: 'YELLOW · SELECTIVE ALPHA', guide: 'Mixed macro trend or breadth consolidation. New swing entries are restricted to independent RS leaders at 0.65x position scale.' },
+      RED: { variant: 'down', label: 'RED · DEFENSIVE CASH', guide: 'Macro downtrend (QQQ & SPY < SMA200 with weak breadth) or panic volatility. New swing buys are locked ($0 churn) while GTC stops guard holdings.' },
+    };
     const lm = lightMap[light] || lightMap.YELLOW;
     document.getElementById('ovRegimeBadge').innerHTML = statusBadge(lm.label, lm.variant);
     document.getElementById('ovRegimeHeadline').textContent = reg.reason || 'Evaluating index conditions...';
     document.getElementById('ovRegimeGuide').textContent = lm.guide;
 
-    const qqqRefFast = isSwingMode && reg.qqq_sma50 ? reg.qqq_sma50 : reg.qqq_vwap;
-    const qqqRefSlow = isSwingMode && reg.qqq_sma200 ? reg.qqq_sma200 : reg.qqq_sma20;
+    const qqqRefFast = reg.qqq_sma50 || reg.qqq_vwap;
+    const qqqRefSlow = reg.qqq_sma200 || reg.qqq_sma20;
     const qqqVsFast = reg.qqq_price && qqqRefFast ? (((reg.qqq_price - qqqRefFast) / qqqRefFast) * 100) : 0;
     const qqqVsSlow = reg.qqq_price && qqqRefSlow ? (((reg.qqq_price - qqqRefSlow) / qqqRefSlow) * 100) : 0;
 
@@ -258,12 +251,12 @@ export class OverviewView {
 
     document.getElementById('ovMacroBenchmarks').innerHTML = `
       <div class="rule-item">
-        <div class="rk">${isSwingMode ? 'QQQ vs 50-Day Trend' : 'QQQ vs Intraday VWAP'} ${infoTip(isSwingMode ? '50-Day SMA anchors intermediate institutional Stage-2 swing trends.' : 'VWAP is the institutional average price paid today weighted by volume.')}</div>
+        <div class="rk">QQQ vs 50-Day Trend ${infoTip('50-Day SMA anchors intermediate institutional Stage-2 swing trends.')}</div>
         <div class="rv ${qqqVsFast >= 0 ? 'txt-up' : 'txt-down'}">$${reg.qqq_price ?? '—'} vs $${qqqRefFast ?? '—'} (${fmtPct(qqqVsFast)})</div>
       </div>
       <div class="rule-item">
-        <div class="rk">${isSwingMode ? 'QQQ vs 200-Day Trend' : 'QQQ vs 20-Day Trend'} ${infoTip(isSwingMode ? '200-Day SMA separates secular bull trends from bear-market distribution.' : '20-Day Simple Moving Average represents the ~1-month institutional trend baseline.')}</div>
-        <div class="rv ${qqqVsSlow >= 0 ? 'txt-up' : 'txt-down'}">${isSwingMode ? 'SMA200' : 'SMA20'} $${qqqRefSlow ?? '—'} (${fmtPct(qqqVsSlow)})</div>
+        <div class="rk">QQQ vs 200-Day Trend ${infoTip('200-Day SMA separates secular bull trends from bear-market distribution.')}</div>
+        <div class="rv ${qqqVsSlow >= 0 ? 'txt-up' : 'txt-down'}">SMA200 $${qqqRefSlow ?? '—'} (${fmtPct(qqqVsSlow)})</div>
       </div>
       <div class="rule-item">
         <div class="rk">Market Volatility Index ${infoTip('Annualized volatility gauge. Above 24 signals caution (Yellow); above 30 signals panic whipsaw risk (Red).')}</div>
@@ -289,26 +282,22 @@ export class OverviewView {
       : `Live Brokerage Account NAV: ${fmtUsd(conn.linked_broker_equity_usd)}`;
 
     // Watchlist Table
-    const minWatchScore = Number(p.min_watch_score || (isSwingMode ? 67.5 : 62.0));
-    const coreMaxPts = isSwingMode ? 77 : 50;
-    const sigMaxPts = isSwingMode ? 23 : 20;
-    document.getElementById('ovWatchlistSubtitle').textContent = isSwingMode
-      ? '77% anchored on core S&P/Nasdaq ETF weights & institutional ownership; 23% Stage-2 trend, VCP tightness & 20d/60d RS'
-      : '65% anchored on core S&P/Nasdaq ETF weights, institutional ownership & drawdown stability; 35% real-time block flow & insider filings';
+    const minWatchScore = Number(p.min_watch_score || 67.5);
+    const coreMaxPts = 77;
+    const sigMaxPts = 23;
+    document.getElementById('ovWatchlistSubtitle').textContent =
+      '77% anchored on core S&P/Nasdaq ETF weights & institutional ownership; 23% Stage-2 trend, VCP tightness & 20d/60d RS';
     document.getElementById('ovWatchlistThreshold').textContent =
       `Entry Threshold: Score ≥ ${minWatchScore.toFixed(1)} & Passed Veto Filters`;
-    document.getElementById('ovWlSignalHeader').innerHTML = isSwingMode
-      ? `Stage-2 &amp; RS ${infoTip('Stage-2 trend alignment (Close ≥ SMA50 ≥ SMA200), VCP contraction & blended 20d/60d RS score (max 23 pts).')}`
-      : `Block Flow ${infoTip('Institutional Super-Large + Large order net inflow score (10 = neutral, >10 = net accumulation, max 20 pts).')}`;
+    document.getElementById('ovWlSignalHeader').innerHTML =
+      `Stage-2 &amp; RS ${infoTip('Stage-2 trend alignment (Close ≥ SMA50 ≥ SMA200), VCP contraction & blended 20d/60d RS score (max 23 pts).')}`;
 
     const wl = data.watchlist || [];
     document.getElementById('ovWatchlistBody').innerHTML = wl
       .map((r) => {
         const rs = Number(r.rs_vs_qqq || 0);
         const corePts = Number(r.etf_score || 0) + Number(r.inst_score || 0);
-        const sigPts = isSwingMode
-          ? Number(r.stability_rs_score || 0)
-          : Number(r.big_flow_score || 0);
+        const sigPts = Number(r.stability_rs_score || 0);
         const eligible = Boolean(r.passed_hard_filters) && Number(r.total_score) >= minWatchScore;
         return `
           <tr>
@@ -358,7 +347,7 @@ export class OverviewView {
             : '';
           const holdDisplay = pos.days_held > 0
             ? `${pos.days_held}d${earnHint}`
-            : `${pos.hold_hours}h (${pos.bars_held_15m}b)${earnHint}`;
+            : `0d (Day 0)${earnHint}`;
           return `
             <tr>
               <td><strong>${esc(pos.symbol)}</strong> <span class="txt-muted" style="font-size:11px;">${esc(pos.sector)}</span></td>

@@ -6,7 +6,6 @@ from typing import Any, Callable, Dict, List, Optional
 from zy_quant.models import (
     Bar,
     BrokerOrderUpdate,
-    CapitalFlowSnapshot,
     OrderSide,
     QuoteSnapshot,
 )
@@ -19,10 +18,6 @@ class MarketDataAdapter(ABC):
 
     @abstractmethod
     def get_quote(self, symbol: str) -> Optional[QuoteSnapshot]:
-        raise NotImplementedError
-
-    @abstractmethod
-    def get_capital_flow(self, symbol: str) -> Optional[CapitalFlowSnapshot]:
         raise NotImplementedError
 
     @abstractmethod

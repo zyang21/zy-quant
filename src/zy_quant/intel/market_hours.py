@@ -247,15 +247,16 @@ def next_scheduled_daemon_wake(now_utc: Optional[datetime] = None) -> Dict[str, 
 
 def evaluate_pre_wake_gate(
     now_utc: Optional[datetime],
-    strategy_mode: str,
-    open_gap_done: bool,
-    post_close_done: bool,
-    needs_rth_watch: bool,
+    strategy_mode: str = "swing_1d",
+    open_gap_done: bool = False,
+    post_close_done: bool = False,
+    needs_rth_watch: bool = False,
 ) -> Tuple[bool, str]:
     """
     Shared pre-wake window gate for `deploy/run_daemon.sh`.
     Returns `(should_start, reason_code)`.
     """
+    _ = strategy_mode
     ref_utc = now_utc or datetime.now(timezone.utc)
     if ref_utc.tzinfo is None:
         ref_utc = ref_utc.replace(tzinfo=timezone.utc)
@@ -268,13 +269,6 @@ def evaluate_pre_wake_gate(
     close_t = session_close_time(cur_d)
     close_m = close_t.hour * 60 + close_t.minute
     hm = now_et.hour * 60 + now_et.minute
-
-    if strategy_mode != "swing_1d":
-        if s.is_open or (s.phase == "PRE_MARKET" and s.minutes_until_open <= 45):
-            return True, "ACTIVE_WINDOW"
-        if close_m <= hm <= close_m + 15:
-            return True, "ACTIVE_POST_CLOSE"
-        return False, f"SKIP_{s.phase}"
 
     in_open_window = (9 * 60 + 10) <= hm <= (9 * 60 + 50)
     in_eod_window = (close_m - 40) <= hm <= (close_m + 20)
@@ -295,11 +289,11 @@ def evaluate_pre_wake_gate(
 
 def evaluate_scheduled_auto_exit_window(
     now_utc: Optional[datetime],
-    strategy_mode: str,
-    active_order_count: int,
-    open_gap_done: bool,
-    post_close_done: bool,
-    all_gtc_protected: bool,
+    strategy_mode: str = "swing_1d",
+    active_order_count: int = 0,
+    open_gap_done: bool = False,
+    post_close_done: bool = False,
+    all_gtc_protected: bool = False,
 ) -> Tuple[bool, str]:
     """
     Canonical between-tick scheduled auto-exit predicate shared by `TradingDaemon.run_forever`.
@@ -310,6 +304,7 @@ def evaluate_scheduled_auto_exit_window(
         strictly on regular-close days (`16:00 ET`) after `OPEN_GAP_GUARD` completes and
         every non-sweep open position is whole-share protected by a live server-side GTC STOP.
     """
+    _ = strategy_mode
     if active_order_count > 0:
         return False, f"WAIT_ORDERS|{active_order_count}"
 
@@ -330,17 +325,12 @@ def evaluate_scheduled_auto_exit_window(
         return True, "EXIT_IDLE_OVERNIGHT"
 
     if (not s.is_open) and (s.phase != "PRE_MARKET"):
-        if strategy_mode != "swing_1d":
-            if now_m >= close_m + 5:
-                return True, "EXIT_IDLE_POST_CLOSE"
-        else:
-            if (post_close_done and now_m >= close_m + 2) or now_m >= close_m + 35:
-                return True, "EXIT_IDLE_POST_CLOSE"
+        if (post_close_done and now_m >= close_m + 2) or now_m >= close_m + 35:
+            return True, "EXIT_IDLE_POST_CLOSE"
 
     is_early_close = close_t != time(16, 0)
     if (
-        strategy_mode == "swing_1d"
-        and (not is_early_close)
+        (not is_early_close)
         and (9 * 60 + 50) <= now_m < (close_m - 40)
         and open_gap_done
         and all_gtc_protected

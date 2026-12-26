@@ -170,9 +170,6 @@ class TierProfile(BaseModel):
     scale_out_fraction: float = 0.50
     scale_out_target_r: float = 2.0
     min_scale_out_notional_usd: float = 1500.0
-    enable_t0_eod_exit: bool = True
-    eod_weak_exit_below_r: Optional[float] = None
-    friday_min_cushion_r: Optional[float] = None
     enable_index_hedge: bool = False
     max_sector_weight_pct: float = 1.0
     max_single_equity_pct: float = 0.25
@@ -238,61 +235,30 @@ class RegimeConfig(BaseModel):
     primary_benchmark: str = "QQQ"
     secondary_benchmark: str = "SPY"
     volatility_symbol: str = "^VIX"
-    daily_sma_period: int = 20
     vix_yellow_threshold: float = 28.0
     vix_red_threshold: float = 38.0
-    sharp_intraday_drop_pct: float = -0.012
     yellow_position_scale: float = 0.65
     green_scan_interval_minutes: int = 15
     yellow_watchlist_interval_minutes: int = 45
     rest_watchlist_interval_minutes: int = 120
 
 
-class VwapPullbackConfig(BaseModel):
-    enabled: bool = True
-    min_morning_rvol: float = 1.5
-    max_pullback_rvol: float = 1.1
-    vwap_touch_band_atr: float = 0.35
-
-
-class OrbConfig(BaseModel):
-    enabled: bool = True
-    orb_minutes: int = 30
-    min_breakout_rvol: float = 1.8
-    require_positive_big_order_flow: bool = True
-
-
 class EntryConfig(BaseModel):
-    bar_timeframe: str = "15m"
     atr_period: int = 14
     ema_fast_period: int = 9
     ema_trend_period: int = 21
-    entry_start_hour_et: int = 10
-    entry_end_hour_et: int = 14
-    entry_end_minute_et: int = 30
-    require_stock_above_sma20: bool = True
     yellow_min_rs_outperformance: float = 0.015
-    cooldown_hours_after_exit: int = 20
-    vwap_pullback: VwapPullbackConfig
-    opening_range_breakout: OrbConfig
 
 
 class ExitModelsConfig(BaseModel):
-    atr_stop_multiplier: float = 2.8
     initial_atr_1d_multiplier: float = 2.2
     min_stop_pct: float = 0.015
-    max_hard_stop_pct: float = 0.040
     swing_max_hard_stop_pct: float = 0.090
     breakeven_trigger_r: float = 1.5
-    chandelier_atr_multiplier: float = 2.8
     chandelier_atr_1d_multiplier: float = 4.0
-    profit_lock_trigger_r: float = 1.8
     profit_lock_floor_ratio: float = 0.55
-    time_stop_bars_15m: int = 52
     time_stop_trading_days: int = 14
-    time_stop_min_progress_r: float = 0.15
     assumed_base_win_rate: float = 0.48
-    expected_reward_atr_multiple: float = 6.5
     min_expectancy_r: float = 0.25
 
 
@@ -338,7 +304,7 @@ class CashSweepConfig(BaseModel):
 
 
 class StrategyConfig(BaseModel):
-    mode: str = "swing_1d"  # 'swing_1d' | 'intraday_15m'
+    mode: str = "swing_1d"
     regime: RegimeConfig
     entry: EntryConfig
     exit_models: ExitModelsConfig

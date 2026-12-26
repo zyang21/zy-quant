@@ -12,31 +12,22 @@ from typing import Any, Dict, List, Optional, Tuple
 from zy_quant.config import AppSettings, compute_config_signature
 from zy_quant.fees import FeeModelProtocol, build_fee_model_for_provider
 from zy_quant.gateway.alpaca_adapter import AlpacaMarketDataAdapter
-from zy_quant.gateway.base import BrokerExecutionAdapter, MarketDataAdapter
+from zy_quant.gateway.base import MarketDataAdapter
 from zy_quant.gateway.factory import create_broker_gateway
 from zy_quant.gateway.yfinance_adapter import YahooMarketDataAdapter
 from zy_quant.intel.earnings_calendar import EarningsCalendarFeed
-from zy_quant.intel.edgar_form4 import SecEdgarForm4Scanner
 from zy_quant.intel.market_hours import (
     ET_TZ,
     evaluate_scheduled_auto_exit_window,
-    get_us_market_session,
     is_trading_day,
     session_close_time,
 )
-from zy_quant.intel.regime import MarketRegimeDetector
-from zy_quant.intel.watchlist_scorer import ConservativeWatchlistScorer
 from zy_quant.models import (
     BrokerOrderUpdate,
-    CapitalFlowSnapshot,
     ExitReason,
-    InsiderActivity,
     OpenPosition,
     OrderSide,
     OrderStatus,
-    QuoteSnapshot,
-    RegimeLight,
-    RegimeSnapshot,
 )
 from zy_quant.risk.mandate_gate import (
     MandateRiskGate,
@@ -48,22 +39,17 @@ from zy_quant.runtime.pipeline import DailySwingPipeline
 from zy_quant.storage.bar_cache import HistoricalBarCache
 from zy_quant.storage.state_store import StateStore
 from zy_quant.strategy.exit_models import ScientificExitAndSizingEngine
-from zy_quant.strategy.indicators import compute_wilder_atr_series
-from zy_quant.strategy.signals import IntradaySignalEngine
 
 logger = logging.getLogger(__name__)
 
 
 class TradingDaemon:
     """
-    Resilient Two-Speed Background Trading Daemon:
+    Resilient Daily Swing Background Trading Daemon (`swing_1d`):
     1. Startup Crash-Recovery Reconciliation with live broker holdings
-    2. Step 1 Market Regime Traffic Light (QQQ/SPY/VIX):
-       - GREEN: 15m active trading & watchlist cycle
-       - YELLOW / RED: Locks all new buys (0 trades, $0 churn fees); if flat, runs a low-frequency
-         2-hour (120m) Relative Strength (RS) & Institutional Flow watchlist scan so leaders are
-         ready the moment the market turns GREEN.
-    3. Idempotent SQLite WAL Order State Machine + Server-Side Protective Stop Orders.
+    2. Deterministic 4-Phase Daily Swing Pipeline (`PRE_OPEN_SYNC`, `OPEN_GAP_GUARD`,
+       `EOD_DECISION_WINDOW`, `POST_CLOSE_SETTLEMENT`)
+    3. Idempotent SQLite WAL Order State Machine + Server-Side `GTC` Protective Stop Orders.
     """
 
     def __init__(
@@ -106,13 +92,9 @@ class TradingDaemon:
             settings.runtime_cfg.broker_provider
         )
 
-        self.regime_detector = MarketRegimeDetector(settings.strategy_cfg.regime)
-        self.watchlist_scorer = ConservativeWatchlistScorer(settings.watchlist_cfg)
-        self.edgar_scanner = SecEdgarForm4Scanner()
         self.earnings_feed = EarningsCalendarFeed(
             cache_path=settings.root_dir / "data" / "cache" / "earnings_calendar.json"
         )
-        self.signal_engine = IntradaySignalEngine(settings.strategy_cfg.entry)
         self.exit_engine = ScientificExitAndSizingEngine(
             settings.strategy_cfg.exit_models, self.fee_model
         )
@@ -120,7 +102,6 @@ class TradingDaemon:
         self.swing_pipeline = DailySwingPipeline(self)
 
         self._stop_requested = False
-        self._last_watchlist_scan_at: Optional[datetime] = None
         self._order_lock = threading.RLock()
         self._cfg_lock = threading.RLock()
         self._cfg_signature = compute_config_signature(
@@ -180,6 +161,7 @@ class TradingDaemon:
                 or fresh.effective_trd_env != prev.effective_trd_env
                 or fresh.effective_account_mode != prev.effective_account_mode
                 or fresh.runtime_cfg.schwab.model_dump() != prev.runtime_cfg.schwab.model_dump()
+                or fresh.runtime_cfg.alpaca.model_dump() != prev.runtime_cfg.alpaca.model_dump()
                 or fresh.runtime_cfg.alpaca_trading.model_dump()
                 != prev.runtime_cfg.alpaca_trading.model_dump()
             )
@@ -187,9 +169,6 @@ class TradingDaemon:
 
             self.settings = fresh
             self.fee_model = build_fee_model_for_provider(fresh.runtime_cfg.broker_provider)
-            self.regime_detector = MarketRegimeDetector(fresh.strategy_cfg.regime)
-            self.watchlist_scorer = ConservativeWatchlistScorer(fresh.watchlist_cfg)
-            self.signal_engine = IntradaySignalEngine(fresh.strategy_cfg.entry)
             self.exit_engine = ScientificExitAndSizingEngine(
                 fresh.strategy_cfg.exit_models, self.fee_model
             )
@@ -655,7 +634,7 @@ class TradingDaemon:
                             entry_atr_1d=float(plan_meta.get("entry_atr_1d") or 0.0),
                             stop_order_type=stop_type,
                             broker_stop_order_id="SWEEP-NO-STOP" if is_sweep_buy else None,
-                            setup="TREASURY_SWEEP" if is_sweep_buy else str(plan_meta.get("setup") or "VWAP_PULLBACK"),
+                            setup="TREASURY_SWEEP" if is_sweep_buy else str(plan_meta.get("setup") or "SWING_ENTRY"),
                             metadata=meta_dict,
                         )
                     else:
@@ -739,7 +718,7 @@ class TradingDaemon:
                     setup_name = (
                         pos.setup
                         if pos is not None
-                        else str(plan_meta.get("setup") or "VWAP_PULLBACK")
+                        else str(plan_meta.get("setup") or "SWING_ENTRY")
                     )
                     entry_time_iso = (
                         pos.entry_time.isoformat()
@@ -888,7 +867,7 @@ class TradingDaemon:
         prev_earnings_date: Optional[str] = None,
     ) -> bool:
         """
-        Single shared async broker SELL state machine (used by both `DailySwingPipeline` and `run_cycle`):
+        Shared async broker SELL state machine used by `DailySwingPipeline`:
           1. Reverts premature in-memory flags (`scaled_out`, `current_stop`, `earnings_cushion_applied_date`) until fill.
           2. Pre-reduces server-side `GTC STOP` qty on partial scale-outs (freeing `can_sell_qty`) or cancels/verifies
              dead `GTC STOP` before full exits (preventing dual-SELL short-flips).
@@ -1243,30 +1222,6 @@ class TradingDaemon:
 
         return events
 
-    def evaluate_regime(self) -> RegimeSnapshot:
-        reg_cfg = self.settings.strategy_cfg.regime
-        qqq_15m = self.market_data.get_bars(reg_cfg.primary_benchmark, timeframe="15m", days=5)
-        qqq_1d = self.market_data.get_bars(reg_cfg.primary_benchmark, timeframe="1d", days=40)
-        spy_1d = self.market_data.get_bars(reg_cfg.secondary_benchmark, timeframe="1d", days=40)
-        vix = self.market_data.get_vix_level()
-        snap = self.regime_detector.evaluate(qqq_15m, qqq_1d, spy_1d, vix_level=vix)
-        self.store.set_flag(
-            "latest_regime",
-            {
-                "light": snap.light.value,
-                "qqq_price": round(snap.qqq_price, 2),
-                "qqq_vwap": round(snap.qqq_vwap, 2),
-                "qqq_sma20": round(snap.qqq_sma20, 2),
-                "qqq_intraday_return_pct": round(snap.qqq_intraday_return * 100.0, 2),
-                "spy_price": round(snap.spy_price, 2),
-                "vix_level": round(snap.vix_level, 2),
-                "recommended_scan_minutes": snap.recommended_scan_minutes,
-                "reason": snap.reason,
-                "evaluated_at": snap.evaluated_at.isoformat(),
-            },
-        )
-        return snap
-
     def _select_quota_safe_universe(self) -> List[Any]:
         """
         When Alpaca Market Data API is configured, unlocks the full 100-stock + sector ETF pool
@@ -1295,515 +1250,18 @@ class TradingDaemon:
                 break
         return picked
 
-    def refresh_watchlist(
-        self,
-        regime: RegimeSnapshot,
-        check_edgar: bool = False,
-        check_earnings: bool = True,
-    ) -> List[Dict[str, Any]]:
-        quotes: Dict[str, QuoteSnapshot] = {}
-        intraday_rets: Dict[str, float] = {}
-        flows: Dict[str, CapitalFlowSnapshot] = {}
-        insiders: Dict[str, InsiderActivity] = {}
-
-        scan_pool = self._select_quota_safe_universe()
-        pool_syms = [sec.symbol for sec in scan_pool]
-        alpaca_ready = hasattr(self.market_data, "has_credentials") and bool(
-            getattr(self.market_data, "has_credentials")()
-        )
-
-        if alpaca_ready and hasattr(self.market_data, "get_snapshots_batch"):
-            quotes = self.market_data.get_snapshots_batch(pool_syms)  # type: ignore[attr-defined]
-            prev_closes = getattr(self.market_data, "last_prev_closes", {})
-            for sym, q_snap in quotes.items():
-                prev_c = float(prev_closes.get(sym) or 0.0)
-                if prev_c > 0:
-                    intraday_rets[sym] = (q_snap.last_price - prev_c) / prev_c
-            if check_edgar:
-                for sec in scan_pool:
-                    insiders[sec.symbol] = self.edgar_scanner.fetch_insider_activity(
-                        sec.symbol, sec.cik
-                    )
-        else:
-            for sec in scan_pool:
-                q = self.market_data.get_quote(sec.symbol)
-                if q is not None:
-                    quotes[sec.symbol] = q
-                d_bars = self.market_data.get_bars(sec.symbol, timeframe="1d", days=5)
-                if len(d_bars) >= 2 and d_bars[-2].close > 0:
-                    intraday_rets[sec.symbol] = (
-                        d_bars[-1].close - d_bars[-2].close
-                    ) / d_bars[-2].close
-                flow = (
-                    self.gateway.get_capital_flow(sec.symbol)
-                    if isinstance(self.gateway, MarketDataAdapter) and self.gateway.is_connected()
-                    else self.market_data.get_capital_flow(sec.symbol)
-                )
-                if flow is not None:
-                    flows[sec.symbol] = flow
-                if check_edgar:
-                    insiders[sec.symbol] = self.edgar_scanner.fetch_insider_activity(
-                        sec.symbol, sec.cik
-                    )
-
-        earn_map = (
-            self.earnings_feed.get_upcoming_earnings(
-                symbols=pool_syms, allow_network=(self.bar_cache is not None)
-            )
-            if check_earnings
-            else {}
-        )
-
-        candidates = self.watchlist_scorer.rank_universe(
-            quotes=quotes,
-            intraday_returns=intraday_rets,
-            qqq_intraday_return=regime.qqq_intraday_return,
-            regime_light=regime.light,
-            capital_flows=flows,
-            insiders=insiders,
-            earnings_dates=earn_map,
-        )
-        self.store.save_watchlist_scores(candidates)
-        self._last_watchlist_scan_at = datetime.now(timezone.utc)
-        return self.store.get_watchlist_scores()
-
-    def run_cycle(
-        self,
-        tier_override: Optional[str] = None,
-        check_edgar: bool = False,
-        force_when_closed: bool = False,
-        now_override: Optional[datetime] = None,
-    ) -> Dict[str, Any]:
-        """Executes a single deterministic daemon tick safely."""
-        now = now_override or datetime.now(timezone.utc)
-        session = get_us_market_session(now)
-
-        # Automatic background loop pauses all scans while US Regular Trading Hours are closed
-        if not session.is_open and not force_when_closed:
-            sleep_m = max(1, min(15, session.minutes_until_open))
-            self.write_heartbeat(
-                "ACTIVE",
-                next_sleep_minutes=sleep_m,
-                extra={
-                    "market_open": False,
-                    "market_phase": session.phase,
-                    "session_message": session.message,
-                    "open_positions": len(self.store.get_positions()),
-                    "watchlist_refreshed": False,
-                },
-                now_utc=now,
-            )
-            return {
-                "market_open": False,
-                "market_phase": session.phase,
-                "session_message": session.message,
-                "regime": "MARKET_CLOSED",
-                "reason": session.message,
-                "watchlist_refreshed": False,
-                "entries": [],
-                "exits": [],
-                "order_events": [],
-                "next_sleep_minutes": sleep_m,
-            }
-
-        tier = self.settings.tiers_cfg.get_active(tier_override)
-
-        # Watchdog check: reconnect broker gateway if disconnected
-        if not self.gateway.is_connected() and hasattr(self.gateway, "connect"):
-            self.gateway.connect()
-
-        has_target_acc = self.gateway.has_target_account()
-        order_events: List[str] = []
-        if has_target_acc:
-            order_events = self.reconcile_open_orders(now=now)
-
-        regime = self.evaluate_regime()
-        open_positions = self.store.get_positions()
-
-        # Decide whether watchlist refresh is due:
-        # - GREEN: 15m | YELLOW: 45m | RED: 120m (2 hours)
-        watchlist_interval = timedelta(minutes=regime.recommended_scan_minutes)
-        watchlist_refreshed = False
-        if (
-            self._last_watchlist_scan_at is None
-            or (now - self._last_watchlist_scan_at) >= watchlist_interval
-        ):
-            self.refresh_watchlist(regime, check_edgar=check_edgar)
-            watchlist_refreshed = True
-
-        # 1. Always step & protect existing open positions (even during YELLOW/RED regimes)
-        exits_triggered: List[str] = []
-        open_positions = self.store.get_positions()
-        eff_tier_key = tier_override or self.settings.active_tier_key
-        acct_mode = str(getattr(self.gateway, "account_mode", "") or self.settings.effective_account_mode).upper()
-        trd_env_cycle = getattr(self.gateway, "trd_env_name", "SIMULATE")
-        if has_target_acc and trd_env_cycle == "REAL":
-            acct_pre = self.gateway.get_account_summary()
-            live_cycle_equity = float(acct_pre.get("equity_usd", 0.0))
-        else:
-            live_cycle_equity = tier.reference_equity_usd + self.store.realized_pnl_since("2000-01-01T00:00:00")
-        for sym, pos in list(open_positions.items()):
-            # Skip duplicate exit evaluation while an exit order for this symbol is already in-flight
-            if self.store.get_active_orders(side=OrderSide.SELL, symbol=sym):
-                continue
-
-            bars_15m = self.market_data.get_bars(sym, timeframe="15m", days=5)
-            if not bars_15m:
-                continue
-            atrs = compute_wilder_atr_series(
-                bars_15m, self.settings.strategy_cfg.entry.atr_period
-            )
-            latest_bar = bars_15m[-1]
-            bar_ts_iso = latest_bar.timestamp.isoformat()
-            is_new_bar = pos.metadata.get("last_bar_ts") != bar_ts_iso
-            pos.metadata["last_bar_ts"] = bar_ts_iso
-            pos.metadata["last_mark_price"] = latest_bar.close
-
-            prev_stop = pos.current_stop
-            prev_scaled_out = pos.scaled_out
-            prev_be_armed = pos.breakeven_armed
-            session_bar_num = sum(
-                1 for b in bars_15m if b.timestamp.date() == latest_bar.timestamp.date()
-            )
-            close_t = session_close_time(latest_bar.timestamp.date())
-            total_session_bars = ((close_t.hour * 60 + close_t.minute) - (9 * 60 + 30)) // 15
-            eod_threshold = max(1, total_session_bars - 1)
-            action = self.exit_engine.step_position(
-                pos,
-                latest_bar,
-                atrs[-1],
-                tier,
-                is_new_bar=is_new_bar,
-                is_eod_window=(session_bar_num >= eod_threshold),
-            )
-
-            # FINRA PDT Guard (<$25k MARGIN): never block protective stops, only skip discretionary T+0 flatten
-            pos_entry_utc = (
-                pos.entry_time.replace(tzinfo=timezone.utc)
-                if pos.entry_time.tzinfo is None
-                else pos.entry_time.astimezone(timezone.utc)
-            )
-            now_utc_norm = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
-            if (
-                action.should_exit
-                and action.reason == ExitReason.EOD_T0_FLATTEN
-                and acct_mode == "MARGIN"
-                and live_cycle_equity < 25_000.0
-                and pos_entry_utc.astimezone(ET_TZ).date() == now_utc_norm.astimezone(ET_TZ).date()
-                and self.risk_gate.count_rolling_5td_day_trades(now_utc_norm) >= 3
-            ):
-                logger.info("PDT guard skipped discretionary EOD_T0_FLATTEN on %s (3/3 day trades used)", sym)
-                self.commit_ratcheted_position(pos, prev_stop=prev_stop, prev_breakeven=prev_be_armed)
-                continue
-
-            if action.should_exit and action.shares_to_sell > 0:
-                is_scale_out = action.reason == ExitReason.SCALE_OUT_2R
-                post_scale_stop = pos.current_stop
-                cid = f"EXIT-{sym}-{latest_bar.timestamp.strftime('%Y%m%d%H%M')}-{action.reason.value if action.reason else 'X'}"
-                exit_plan_meta = {
-                    "symbol": sym,
-                    "entry_price": pos.entry_price,
-                    "risk_per_share": pos.risk_per_share,
-                    "setup": pos.setup,
-                    "entry_time": pos.entry_time.isoformat(),
-                    "exit_reason": action.reason.value if action.reason else "EXIT",
-                    "is_scale_out": is_scale_out,
-                    "post_scale_stop": post_scale_stop,
-                }
-
-                if self.store.record_order_intent(
-                    cid,
-                    sym,
-                    OrderSide.SELL,
-                    action.shares_to_sell,
-                    action.exit_price,
-                    action.note,
-                    plan_meta=exit_plan_meta,
-                    created_at=now,
-                ):
-                    if has_target_acc:
-                        if self.submit_broker_exit_order(
-                            cid=cid,
-                            pos=pos,
-                            shares_to_sell=action.shares_to_sell,
-                            limit_price=action.exit_price,
-                            note=action.note,
-                            is_partial_exit=is_scale_out,
-                            prev_stop=prev_stop,
-                            prev_scaled_out=prev_scaled_out,
-                            prev_breakeven=prev_be_armed,
-                            prev_earnings_date=pos.earnings_cushion_applied_date,
-                        ):
-                            exits_triggered.append(f"{sym} SUBMITTED ({action.note})")
-                    else:
-                        # PAPER-LOCAL mode (no Futu sub-account): preserve immediate virtual fill
-                        self._settle_paper_local_sell(
-                            cid,
-                            sym,
-                            pos,
-                            action.shares_to_sell,
-                            action.exit_price,
-                            action.reason.value if action.reason else "EXIT",
-                            tier_override or self.settings.active_tier_key,
-                            tier,
-                        )
-                        if pos.shares <= 1e-5:
-                            open_positions.pop(sym, None)
-                        exits_triggered.append(f"{sym} ({action.note})")
-            else:
-                self.commit_ratcheted_position(pos, prev_stop=prev_stop, prev_breakeven=prev_be_armed)
-
-        # Refresh open_positions snapshot in case push callback settled an exit immediately
-        open_positions = self.store.get_positions()
-
-        # 2. New Entry Evaluation — GREEN (100% scale) or YELLOW (Selective Alpha Leaders @ 65% scale)
-        entries_placed: List[str] = []
-        if session.is_open and regime.light in (RegimeLight.GREEN, RegimeLight.YELLOW):
-            trd_env_name = getattr(self.gateway, "trd_env_name", "SIMULATE")
-            active_buys = self.store.get_active_orders(side=OrderSide.BUY)
-            in_flight_reserved_cash = sum(
-                max(0.0, float(o.get("shares") or 0.0) - float(o.get("filled_shares") or 0.0))
-                * float(o.get("limit_price") or 0.0)
-                for o in active_buys
-            )
-
-            if has_target_acc and trd_env_name == "REAL":
-                acct = self.gateway.get_account_summary()
-                equity = float(acct.get("equity_usd", 0.0))
-                cash = max(0.0, float(acct.get("cash_usd", 0.0)))
-            else:
-                # Paper Simulation Mode: size strictly from virtual Tier capital + realized paper PnL
-                realized_all = self.store.realized_pnl_since("2000-01-01T00:00:00")
-                equity = tier.reference_equity_usd + realized_all
-                invested = sum(
-                    p.shares * p.entry_price
-                    + float(p.metadata.get("buy_fee_usd", 0.0)) * (p.shares / max(1e-6, p.initial_shares))
-                    for p in open_positions.values()
-                )
-                cash = max(0.0, equity - invested - in_flight_reserved_cash)
-
-            pos_scale = (
-                1.0
-                if regime.light == RegimeLight.GREEN
-                else self.settings.strategy_cfg.regime.yellow_position_scale
-            )
-            cooldown_cutoff = (
-                now - timedelta(hours=self.settings.strategy_cfg.entry.cooldown_hours_after_exit)
-            ).isoformat()
-            recent_exits = {
-                t["symbol"]
-                for t in self.store.query_closed_trades(start_iso=cooldown_cutoff, limit=100)
-            }
-            pending_buy_syms = {str(o["symbol"]) for o in active_buys}
-            qqq_1d = self.market_data.get_bars(
-                self.settings.strategy_cfg.regime.primary_benchmark, timeframe="1d", days=40
-            )
-
-            # Select active Top-N candidates with GICS Sector Cap (max 3 per sector)
-            watchlist = self.watchlist_scorer.select_active_top_n(
-                self.store.get_watchlist_scores()
-            )
-
-            for item in watchlist:
-                sym = item["symbol"]
-                if sym in open_positions or sym in pending_buy_syms or sym in recent_exits:
-                    continue
-                bars_15m = self.market_data.get_bars(sym, timeframe="15m", days=5)
-                bars_1d = self.market_data.get_bars(sym, timeframe="1d", days=40)
-                flow = (
-                    self.gateway.get_capital_flow(sym)
-                    if isinstance(self.gateway, MarketDataAdapter) and self.gateway.is_connected()
-                    else self.market_data.get_capital_flow(sym)
-                )
-                sig = self.signal_engine.evaluate_15m(
-                    symbol=sym,
-                    sector=item["sector"],
-                    bars_15m=bars_15m,
-                    regime_light=regime.light,
-                    watchlist_score=float(item["total_score"]),
-                    capital_flow=flow,
-                    stock_daily_bars=bars_1d,
-                    qqq_daily_bars=qqq_1d,
-                )
-                if sig is None:
-                    continue
-
-                raw_settled_cycle: Optional[float] = None
-                sizing_cash_cycle = max(0.0, cash)
-                if acct_mode == "CASH":
-                    if has_target_acc and trd_env_name == "REAL":
-                        raw_settled_cycle = float(acct.get("settled_cash_usd", acct["cash_usd"]))
-                    else:
-                        today_iso = (now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now).astimezone(ET_TZ).date().isoformat()
-                        raw_settled_cycle = self.store.get_settled_virtual_cash(eff_tier_key, tier.reference_equity_usd, today_iso)
-                    cur_in_flight_c = sum(
-                        max(0.0, float(o.get("shares") or 0.0) - float(o.get("filled_shares") or 0.0))
-                        * float(o.get("limit_price") or 0.0)
-                        for o in self.store.get_active_orders(side=OrderSide.BUY)
-                    )
-                    sizing_cash_cycle = min(sizing_cash_cycle, max(0.0, raw_settled_cycle - cur_in_flight_c))
-
-                plan, plan_status = self.exit_engine.build_position_plan(
-                    signal=sig,
-                    account_equity_usd=equity,
-                    available_cash_usd=sizing_cash_cycle,
-                    tier=tier,
-                    position_scale=pos_scale,
-                )
-                if plan is None or plan_status != "APPROVED":
-                    continue
-
-                gate = self.risk_gate.check_entry(
-                    plan,
-                    tier,
-                    equity,
-                    open_positions,
-                    now=now,
-                    raw_settled_cash_usd=raw_settled_cycle,
-                    account_mode=acct_mode,
-                )
-                if not gate.allowed:
-                    logger.info("Risk Gate blocked %s: %s", sym, gate.reason)
-                    continue
-
-                cid = f"BUY-{sym}-{sig.timestamp.strftime('%Y%m%d%H%M')}"
-                entry_plan_meta = {
-                    "symbol": sym,
-                    "sector": plan.sector,
-                    "planned_shares": plan.shares,
-                    "planned_entry_price": plan.entry_price,
-                    "limit_price": plan.limit_price,
-                    "initial_stop": plan.initial_stop,
-                    "risk_per_share": plan.risk_per_share,
-                    "setup": plan.setup.value,
-                    "expectancy_r": plan.expectancy_r,
-                    "last_bar_ts": sig.timestamp.isoformat(),
-                }
-                if not self.store.record_order_intent(
-                    cid,
-                    sym,
-                    OrderSide.BUY,
-                    plan.shares,
-                    plan.limit_price,
-                    sig.rationale,
-                    plan_meta=entry_plan_meta,
-                    created_at=now,
-                ):
-                    continue
-
-                est_buy_fee = self.fee_model.estimate_leg(
-                    plan.shares, plan.entry_price, OrderSide.BUY
-                ).total_friction_usd
-
-                if has_target_acc:
-                    # Real / Futu SIMULATE Sub-Account Mode:
-                    # Submit limit order as SUBMITTED; do NOT create OpenPosition or protective stop
-                    # until ZyTradeOrderHandler push or sync_open_orders confirms dealt_qty > 0!
-                    broker_oid = self.gateway.place_limit_order(
-                        sym, OrderSide.BUY, plan.shares, plan.limit_price, remark=cid
-                    )
-                    if not broker_oid:
-                        self.store.update_order_status(
-                            cid,
-                            status=OrderStatus.FAILED,
-                            reason=f"{sig.rationale} | Broker rejected BUY submission",
-                        )
-                        continue
-
-                    with self._order_lock:
-                        curr_ord = self.store.get_order(cid)
-                        if curr_ord and curr_ord["status"] == OrderStatus.PENDING.value:
-                            self.store.update_order_status(
-                                cid,
-                                status=OrderStatus.SUBMITTED,
-                                broker_order_id=broker_oid,
-                            )
-                        elif curr_ord and not curr_ord.get("broker_order_id"):
-                            self.store.update_order_status(
-                                cid,
-                                status=OrderStatus(curr_ord["status"]),
-                                broker_order_id=broker_oid,
-                            )
-
-                    pending_buy_syms.add(sym)
-                    cash -= plan.shares * plan.limit_price + est_buy_fee
-                    entries_placed.append(
-                        f"{sym} SUBMITTED x{plan.shares} @ limit ${plan.limit_price:.2f} (oid={broker_oid})"
-                    )
-                    open_positions = self.store.get_positions()
-                else:
-                    # PAPER-LOCAL Mode (no activated Futu sub-account): immediate virtual fill
-                    t_key_eff = tier_override or self.settings.active_tier_key
-                    self._settle_paper_local_buy(
-                        cid, sym, plan, sig, est_buy_fee, now, t_key_eff, tier
-                    )
-                    open_positions = self.store.get_positions()
-                    cash -= plan.notional_usd + est_buy_fee
-                    entries_placed.append(f"{sym} x{plan.shares} @ ${plan.entry_price:.2f}")
-
-        open_positions = self.store.get_positions()
-        in_flight_count = len(self.store.get_active_orders())
-
-        # If there are active in-flight orders waiting for fills/TTL, wake up in 1m instead of 3m
-        # so unfilled limit orders are cancelled promptly around their 60s-90s TTL!
-        sleep_min = (
-            1
-            if (session.is_open and in_flight_count > 0)
-            else (3 if session.is_open else max(1, min(15, session.minutes_until_open)))
-        )
-
-        # Update daemon heartbeat (with effective next_sleep_minutes)
-        self.write_heartbeat(
-            "ACTIVE",
-            next_sleep_minutes=sleep_min,
-            extra={
-                "market_open": session.is_open,
-                "market_phase": session.phase,
-                "session_message": session.message,
-                "regime": regime.light.value,
-                "open_positions": len(open_positions),
-                "in_flight_orders": in_flight_count,
-                "watchlist_refreshed": watchlist_refreshed,
-            },
-            now_utc=now,
-        )
-        return {
-            "market_open": session.is_open,
-            "market_phase": session.phase,
-            "session_message": session.message,
-            "regime": regime.light.value,
-            "reason": regime.reason,
-            "watchlist_refreshed": watchlist_refreshed,
-            "entries": entries_placed,
-            "exits": exits_triggered,
-            "order_events": order_events,
-            "next_sleep_minutes": sleep_min,
-        }
-
     def step_scheduled(
         self,
         tier_override: Optional[str] = None,
-        check_edgar: bool = False,
         force_when_closed: bool = False,
         now_override: Optional[datetime] = None,
     ) -> Dict[str, Any]:
-        """
-        Dispatches to the 4-Phase Daily Swing Pipeline when `strategy.mode == 'swing_1d'`,
-        or the legacy 15m intraday loop when `strategy.mode == 'intraday_15m'`.
-        """
+        """Dispatches directly to the 4-Phase Daily Swing Pipeline (`swing_1d`)."""
         self.refresh_config_if_needed()
-        if self.settings.strategy_cfg.mode == "swing_1d":
-            return self.swing_pipeline.run_due_phase(
-                now_utc=now_override,
-                tier_override=tier_override,
-                force_eod_when_closed=force_when_closed,
-                check_edgar=check_edgar,
-            )
-        return self.run_cycle(
+        return self.swing_pipeline.run_due_phase(
+            now_utc=now_override,
             tier_override=tier_override,
-            check_edgar=check_edgar,
-            force_when_closed=force_when_closed,
-            now_override=now_override,
+            force_eod_when_closed=force_when_closed,
         )
 
     def evaluate_scheduled_auto_exit(

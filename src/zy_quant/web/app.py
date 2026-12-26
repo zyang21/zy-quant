@@ -16,19 +16,15 @@ from pydantic import BaseModel
 
 from zy_quant.backtest.engine import BacktestEngine
 from zy_quant.config import AppSettings, compute_config_signature
-from zy_quant.fees import build_fee_model_for_provider
-from zy_quant.gateway.factory import create_broker_gateway
 from zy_quant.intel.market_hours import (
     ET_TZ,
     get_us_market_session,
     next_scheduled_daemon_wake,
 )
-from zy_quant.intel.watchlist_scorer import SwingWatchlistScorer
 from zy_quant.runtime.daemon import TradingDaemon
 from zy_quant.services.analytics import HistoryQueryService, PortfolioAnalyticsService
 from zy_quant.services.log_stream import OvernightLogTailer, RingBufferLogHandler
 from zy_quant.storage.state_store import StateStore
-from zy_quant.strategy.signals_swing import DailySwingSignalEngine
 
 
 def compute_daemon_telemetry(
@@ -168,86 +164,33 @@ class ControlCenterApplication:
     def refresh_config_if_needed(self) -> bool:
         """
         Thread-safe `(st_mtime_ns, st_size)` memoized config reload for Web passive observer.
-        Never registers broker order callbacks or calls `startup_reconcile()`.
+        Delegates reload logic to `self.daemon.refresh_config_if_needed()` (which never
+        registers broker callbacks or calls `startup_reconcile()` when `passive_observer=True`).
         """
         with self._cfg_lock:
-            cfg_dir = self.settings.root_dir / "config"
-            if not (cfg_dir / "settings.json").exists() or not (cfg_dir / "strategy.yaml").exists():
-                return False
-            new_sig = compute_config_signature(
-                self.settings.root_dir,
-                getattr(self.settings.watchlist_cfg, "universe_file", None),
-            )
-            if new_sig == self._cfg_signature:
+            prev_store = self.daemon.store
+            prev_gateway = self.daemon.gateway
+            reloaded = self.daemon.refresh_config_if_needed()
+            if not reloaded:
                 return False
 
-            fresh = AppSettings.load(self.settings.root_dir)
-            fresh_sig = compute_config_signature(
-                fresh.root_dir,
-                getattr(fresh.watchlist_cfg, "universe_file", None),
-            )
-            old_cfg = self.settings.runtime_cfg
-            new_cfg = fresh.runtime_cfg
-            old_env = self.settings.effective_trd_env
-            new_env = fresh.effective_trd_env
-            old_db_path = self.settings.resolve_db_path()
-            new_db_path = fresh.resolve_db_path()
+            self.settings = self.daemon.settings
+            self._cfg_signature = self.daemon._cfg_signature
+            self.portfolio_svc.settings = self.settings
 
-            self.settings = fresh
-            self.daemon.settings = fresh
-            self.daemon._cfg_signature = fresh_sig
-            self.daemon.fee_model = build_fee_model_for_provider(new_cfg.broker_provider)
-            self.daemon.exit_engine.fee_model = self.daemon.fee_model
-            self.daemon.watchlist_scorer.cfg = fresh.watchlist_cfg
-            self.daemon.exit_engine.cfg = fresh.strategy_cfg.exit_models
-            self.daemon.risk_gate.daemon_cfg = fresh.strategy_cfg.daemon
-            self.daemon.swing_pipeline.swing_engine = DailySwingSignalEngine(
-                entry_cfg=fresh.strategy_cfg.entry,
-                regime_cfg=fresh.strategy_cfg.regime,
-                swing_cfg=fresh.strategy_cfg.swing,
-            )
-            self.daemon.swing_pipeline.swing_scorer = SwingWatchlistScorer(
-                cfg=fresh.watchlist_cfg,
-                swing_cfg=fresh.strategy_cfg.swing,
-            )
-            self.portfolio_svc.settings = fresh
+            if self.daemon.store is not prev_store:
+                self.store = self.daemon.store
+                self.portfolio_svc.store = self.store
+                self.history_svc.store = self.store
+                self.logger.info("Switched active ledger database to %s", self.store.db_path.name)
 
-            if hasattr(self.daemon.market_data, "api_key"):
-                apca = fresh.runtime_cfg.alpaca
-                self.daemon.market_data.enabled = apca.enabled  # type: ignore[attr-defined]
-                self.daemon.market_data.api_key = (apca.api_key or "").strip()  # type: ignore[attr-defined]
-                self.daemon.market_data.secret_key = (apca.secret_key or "").strip()  # type: ignore[attr-defined]
-                self.daemon.market_data.feed = (apca.feed or "iex").strip().lower()  # type: ignore[attr-defined]
-
-            if new_db_path != old_db_path:
-                new_store = StateStore(new_db_path)
-                self.store = new_store
-                self.daemon.store = new_store
-                self.daemon.risk_gate.store = new_store
-                self.portfolio_svc.store = new_store
-                self.history_svc.store = new_store
-                self.logger.info("Switched active ledger database to %s", new_db_path.name)
-
-            broker_changed = (
-                new_cfg.broker_provider != old_cfg.broker_provider
-                or new_env != old_env
-                or new_cfg.account_mode != old_cfg.account_mode
-                or new_cfg.schwab.model_dump() != old_cfg.schwab.model_dump()
-                or new_cfg.alpaca.model_dump() != old_cfg.alpaca.model_dump()
-                or new_cfg.alpaca_trading.model_dump() != old_cfg.alpaca_trading.model_dump()
-            )
-            if broker_changed:
-                if hasattr(self.daemon.gateway, "close"):
-                    self.daemon.gateway.close()
-                self.daemon.gateway = create_broker_gateway(fresh)
+            if self.daemon.gateway is not prev_gateway:
                 self.invalidate_broker_status_cache()
                 self.logger.info(
                     "Hot-reloaded passive broker gateway (provider=%s, env=%s)",
-                    new_cfg.broker_provider,
-                    new_env,
+                    self.settings.runtime_cfg.broker_provider,
+                    self.settings.effective_trd_env,
                 )
-
-            self._cfg_signature = fresh_sig
             return True
 
     def get_sanitized_connection_status(
@@ -367,44 +310,28 @@ class ControlCenterApplication:
         except Exception:
             return {"branch": "unknown", "commit": ""}
 
-    def get_strategy_summary(self, mode_override: Optional[str] = None) -> Dict[str, Any]:
-        eff_mode = (mode_override or self.settings.strategy_cfg.mode or "swing_1d").strip().lower()
-        e = self.settings.strategy_cfg.entry
+    def get_strategy_summary(self) -> Dict[str, Any]:
         x = self.settings.strategy_cfg.exit_models
         t = self.settings.active_tier_profile
-        if eff_mode == "swing_1d":
-            return {
-                "profile": t.label,
-                "mode": "swing_1d",
-                "timeframe": "1d + 15:45 ET Causal Partial Bar",
-                "entry_setups": [
-                    "VCP 20d Pivot Breakout",
-                    "Daily EMA21 Pullback",
-                    "Donchian 20d RS Leader",
-                    "PEAD T+1..T+5 Continuation",
-                ],
-                "initial_stop_rule": (
-                    f"{x.initial_atr_1d_multiplier}x Wilder 1d ATR(14) "
-                    f"(Max {x.swing_max_hard_stop_pct*100:.1f}%, Server GTC STOP)"
-                ),
-                "profit_protection": (
-                    f"Breakeven @ +{x.breakeven_trigger_r}R -> Chandelier "
-                    f"{x.chandelier_atr_1d_multiplier}x 1d ATR + BMO/AMC Earnings Cushion"
-                ),
-                "time_barrier": (
-                    f"{x.time_stop_trading_days} trading days if < +0.25R "
-                    f"(Heat <= {t.max_portfolio_heat_pct*100:.1f}%, Corr <= {t.max_pair_corr:.2f})"
-                ),
-                "min_expectancy": f"+{x.min_expectancy_r}R net of {self.settings.runtime_cfg.broker_provider} fees",
-            }
         return {
             "profile": t.label,
-            "mode": "intraday_15m",
-            "timeframe": e.bar_timeframe,
-            "entry_setups": ["VWAP Institutional Pullback", f"{e.opening_range_breakout.orb_minutes}m Opening Range Breakout"],
-            "initial_stop_rule": f"{x.atr_stop_multiplier}x Wilder ATR({e.atr_period}) (Max {x.max_hard_stop_pct*100:.1f}%)",
-            "profit_protection": f"Breakeven @ +{x.breakeven_trigger_r}R -> Chandelier {x.chandelier_atr_multiplier}x ATR Trail",
-            "time_barrier": f"{x.time_stop_bars_15m} bars ({x.time_stop_bars_15m * 0.25:.1f}h) if < +{x.time_stop_min_progress_r}R",
+            "mode": "swing_1d",
+            "timeframe": "1d + 15:45 ET Causal Partial Bar",
+            "entry_setups": [
+                "Donchian 20d RS Leader (DONCHIAN_20D_RS — G8 2021-2026 Verified)",
+            ],
+            "initial_stop_rule": (
+                f"{x.initial_atr_1d_multiplier}x Wilder 1d ATR(14) "
+                f"(Max {x.swing_max_hard_stop_pct*100:.1f}%, Server GTC STOP)"
+            ),
+            "profit_protection": (
+                f"Breakeven @ +{x.breakeven_trigger_r}R -> Chandelier "
+                f"{x.chandelier_atr_1d_multiplier}x 1d ATR + BMO/AMC Earnings Cushion"
+            ),
+            "time_barrier": (
+                f"{x.time_stop_trading_days} trading days if < +0.25R "
+                f"(Heat <= {t.max_portfolio_heat_pct*100:.1f}%, Corr <= {t.max_pair_corr:.2f})"
+            ),
             "min_expectancy": f"+{x.min_expectancy_r}R net of {self.settings.runtime_cfg.broker_provider} fees",
         }
 
@@ -435,7 +362,6 @@ class BacktestRequest(BaseModel):
     start_date: Optional[str] = None
     end_date: Optional[str] = None
     symbols: Optional[List[str]] = None
-    mode: Optional[str] = None
     clock_mode: str = "auto"
 
 
@@ -525,7 +451,6 @@ def run_strategy_backtest(req: BacktestRequest) -> Dict[str, Any]:
         days=max(7, min(max_days, req.days)),
         start_date=req.start_date,
         end_date=req.end_date,
-        mode=req.mode,
         clock_mode=req.clock_mode,
     )
     ctx.logger.info(
@@ -537,8 +462,7 @@ def run_strategy_backtest(req: BacktestRequest) -> Dict[str, Any]:
         result.total_fees_usd,
     )
     out = asdict(result)
-    eff_bt_mode = "intraday_15m" if result.clock_mode == "intraday_15m" else "swing_1d"
-    out["strategy_summary"] = ctx.get_strategy_summary(mode_override=eff_bt_mode)
+    out["strategy_summary"] = ctx.get_strategy_summary()
     return out
 
 
@@ -560,7 +484,6 @@ def get_backend_logs(
 def trigger_manual_scan() -> Dict[str, Any]:
     ctx.refresh_config_if_needed()
     cycle = ctx.daemon.swing_pipeline.run_readonly_scan(
-        check_edgar=False,
         reconcile_orders=False,
     )
     ctx.logger.info(
