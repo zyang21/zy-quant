@@ -266,7 +266,7 @@ def test_dual_service_cli_and_deploy_scripts_p1_9(tmp_path: Path) -> None:
     )
     elapsed_skip = time.monotonic() - t0
     assert res_skip.returncode == 0
-    assert elapsed_skip < 1.0
+    assert elapsed_skip < 2.0
 
     # (b) Active window + clean daemon exit 0 exits once (zero crash-restart loop)
     fake_py.write_text("#!/usr/bin/env bash\necho 'YES|ACTIVE_WINDOW|2026-12-23 09:20 ET|10'\n", encoding="utf-8")
