@@ -320,25 +320,48 @@ class ControlCenterApplication:
         }
 
     def get_git_revision(self) -> Dict[str, str]:
-        """Reads active Git branch and short commit SHA directly from `.git` metadata."""
-        git_dir = self.settings.root_dir / ".git"
-        head_file = git_dir / "HEAD"
-        if not head_file.exists():
-            return {"branch": "unknown", "commit": ""}
+        """Reads active Git branch and short commit SHA from `.git` metadata (supports linked worktrees)."""
+        git_entry = self.settings.root_dir / ".git"
         try:
+            git_dir = git_entry
+            if git_entry.is_file():
+                raw_ptr = git_entry.read_text(encoding="utf-8").strip()
+                if raw_ptr.startswith("gitdir:"):
+                    ptr_path = Path(raw_ptr.split(":", 1)[1].strip())
+                    git_dir = (
+                        ptr_path
+                        if ptr_path.is_absolute()
+                        else (self.settings.root_dir / ptr_path).resolve()
+                    )
+            head_file = git_dir / "HEAD"
+            if not head_file.exists():
+                return {"branch": "unknown", "commit": ""}
+
+            common_dir = git_dir
+            commondir_file = git_dir / "commondir"
+            if commondir_file.is_file():
+                rel_common = Path(commondir_file.read_text(encoding="utf-8").strip())
+                common_dir = (
+                    rel_common
+                    if rel_common.is_absolute()
+                    else (git_dir / rel_common).resolve()
+                )
+
             head_val = head_file.read_text(encoding="utf-8").strip()
             if head_val.startswith("ref: "):
                 ref_rel = head_val[5:].strip()
                 branch = ref_rel.replace("refs/heads/", "")
-                ref_file = git_dir / ref_rel
-                if ref_file.exists():
-                    sha = ref_file.read_text(encoding="utf-8").strip()[:7]
-                    return {"branch": branch, "commit": sha}
-                packed = git_dir / "packed-refs"
-                if packed.exists():
-                    for line in packed.read_text(encoding="utf-8").splitlines():
-                        if not line.startswith("#") and line.endswith(f" {ref_rel}"):
-                            return {"branch": branch, "commit": line.split()[0][:7]}
+                for base_dir in (git_dir, common_dir):
+                    ref_file = base_dir / ref_rel
+                    if ref_file.is_file():
+                        sha = ref_file.read_text(encoding="utf-8").strip()[:7]
+                        return {"branch": branch, "commit": sha}
+                for base_dir in (git_dir, common_dir):
+                    packed = base_dir / "packed-refs"
+                    if packed.is_file():
+                        for line in packed.read_text(encoding="utf-8").splitlines():
+                            if not line.startswith("#") and line.endswith(f" {ref_rel}"):
+                                return {"branch": branch, "commit": line.split()[0][:7]}
                 return {"branch": branch, "commit": ""}
             return {"branch": "detached", "commit": head_val[:7]}
         except Exception:

@@ -1315,3 +1315,23 @@ def test_fallback_alert_banner_surfaces_schwab_alerts_with_alpaca_active(tmp_pat
     app_js = (REPO_ROOT / "src" / "zy_quant" / "web" / "static" / "js" / "app.js").read_text(encoding="utf-8")
     assert "if (conn.fallback_alert)" in app_js
     assert "conn.is_fallback_or_fake && conn.fallback_alert" not in app_js
+
+
+def test_git_revision_resolves_linked_worktree_branch_and_commit(tmp_path: Path) -> None:
+    common_git = tmp_path / "main_repo" / ".git"
+    wt_meta = common_git / "worktrees" / "wt_p1_9"
+    (common_git / "refs" / "heads" / "feat").mkdir(parents=True)
+    wt_meta.mkdir(parents=True)
+    (common_git / "refs" / "heads" / "feat" / "demo").write_text(
+        "abcdef1234567890abcdef1234567890abcdef12\n", encoding="utf-8"
+    )
+    (wt_meta / "HEAD").write_text("ref: refs/heads/feat/demo\n", encoding="utf-8")
+    (wt_meta / "commondir").write_text("../..\n", encoding="utf-8")
+
+    wt_root = tmp_path / "wt_root"
+    settings = _make_isolated_settings(wt_root)
+    (wt_root / ".git").write_text(f"gitdir: {wt_meta}\n", encoding="utf-8")
+
+    web_ctx = ControlCenterApplication(settings)
+    rev = web_ctx.get_git_revision()
+    assert rev == {"branch": "feat/demo", "commit": "abcdef1"}
