@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from datetime import date, datetime, time, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -409,6 +410,13 @@ class DailySwingPipeline:
                 self._needs_client_stop_watch(p, has_acc, trd_env_now, self._server_paper_gtc_supported())
                 for p in d.store.get_positions().values()
             )
+            next_sleep = _compute_phase_aware_sleep_minutes(now_et, phase, in_flight, needs_watch)
+            self._emit_active_heartbeat(
+                now=now,
+                phase=phase,
+                trading_date_iso=trading_date_iso,
+                next_sleep_minutes=next_sleep,
+            )
             return {
                 "trading_date": trading_date_iso,
                 "phase": phase.value,
@@ -417,7 +425,7 @@ class DailySwingPipeline:
                 "entries": [],
                 "exits": frac_exits,
                 "in_flight_orders": in_flight,
-                "next_sleep_minutes": _compute_phase_aware_sleep_minutes(now_et, phase, in_flight, needs_watch),
+                "next_sleep_minutes": next_sleep,
             }
 
         summary: Dict[str, Any] = {
@@ -491,8 +499,8 @@ class DailySwingPipeline:
             )
             summary.update(eod_out)
             # Only latch EOD_DECISION_WINDOW as COMPLETED once all required exits are filled/settled
-            # (never strand an unfilled/rejected pre-earnings or stop exit across 15:35-15:59 ET!)
-            if summary.get("eod_all_exits_settled", True):
+            # AND Kill-Switch is not holding entries/sweep pending!
+            if summary.get("eod_all_exits_settled", True) and not summary.get("halted", False):
                 d.store.record_pipeline_phase(trading_date_iso, phase.value, "COMPLETED", summary)
             else:
                 summary["next_sleep_minutes"] = 1
@@ -596,23 +604,53 @@ class DailySwingPipeline:
             has_frac = any(p.shares < 1.0 for p in d.store.get_positions().values())
             summary["next_sleep_minutes"] = _compute_phase_aware_sleep_minutes(now_et, phase, in_flight, has_frac)
 
+        self._emit_active_heartbeat(
+            now=now,
+            phase=phase,
+            trading_date_iso=trading_date_iso,
+            next_sleep_minutes=summary.get("next_sleep_minutes"),
+        )
+        return summary
+
+    def _emit_active_heartbeat(
+        self,
+        now: datetime,
+        phase: PipelinePhase,
+        trading_date_iso: str,
+        next_sleep_minutes: Optional[int] = None,
+    ) -> None:
+        d = self.daemon
         open_pos_now = d.store.get_positions()
         in_flight_now = len(d.store.get_active_orders())
+        extra = {
+            "strategy_mode": "swing_1d",
+            "pipeline_phase": phase.value,
+            "trading_date": trading_date_iso,
+            "open_positions": len(open_pos_now),
+            "in_flight_orders": in_flight_now,
+        }
+        if hasattr(d, "write_heartbeat"):
+            d.write_heartbeat(
+                "ACTIVE",
+                next_sleep_minutes=next_sleep_minutes,
+                extra=extra,
+                now_utc=now,
+            )
+            return
         d.store.set_flag(
             "daemon_heartbeat",
             {
+                "state": "ACTIVE",
                 "alive": True,
+                "pid": os.getpid(),
+                "next_sleep_minutes": next_sleep_minutes,
+                "broker_provider": d.settings.runtime_cfg.broker_provider,
                 "broker_connected": d.gateway.is_connected(),
                 "trd_env": getattr(d.gateway, "trd_env_name", "SIMULATE"),
-                "strategy_mode": "swing_1d",
-                "pipeline_phase": phase.value,
-                "trading_date": trading_date_iso,
-                "open_positions": len(open_pos_now),
-                "in_flight_orders": in_flight_now,
+                **extra,
                 "timestamp": now.isoformat(),
             },
         )
-        return summary
 
     def _execute_eod_decision_dag(
         self,
@@ -845,11 +883,36 @@ class DailySwingPipeline:
             partial_bars_map=uni_partials,
         )
         d.store.save_watchlist_scores(scored_candidates, prune_stale=True)
-        top_candidates = self.swing_scorer.select_active_top_n(d.store.get_watchlist_scores())
+        in_memory_rows = [
+            {
+                "symbol": c.symbol.upper(),
+                "sector": c.sector,
+                "price": float(c.price),
+                "total_score": float(c.total_score),
+                "passed_hard_filters": bool(c.passed_hard_filters),
+                "filter_reason": c.filter_reason,
+                "etf_score": float(c.etf_component_score),
+                "inst_score": float(c.institutional_component_score),
+                "stability_rs_score": float(c.stability_rs_component_score),
+                "big_flow_score": float(c.big_flow_component_score),
+                "insider_score": float(c.insider_component_score),
+                "rs_vs_qqq": float(c.relative_strength_vs_qqq),
+                "big_order_net_usd": float(c.big_order_net_usd),
+            }
+            for c in sorted(
+                scored_candidates,
+                key=lambda x: (int(bool(x.passed_hard_filters)), float(x.total_score)),
+                reverse=True,
+            )
+        ]
+        top_candidates = self.swing_scorer.select_active_top_n(in_memory_rows)
 
         entries_placed: List[str] = []
         entries_done_key = f"eod_entries_done_{session_date.isoformat()}"
-        should_eval_entries = force_rerun or not bool(d.store.get_flag(entries_done_key))
+        is_halted = bool(d.store.get_halt_state().get("halted"))
+        should_eval_entries = (not is_halted) and (
+            force_rerun or not bool(d.store.get_flag(entries_done_key))
+        )
         open_positions = d.store.get_positions()
         trd_env_name = getattr(d.gateway, "trd_env_name", "SIMULATE")
         acct_mode = str(getattr(d.gateway, "account_mode", "") or d.settings.effective_account_mode).upper()
@@ -1077,6 +1140,8 @@ class DailySwingPipeline:
 
         if (
             should_eval_entries
+            and not is_halted
+            and not bool(d.store.get_halt_state().get("halted"))
             and sweep_cfg.enabled
             and not sweep_sold_today
             and not has_unsettled_exits
@@ -1099,7 +1164,8 @@ class DailySwingPipeline:
                 entries_placed.append(sweep_entry_msg)
                 open_positions = d.store.get_positions()
 
-        if should_eval_entries:
+        is_halted_after = is_halted or bool(d.store.get_halt_state().get("halted"))
+        if should_eval_entries and not is_halted_after:
             d.store.set_flag(entries_done_key, {"done": True, "at": now_utc.isoformat()})
 
         trd_env_now = getattr(d.gateway, "trd_env_name", "SIMULATE")
@@ -1115,6 +1181,7 @@ class DailySwingPipeline:
             "reason": regime.reason,
             "breadth_above_sma50_pct": regime.breadth_above_sma50_pct,
             "watchlist_refreshed": True,
+            "halted": is_halted_after,
             "entries": entries_placed,
             "exits": exits_triggered,
             "eod_all_exits_settled": eod_all_exits_settled,
@@ -1293,6 +1360,9 @@ class DailySwingPipeline:
         has_acc: bool,
     ) -> Optional[str]:
         d = self.daemon
+        if bool(d.store.get_halt_state().get("halted")):
+            logger.warning("Treasury sweep (%s) blocked: emergency Kill-Switch is active.", sweep_sym)
+            return None
         sweep_cfg = d.settings.strategy_cfg.cash_sweep
         if not sweep_cfg.enabled or ask_price <= 0 or cash_usd < sweep_cfg.min_sweep_cash_usd:
             return None
@@ -1432,11 +1502,14 @@ class DailySwingPipeline:
     def run_readonly_scan(
         self,
         now_utc: Optional[datetime] = None,
+        reconcile_orders: bool = False,
     ) -> Dict[str, Any]:
         """
-        Read-only off-hours market regime + watchlist refresh (`POST /api/scan` & `daemon --once`
+        Read-only market regime + watchlist refresh (`POST /api/scan` & `daemon --once`
         when `MARKET_CLOSED`): never increments `days_held`, never places BUY/SELL orders,
-        and never poisons today's `EOD_DECISION_WINDOW` checkpoint in `daily_pipeline_runs`!
+        and never poisons today's `EOD_DECISION_WINDOW` checkpoint in `daily_pipeline_runs`.
+        During RTH, constructs strictly causal `partial_1d_bar`s from `[09:30 ET .. now]`
+        intraday bars without looking ahead into `session_date`'s `1d` bar.
         """
         d = self.daemon
         now = now_utc or datetime.now(timezone.utc)
@@ -1445,54 +1518,112 @@ class DailySwingPipeline:
         now_et = now.astimezone(ET_TZ)
         session_date = now_et.date()
 
-        if not d.gateway.is_connected() and hasattr(d.gateway, "connect"):
-            d.gateway.connect()
-        order_events = d.reconcile_open_orders(now=now) if d.gateway.has_target_account() else []
+        order_events: List[Any] = []
+        if reconcile_orders:
+            if not d.gateway.is_connected() and hasattr(d.gateway, "connect"):
+                d.gateway.connect()
+            order_events = d.reconcile_open_orders(now=now) if d.gateway.has_target_account() else []
 
         scan_pool = d._select_quota_safe_universe()
         pool_syms = [u.symbol for u in scan_pool]
+        all_with_bench = list(dict.fromkeys(["QQQ", "SPY", *pool_syms]))
         daily_bars_map = self._fetch_260d_universe(pool_syms)
         earn_events = d.earnings_feed.get_upcoming_events(
             symbols=pool_syms, ref_day=session_date, allow_network=(d.bar_cache is not None)
         )
 
-        # Include completed `session_date` 1d bars post-close ONLY when today's 1d bars are already settled
-        q_bars_ro = daily_bars_map.get("QQQ", [])
-        has_today_1d = bool(q_bars_ro and daily_bar_session_date(q_bars_ro[-1].timestamp) == session_date)
-        include_completed = (
-            has_today_1d
-            and is_trading_day(session_date)
-            and (now_et.hour * 60 + now_et.minute)
-            >= (session_close_time(session_date).hour * 60 + session_close_time(session_date).minute)
-        )
+        now_m = now_et.hour * 60 + now_et.minute
+        close_t = session_close_time(session_date)
+        close_m = close_t.hour * 60 + close_t.minute
+        is_rth = is_trading_day(session_date) and (9 * 60 + 30) <= now_m < close_m
+
+        qqq_partial: Optional[Bar] = None
+        spy_partial: Optional[Bar] = None
+        uni_partials: Optional[Dict[str, Optional[Bar]]] = None
+        include_completed = False
+
+        if is_rth:
+            alpaca_ready = hasattr(d.market_data, "has_credentials") and bool(
+                getattr(d.market_data, "has_credentials")()
+            )
+            bar_cache = getattr(d.market_data, "bar_cache", None)
+            wide_cached = bar_cache is not None and bar_cache.stats().get("distinct_symbols", 0) >= 20
+            batch_15m_map: Dict[str, List[Bar]] = {}
+            if hasattr(d.market_data, "get_bars_batch") and (alpaca_ready or wide_cached):
+                batch_15m_map = d.market_data.get_bars_batch(  # type: ignore[attr-defined]
+                    all_with_bench, timeframe="15m", days=2
+                )
+
+            def _make_ro_partial(sym_key: str) -> Optional[Bar]:
+                b15 = (
+                    batch_15m_map[sym_key]
+                    if sym_key in batch_15m_map
+                    else d.market_data.get_bars(sym_key, timeframe="15m", days=2)
+                )
+                v_mult = (
+                    d.market_data.get_effective_15m_volume_scale(sym_key)  # type: ignore[attr-defined]
+                    if hasattr(d.market_data, "get_effective_15m_volume_scale")
+                    else 1.0
+                )
+                return build_causal_partial_1d_bar(
+                    sym_key, b15, decision_ts_utc=now, volume_scale_mult=v_mult
+                )
+
+            qqq_partial = _make_ro_partial("QQQ")
+            spy_partial = _make_ro_partial("SPY")
+            uni_partials = {s: _make_ro_partial(s) for s in pool_syms}
+        else:
+            # Include completed `session_date` 1d bars post-close ONLY when today's 1d bars are already settled
+            q_bars_ro = daily_bars_map.get("QQQ", [])
+            has_today_1d = bool(
+                q_bars_ro and daily_bar_session_date(q_bars_ro[-1].timestamp) == session_date
+            )
+            include_completed = has_today_1d and is_trading_day(session_date) and now_m >= close_m
+
         regime = self.swing_engine.regime_detector.evaluate_daily(
             qqq_daily=daily_bars_map.get("QQQ", []),
             spy_daily=daily_bars_map.get("SPY", []),
             universe_daily=daily_bars_map,
             as_of_date=session_date,
+            qqq_partial_bar=qqq_partial,
+            spy_partial_bar=spy_partial,
+            universe_partial_bars=uni_partials,
             include_completed_as_of=include_completed,
         )
-        d.store.set_flag(
-            "latest_regime",
-            {
-                "light": regime.light.value,
-                "mode": "swing_1d",
-                "qqq_price": round(regime.qqq_price, 2),
-                "qqq_vwap": round(regime.qqq_vwap, 2),
-                "qqq_sma20": round(regime.qqq_sma20, 2),
-                "qqq_sma50": regime.qqq_sma50,
-                "qqq_sma200": regime.qqq_sma200,
-                "spy_price": round(regime.spy_price, 2),
-                "spy_sma50": regime.spy_sma50,
-                "spy_sma200": regime.spy_sma200,
-                "breadth_above_sma50_pct": regime.breadth_above_sma50_pct,
-                "qqq_intraday_return_pct": round(regime.qqq_intraday_return * 100.0, 2),
-                "vix_level": round(regime.vix_level, 2),
-                "recommended_scan_minutes": regime.recommended_scan_minutes,
-                "reason": regime.reason,
-                "evaluated_at": regime.evaluated_at.isoformat(),
-            },
+        cur_phase = resolve_swing_phase(now)
+        hb_now = d.store.get_flag("daemon_heartbeat") or {}
+        daemon_active_now = str(hb_now.get("state") or "").upper() == "ACTIVE" or (
+            hb_now.get("state") is None and bool(hb_now.get("alive"))
         )
+        eod_completed_today = d.store.has_completed_pipeline_phase(
+            session_date.isoformat(), PipelinePhase.EOD_DECISION_WINDOW.value
+        )
+        skip_watchlist_write = cur_phase == PipelinePhase.EOD_DECISION_WINDOW and (
+            daemon_active_now or not eod_completed_today
+        )
+
+        if not skip_watchlist_write:
+            d.store.set_flag(
+                "latest_regime",
+                {
+                    "light": regime.light.value,
+                    "mode": "swing_1d",
+                    "qqq_price": round(regime.qqq_price, 2),
+                    "qqq_vwap": round(regime.qqq_vwap, 2),
+                    "qqq_sma20": round(regime.qqq_sma20, 2),
+                    "qqq_sma50": regime.qqq_sma50,
+                    "qqq_sma200": regime.qqq_sma200,
+                    "spy_price": round(regime.spy_price, 2),
+                    "spy_sma50": regime.spy_sma50,
+                    "spy_sma200": regime.spy_sma200,
+                    "breadth_above_sma50_pct": regime.breadth_above_sma50_pct,
+                    "qqq_intraday_return_pct": round(regime.qqq_intraday_return * 100.0, 2),
+                    "vix_level": round(regime.vix_level, 2),
+                    "recommended_scan_minutes": regime.recommended_scan_minutes,
+                    "reason": regime.reason,
+                    "evaluated_at": regime.evaluated_at.isoformat(),
+                },
+            )
         scored = self.swing_scorer.rank_swing_universe(
             quotes={},
             daily_bars_map=daily_bars_map,
@@ -1500,24 +1631,30 @@ class DailySwingPipeline:
             regime_light=regime.light,
             as_of_date=session_date,
             earnings_events=earn_events,
+            qqq_partial_bar=qqq_partial,
+            partial_bars_map=uni_partials,
             include_completed_as_of=include_completed,
         )
-        if scored:
+        watchlist_persisted = False
+        if scored and not skip_watchlist_write:
             d.store.save_watchlist_scores(scored, prune_stale=True)
+            watchlist_persisted = True
 
         return {
             "trading_date": session_date.isoformat(),
-            "phase": PipelinePhase.MARKET_CLOSED.value,
+            "phase": cur_phase.value,
             "readonly_scan": True,
             "regime": regime.light.value,
             "reason": regime.reason,
             "breadth_above_sma50_pct": regime.breadth_above_sma50_pct,
-            "watchlist_refreshed": True,
+            "watchlist_refreshed": watchlist_persisted,
+            "watchlist_write_skipped": skip_watchlist_write,
+            "scored_count": len(scored),
             "order_events": order_events,
             "entries": [],
             "exits": [],
             "next_sleep_minutes": _compute_phase_aware_sleep_minutes(
-                now_et, PipelinePhase.MARKET_CLOSED, len(d.store.get_active_orders()), False
+                now_et, cur_phase, len(d.store.get_active_orders()), False
             ),
         }
 

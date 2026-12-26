@@ -4,12 +4,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-LABEL="com.zyquant.daemon"
+WEB_LABEL="com.zyquant.web"
+DAEMON_LABEL="com.zyquant.daemon"
 UID_NUM="$(id -u)"
 DOMAIN="gui/${UID_NUM}"
-PLIST_SRC="${SCRIPT_DIR}/com.zyquant.daemon.plist"
-PLIST_DST="${HOME}/Library/LaunchAgents/${LABEL}.plist"
-MANUAL_FLAG="${ROOT_DIR}/data/.manual_start"
+WEB_PLIST_SRC="${SCRIPT_DIR}/com.zyquant.web.plist"
+WEB_PLIST_DST="${HOME}/Library/LaunchAgents/${WEB_LABEL}.plist"
+DAEMON_PLIST_SRC="${SCRIPT_DIR}/com.zyquant.daemon.plist"
+DAEMON_PLIST_DST="${HOME}/Library/LaunchAgents/${DAEMON_LABEL}.plist"
 
 SUPERKILL=0
 case "${1:-}" in
@@ -24,11 +26,10 @@ case "${1:-}" in
         ;;
 esac
 
-rm -f "${MANUAL_FLAG}"
-
 wait_until_unloaded() {
+    local label="$1"
     for _ in {1..25}; do
-        if ! launchctl print "${DOMAIN}/${LABEL}" >/dev/null 2>&1; then
+        if ! launchctl print "${DOMAIN}/${label}" >/dev/null 2>&1; then
             return 0
         fi
         sleep 0.2
@@ -36,17 +37,19 @@ wait_until_unloaded() {
 }
 
 bootstrap_plist() {
-    launchctl enable "${DOMAIN}/${LABEL}" 2>/dev/null || true
+    local label="$1"
+    local plist_dst="$2"
+    launchctl enable "${DOMAIN}/${label}" 2>/dev/null || true
     for _ in 1 2 3 4 5; do
-        if launchctl bootstrap "${DOMAIN}" "${PLIST_DST}" 2>/dev/null; then
+        if launchctl bootstrap "${DOMAIN}" "${plist_dst}" 2>/dev/null; then
             return 0
         fi
-        if launchctl print "${DOMAIN}/${LABEL}" >/dev/null 2>&1; then
+        if launchctl print "${DOMAIN}/${label}" >/dev/null 2>&1; then
             return 0
         fi
         sleep 0.4
     done
-    launchctl bootstrap "${DOMAIN}" "${PLIST_DST}"
+    launchctl bootstrap "${DOMAIN}" "${plist_dst}"
 }
 
 run_sudo_cmd() {
@@ -60,28 +63,37 @@ run_sudo_cmd() {
 }
 
 if [[ "${SUPERKILL}" -eq 1 ]]; then
-    echo "==> [1/4] SUPERKILL: Disarming and removing launchd agent (${LABEL})..."
-    launchctl bootout "${DOMAIN}/${LABEL}" 2>/dev/null || true
-    launchctl bootout "${DOMAIN}" "${PLIST_DST}" 2>/dev/null || true
-    wait_until_unloaded
-    launchctl disable "${DOMAIN}/${LABEL}" 2>/dev/null || true
-    rm -f "${PLIST_DST}"
-    echo "    Removed ${PLIST_DST} and disabled ${DOMAIN}/${LABEL}."
+    echo "==> [1/4] SUPERKILL: Disarming and removing both launchd agents (${WEB_LABEL} + ${DAEMON_LABEL})..."
+    for entry in "${WEB_LABEL}:${WEB_PLIST_DST}" "${DAEMON_LABEL}:${DAEMON_PLIST_DST}"; do
+        lbl="${entry%%:*}"
+        dst="${entry#*:}"
+        launchctl bootout "${DOMAIN}/${lbl}" 2>/dev/null || true
+        launchctl bootout "${DOMAIN}" "${dst}" 2>/dev/null || true
+        wait_until_unloaded "${lbl}"
+        launchctl disable "${DOMAIN}/${lbl}" 2>/dev/null || true
+        rm -f "${dst}"
+        echo "    Removed ${dst} and disabled ${DOMAIN}/${lbl}."
+    done
 else
-    echo "==> [1/3] Stopping running instance while keeping launchd schedule armed (${LABEL})..."
+    echo "==> [1/3] Booting out resident Web UI (${WEB_LABEL}) and stopping active Daemon (${DAEMON_LABEL}, schedule kept armed)..."
     mkdir -p "${HOME}/Library/LaunchAgents"
-    if [[ ! -f "${PLIST_DST}" ]] || ! cmp -s "${PLIST_SRC}" "${PLIST_DST}"; then
-        echo "    Reloading updated launchd plist (RunAtLoad=false)..."
-        launchctl bootout "${DOMAIN}/${LABEL}" 2>/dev/null || true
-        launchctl bootout "${DOMAIN}" "${PLIST_DST}" 2>/dev/null || true
-        wait_until_unloaded
-        cp "${PLIST_SRC}" "${PLIST_DST}"
-        bootstrap_plist
+    # Boot out com.zyquant.web FIRST so KeepAlive=true does not respawn it during cleanup.
+    launchctl bootout "${DOMAIN}/${WEB_LABEL}" 2>/dev/null || true
+    launchctl bootout "${DOMAIN}" "${WEB_PLIST_DST}" 2>/dev/null || true
+    wait_until_unloaded "${WEB_LABEL}"
+
+    if [[ ! -f "${DAEMON_PLIST_DST}" ]] || ! cmp -s "${DAEMON_PLIST_SRC}" "${DAEMON_PLIST_DST}"; then
+        echo "    Reloading updated daemon launchd plist (RunAtLoad=false)..."
+        launchctl bootout "${DOMAIN}/${DAEMON_LABEL}" 2>/dev/null || true
+        launchctl bootout "${DOMAIN}" "${DAEMON_PLIST_DST}" 2>/dev/null || true
+        wait_until_unloaded "${DAEMON_LABEL}"
+        cp "${DAEMON_PLIST_SRC}" "${DAEMON_PLIST_DST}"
+        bootstrap_plist "${DAEMON_LABEL}" "${DAEMON_PLIST_DST}"
     else
-        if launchctl print "${DOMAIN}/${LABEL}" >/dev/null 2>&1; then
-            launchctl kill SIGTERM "${DOMAIN}/${LABEL}" 2>/dev/null || true
+        if launchctl print "${DOMAIN}/${DAEMON_LABEL}" >/dev/null 2>&1; then
+            launchctl kill SIGTERM "${DOMAIN}/${DAEMON_LABEL}" 2>/dev/null || true
         else
-            bootstrap_plist
+            bootstrap_plist "${DAEMON_LABEL}" "${DAEMON_PLIST_DST}"
         fi
     fi
 fi
@@ -89,8 +101,8 @@ fi
 STEP_TOTAL=$([[ "${SUPERKILL}" -eq 1 ]] && echo "4" || echo "3")
 echo "==> [2/${STEP_TOTAL}] Cleaning up residual zy-quant and caffeinate processes..."
 pkill -TERM -f "deploy/run_daemon.sh" 2>/dev/null || true
-pkill -TERM -f "caffeinate.*zy-quant" 2>/dev/null || true
 pkill -TERM -f "zy-quant (dashboard|daemon)" 2>/dev/null || true
+pkill -TERM -f "caffeinate.*zy-quant" 2>/dev/null || true
 
 for _ in {1..10}; do
     if ! pgrep -f "zy-quant (dashboard|daemon)" >/dev/null 2>&1 && \
@@ -125,17 +137,18 @@ if [[ "${SUPERKILL}" -eq 1 ]]; then
 fi
 
 SLEEP_DISABLED_NOW="$(pmset -g | awk '/SleepDisabled/{print $2}')"
-SCHEDULE_STATE="UNINSTALLED (disarmed)"
-if launchctl print "${DOMAIN}/${LABEL}" >/dev/null 2>&1; then
-    SCHEDULE_STATE="ARMED (Mon-Fri 09:20 ET pre-market, skips NYSE holidays)"
-elif [[ -f "${PLIST_DST}" ]]; then
-    SCHEDULE_STATE="NOT_LOADED"
+DAEMON_SCHEDULE_STATE="UNINSTALLED (disarmed)"
+if launchctl print "${DOMAIN}/${DAEMON_LABEL}" >/dev/null 2>&1; then
+    DAEMON_SCHEDULE_STATE="ARMED (Mon-Fri 09:20 ET & 15:25 ET, skips NYSE holidays)"
+elif [[ -f "${DAEMON_PLIST_DST}" ]]; then
+    DAEMON_SCHEDULE_STATE="NOT_LOADED"
 fi
 
 echo ""
 echo "================ Service Status ================"
-echo "  Daemon State      : $([[ "${SUPERKILL}" -eq 1 ]] && echo "SUPERKILLED (completely removed)" || echo "STOPPED")"
-echo "  Launchd Schedule  : ${SCHEDULE_STATE}"
+echo "  Web UI State      : $([[ "${SUPERKILL}" -eq 1 ]] && echo "SUPERKILLED (removed)" || echo "STOPPED (booted out)")"
+echo "  Daemon State      : $([[ "${SUPERKILL}" -eq 1 ]] && echo "SUPERKILLED (removed)" || echo "STOPPED")"
+echo "  Daemon Schedule   : ${DAEMON_SCHEDULE_STATE}"
 echo "  zy-quant Procs    : $(pgrep -fc 'zy-quant (dashboard|daemon)' || true)"
 echo "  caffeinate Procs  : $(pgrep -fc 'caffeinate.*zy-quant' || true)"
 echo "  SleepDisabled     : ${SLEEP_DISABLED_NOW:-0}"

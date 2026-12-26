@@ -238,6 +238,17 @@ export class OverviewView {
     const qqqVsFast = reg.qqq_price && qqqRefFast ? (((reg.qqq_price - qqqRefFast) / qqqRefFast) * 100) : 0;
     const qqqVsSlow = reg.qqq_price && qqqRefSlow ? (((reg.qqq_price - qqqRefSlow) / qqqRefSlow) * 100) : 0;
 
+    const runsToday = Array.isArray(data.daily_pipeline_runs) ? data.daily_pipeline_runs : [];
+    const completedPhases = runsToday
+      .filter((r) => String(r.status || '').toUpperCase() === 'COMPLETED')
+      .map((r) => r.phase);
+    const daemonStatus = data.daemon_status || (data.daemon_running ? 'ACTIVE' : 'SCHEDULED_STANDBY');
+    const nextWake = data.next_scheduled_wake || {};
+    const nextWakeLabel = nextWake.next_wake_et_str || '—';
+    const dagProgressText = completedPhases.length > 0
+      ? `${completedPhases.length}/4 done (${completedPhases.join(', ')})`
+      : '0/4 phases done today';
+
     document.getElementById('ovMacroBenchmarks').innerHTML = `
       <div class="rule-item">
         <div class="rk">QQQ vs 50-Day Trend ${infoTip('50-Day SMA anchors intermediate institutional Stage-2 swing trends.')}</div>
@@ -258,6 +269,10 @@ export class OverviewView {
       <div class="rule-item">
         <div class="rk">Pipeline & Risk Guards</div>
         <div class="rv">${esc(p.pipeline_phase || 'IDLE')} · Corr ≤ ${p.max_pair_corr_limit ?? 0.75} · ${(p.stoploss_guard && p.stoploss_guard.active) ? `Cooldown → ${esc(p.stoploss_guard.cooldown_until_date)}` : 'StoplossGuard OK'}</div>
+      </div>
+      <div class="rule-item">
+        <div class="rk">Daemon Runtime & DAG</div>
+        <div class="rv" id="ovDaemonTelemetry">${esc(daemonStatus)} · ${esc(dagProgressText)} · Next Wake: ${esc(nextWakeLabel)}</div>
       </div>
     `;
 

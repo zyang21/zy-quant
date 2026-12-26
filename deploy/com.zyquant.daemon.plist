@@ -22,8 +22,9 @@
       Window 2 (EOD Decision & Post-Close Settlement, ~15:25 ET Mon-Fri):
         - 03:25 Tue-Sat covers US Daylight Saving Time (15:25 EDT)
         - 04:25 Tue-Sat covers US Standard Time (15:25 EST)
-      run_daemon.sh validates ET_TZ session windows, stays awake continuously 09:20-13:10 ET
-      on 13:00 ET NYSE early-close half-days or when <1 sh fractional lots are open, and skips holidays.
+      run_daemon.sh validates ET_TZ session windows and launches headless `zy-quant daemon --scheduled`
+      under `caffeinate -is`, staying awake continuously 09:20-13:10 ET on 13:00 ET NYSE early-close
+      half-days or when <1 sh fractional lots are open, and skipping holidays.
     -->
     <key>StartCalendarInterval</key>
     <array>

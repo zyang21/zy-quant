@@ -4,8 +4,8 @@ from bisect import bisect_left
 import json
 import logging
 import os
+import threading
 import time
-import uuid
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
@@ -25,6 +25,23 @@ _SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 _SEC_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
 _SEC_EFTS_URL = "https://efts.sec.gov/LATEST/search-index"
 _NASDAQ_SURPRISE_URL = "https://api.nasdaq.com/api/company/{symbol}/earnings-surprise"
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically writes JSON to `path` via PID+TID-unique `.tmp` sibling + `os.replace()`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2) + "\n")
+            fh.flush()
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def classify_earnings_timestamp_et(dt: datetime) -> str:
@@ -440,14 +457,7 @@ def seed_historical_earnings_json(
         "end_date": end_date.isoformat(),
         "events_by_symbol": events_by_symbol,
     }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_name(f"{out_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-    try:
-        tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_path, out_path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+    _atomic_write_json(out_path, payload)
 
     symbols_seeded = len(events_by_symbol)
     coverage_pct = round((symbols_seeded / len(clean_syms)) * 100.0, 2) if clean_syms else 0.0
@@ -636,16 +646,15 @@ class EarningsCalendarFeed:
     def _write_disk_cache(self, now: datetime, mapping: Dict[str, EarningsEvent]) -> None:
         if self.cache_path is None:
             return
+        payload = {
+            "updated_at": now.isoformat(),
+            "dates": {k: v.report_date.isoformat() for k, v in mapping.items()},
+            "events": {
+                k: {"date": v.report_date.isoformat(), "timing": v.timing}
+                for k, v in mapping.items()
+            },
+        }
         try:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "updated_at": now.isoformat(),
-                "dates": {k: v.report_date.isoformat() for k, v in mapping.items()},
-                "events": {
-                    k: {"date": v.report_date.isoformat(), "timing": v.timing}
-                    for k, v in mapping.items()
-                },
-            }
-            self.cache_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            _atomic_write_json(self.cache_path, payload)
         except Exception:
             pass
