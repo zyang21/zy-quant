@@ -6,6 +6,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -18,6 +19,34 @@ def default_project_root() -> Path:
     root = Path(__file__).resolve().parents[2]
     load_dotenv(root / ".env", override=False)
     return root
+
+
+def compute_config_signature(
+    root_dir: Path, universe_file: Optional[str] = None
+) -> tuple[Optional[tuple[int, int]], ...]:
+    """
+    Returns an immutable `(st_mtime_ns, st_size)` signature across all watched config files
+    so `TradingDaemon` and `ControlCenterApplication` reload only when a file actually changes.
+    """
+    cfg_dir = root_dir / "config"
+    uni_name = universe_file or "universe_100.yaml"
+    uni_path = Path(uni_name) if Path(uni_name).is_absolute() else (cfg_dir / uni_name)
+    watched = (
+        cfg_dir / "settings.json",
+        cfg_dir / "settings.local.json",
+        cfg_dir / "tiers.yaml",
+        cfg_dir / "watchlist_scoring.yaml",
+        cfg_dir / "strategy.yaml",
+        uni_path,
+    )
+    sig: list[Optional[tuple[int, int]]] = []
+    for path in watched:
+        try:
+            st = path.stat()
+            sig.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
 
 
 def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
@@ -108,7 +137,7 @@ class AlpacaDataConfig(BaseModel):
 class WebServerConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8088
-    auto_start_daemon: bool = True
+    auto_start_daemon: bool = False
 
 
 class RuntimeSettingsConfig(BaseModel):
@@ -356,7 +385,7 @@ class AppSettings(BaseModel):
 
     def resolve_schwab_token_path(self) -> Path:
         if bool(os.getenv("PYTEST_CURRENT_TEST")) and self.root_dir == default_project_root():
-            return self.root_dir / "data" / ".pytest_isolated_nonexistent_tokens.json"
+            return Path(tempfile.gettempdir()) / f"zy_quant_pytest_isolated_{os.getpid()}.json"
         raw_p = Path(self.runtime_cfg.schwab.token_path or "data/.schwab_tokens.json")
         return raw_p if raw_p.is_absolute() else (self.root_dir / raw_p)
 

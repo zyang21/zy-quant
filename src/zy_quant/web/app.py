@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import asyncio
 import logging
-import os
+import threading
+import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -16,59 +15,122 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from zy_quant.backtest.engine import BacktestEngine
-from zy_quant.config import AppSettings
+from zy_quant.config import AppSettings, compute_config_signature
 from zy_quant.fees import build_fee_model_for_provider
 from zy_quant.gateway.factory import create_broker_gateway
-from zy_quant.intel.market_hours import ET_TZ, get_us_market_session
+from zy_quant.intel.market_hours import (
+    ET_TZ,
+    get_us_market_session,
+    next_scheduled_daemon_wake,
+)
 from zy_quant.intel.watchlist_scorer import SwingWatchlistScorer
 from zy_quant.runtime.daemon import TradingDaemon
 from zy_quant.services.analytics import HistoryQueryService, PortfolioAnalyticsService
-from zy_quant.services.log_stream import RingBufferLogHandler
+from zy_quant.services.log_stream import OvernightLogTailer, RingBufferLogHandler
 from zy_quant.storage.state_store import StateStore
 from zy_quant.strategy.signals_swing import DailySwingSignalEngine
 
 
+def compute_daemon_telemetry(
+    store: StateStore, now_utc: Optional[datetime] = None
+) -> Dict[str, Any]:
+    """
+    Derives read-only daemon telemetry (`ACTIVE | SCHEDULED_STANDBY | STOPPED | STALE`),
+    today's `daily_pipeline_runs` progress, and next `ET_TZ` scheduled launchd wake from SQLite.
+    """
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    hb = store.get_flag("daemon_heartbeat")
+    today_iso = now.astimezone(ET_TZ).date().isoformat()
+    pipeline_runs = store.list_pipeline_runs(trading_date_iso=today_iso, limit=20)
+    next_wake = next_scheduled_daemon_wake(now)
+
+    daemon_status = "SCHEDULED_STANDBY"
+    if isinstance(hb, dict) and hb:
+        raw_state = str(
+            hb.get("state") or ("ACTIVE" if hb.get("alive") else "STOPPED")
+        ).strip().upper()
+        if raw_state == "ACTIVE":
+            ts_raw = hb.get("timestamp")
+            ts_dt: Optional[datetime] = None
+            if ts_raw:
+                try:
+                    ts_dt = datetime.fromisoformat(str(ts_raw))
+                    if ts_dt.tzinfo is None:
+                        ts_dt = ts_dt.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    ts_dt = None
+            sleep_m_raw = hb.get("next_sleep_minutes")
+            try:
+                sleep_m = float(sleep_m_raw) if sleep_m_raw is not None else 5.0
+            except (TypeError, ValueError):
+                sleep_m = 5.0
+            stale_limit_sec = max(180.0, sleep_m * 60.0 + 120.0)
+            if ts_dt is not None and (now - ts_dt).total_seconds() <= stale_limit_sec:
+                daemon_status = "ACTIVE"
+            else:
+                daemon_status = "STALE"
+        elif raw_state == "SCHEDULED_STANDBY":
+            daemon_status = "SCHEDULED_STANDBY"
+        elif raw_state == "STOPPED":
+            daemon_status = "STOPPED"
+        else:
+            daemon_status = "STALE"
+
+    return {
+        "daemon_status": daemon_status,
+        "daemon_running": daemon_status == "ACTIVE",
+        "daemon_heartbeat": hb,
+        "daily_pipeline_runs": pipeline_runs,
+        "next_scheduled_wake": next_wake,
+    }
+
+
 class ControlCenterApplication:
     """
-    Encapsulates backend application state, background scheduler lifecycle,
-    and domain services behind clean OOP boundaries.
+    Strict passive-observer Web Control Center (`com.zyquant.web`):
+      - Never registers broker order callbacks, reconciles orders/positions, or runs
+        an in-process trading scheduler loop.
+      - Tails `logs/overnight.log` owned by headless `com.zyquant.daemon`.
+      - Memoizes config reloads on `(st_mtime_ns, st_size)` under `_cfg_lock` and
+        caches `gateway.get_broker_status()` for 30 seconds.
     """
+
+    BROKER_STATUS_TTL_SEC = 30.0
 
     def __init__(self, settings: Optional[AppSettings] = None) -> None:
         self.settings = settings or AppSettings.load()
         self.log_buffer = RingBufferLogHandler(capacity=400)
         self._configure_logging()
+        self.log_tailer = OvernightLogTailer(
+            self.settings.root_dir / "logs" / "overnight.log", self.log_buffer
+        )
 
         self.store = StateStore(self.settings.resolve_db_path())
-        self.daemon = TradingDaemon(settings=self.settings, store=self.store)
+        self.daemon = TradingDaemon(
+            settings=self.settings, store=self.store, passive_observer=True
+        )
         self.portfolio_svc = PortfolioAnalyticsService(self.settings, self.store)
         self.history_svc = HistoryQueryService(self.store)
 
-        self.auto_loop_enabled: bool = False
-        self._auto_loop_task: Optional[asyncio.Task[None]] = None
-        self.logger = logging.getLogger("zy_quant.server")
+        self._cfg_lock = threading.RLock()
+        self._cfg_signature = compute_config_signature(
+            self.settings.root_dir,
+            getattr(self.settings.watchlist_cfg, "universe_file", None),
+        )
+        self._broker_status_lock = threading.Lock()
+        self._broker_status_cache: Optional[Dict[str, Any]] = None
+        self._broker_status_cached_at: float = 0.0
 
+        self.logger = logging.getLogger("zy_quant.server")
         self.logger.info(
-            "zy-quant initialized (profile=%s, broker=%s, env=%s)",
+            "zy-quant Web initialized in passive-observer mode (profile=%s, broker=%s, env=%s)",
             self.settings.active_tier_key,
             self.settings.runtime_cfg.broker_provider,
             self.daemon.gateway.trd_env_name,
         )
-        gw = self.daemon.gateway
-        should_probe = bool(
-            (
-                getattr(gw, "app_key", "")
-                and getattr(gw, "trd_env_name", "SIMULATE") == "REAL"
-                and getattr(gw, "token_path", Path("/nonexistent")).exists()
-            )
-            or (
-                self.settings.runtime_cfg.broker_provider == "alpaca_paper"
-                and hasattr(gw, "has_credentials")
-                and gw.has_credentials()
-            )
-        )
-        if should_probe and hasattr(gw, "connect") and gw.connect():
-            self.daemon.startup_reconcile()
 
     def _configure_logging(self) -> None:
         log_dir = self.settings.root_dir / "logs"
@@ -78,130 +140,121 @@ class ControlCenterApplication:
         logging.getLogger("httpx").setLevel(logging.WARNING)
         logging.getLogger("httpcore").setLevel(logging.WARNING)
 
+        # Single-rotator ownership: Web NEVER attaches RotatingFileHandler on logs/overnight.log
         if not any(isinstance(h, RingBufferLogHandler) for h in root_logger.handlers):
             root_logger.addHandler(self.log_buffer)
-        if not any(isinstance(h, RotatingFileHandler) for h in root_logger.handlers):
-            fh = RotatingFileHandler(
-                log_dir / "overnight.log", maxBytes=5_000_000, backupCount=3, encoding="utf-8"
+
+    def invalidate_broker_status_cache(self) -> None:
+        with self._broker_status_lock:
+            self._broker_status_cache = None
+            self._broker_status_cached_at = 0.0
+
+    def get_cached_broker_status(self, force_refresh: bool = False) -> Dict[str, Any]:
+        now_mono = time.monotonic()
+        with self._broker_status_lock:
+            if (
+                not force_refresh
+                and self._broker_status_cache is not None
+                and (now_mono - self._broker_status_cached_at) < self.BROKER_STATUS_TTL_SEC
+            ):
+                return dict(self._broker_status_cache)
+
+        fresh = self.daemon.gateway.get_broker_status()
+        with self._broker_status_lock:
+            self._broker_status_cache = dict(fresh)
+            self._broker_status_cached_at = time.monotonic()
+            return dict(self._broker_status_cache)
+
+    def refresh_config_if_needed(self) -> bool:
+        """
+        Thread-safe `(st_mtime_ns, st_size)` memoized config reload for Web passive observer.
+        Never registers broker order callbacks or calls `startup_reconcile()`.
+        """
+        with self._cfg_lock:
+            cfg_dir = self.settings.root_dir / "config"
+            if not (cfg_dir / "settings.json").exists() or not (cfg_dir / "strategy.yaml").exists():
+                return False
+            new_sig = compute_config_signature(
+                self.settings.root_dir,
+                getattr(self.settings.watchlist_cfg, "universe_file", None),
             )
-            fh.setFormatter(
-                logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+            if new_sig == self._cfg_signature:
+                return False
+
+            fresh = AppSettings.load(self.settings.root_dir)
+            fresh_sig = compute_config_signature(
+                fresh.root_dir,
+                getattr(fresh.watchlist_cfg, "universe_file", None),
             )
-            root_logger.addHandler(fh)
+            old_cfg = self.settings.runtime_cfg
+            new_cfg = fresh.runtime_cfg
+            old_env = self.settings.effective_trd_env
+            new_env = fresh.effective_trd_env
+            old_db_path = self.settings.resolve_db_path()
+            new_db_path = fresh.resolve_db_path()
 
-    async def start_auto_loop(self) -> None:
-        if not self.auto_loop_enabled:
-            self.auto_loop_enabled = True
-            self.logger.info("Background strategy scheduler active")
-            self._auto_loop_task = asyncio.create_task(self._scheduler_loop())
+            self.settings = fresh
+            self.daemon.settings = fresh
+            self.daemon._cfg_signature = fresh_sig
+            self.daemon.fee_model = build_fee_model_for_provider(new_cfg.broker_provider)
+            self.daemon.exit_engine.fee_model = self.daemon.fee_model
+            self.daemon.watchlist_scorer.cfg = fresh.watchlist_cfg
+            self.daemon.exit_engine.cfg = fresh.strategy_cfg.exit_models
+            self.daemon.risk_gate.daemon_cfg = fresh.strategy_cfg.daemon
+            self.daemon.swing_pipeline.swing_engine = DailySwingSignalEngine(
+                entry_cfg=fresh.strategy_cfg.entry,
+                regime_cfg=fresh.strategy_cfg.regime,
+                swing_cfg=fresh.strategy_cfg.swing,
+            )
+            self.daemon.swing_pipeline.swing_scorer = SwingWatchlistScorer(
+                cfg=fresh.watchlist_cfg,
+                swing_cfg=fresh.strategy_cfg.swing,
+            )
+            self.portfolio_svc.settings = fresh
 
-    async def stop_auto_loop(self) -> None:
-        self.auto_loop_enabled = False
-        if self._auto_loop_task is not None:
-            self._auto_loop_task.cancel()
-            self._auto_loop_task = None
-        self.logger.info("Background strategy scheduler paused")
+            if hasattr(self.daemon.market_data, "api_key"):
+                apca = fresh.runtime_cfg.alpaca
+                self.daemon.market_data.enabled = apca.enabled  # type: ignore[attr-defined]
+                self.daemon.market_data.api_key = (apca.api_key or "").strip()  # type: ignore[attr-defined]
+                self.daemon.market_data.secret_key = (apca.secret_key or "").strip()  # type: ignore[attr-defined]
+                self.daemon.market_data.feed = (apca.feed or "iex").strip().lower()  # type: ignore[attr-defined]
 
-    async def _scheduler_loop(self) -> None:
-        was_closed_logged = False
-        while self.auto_loop_enabled:
-            try:
-                res = await asyncio.to_thread(
-                    self.daemon.step_scheduled, self.settings.active_tier_key, False, False
+            if new_db_path != old_db_path:
+                new_store = StateStore(new_db_path)
+                self.store = new_store
+                self.daemon.store = new_store
+                self.daemon.risk_gate.store = new_store
+                self.portfolio_svc.store = new_store
+                self.history_svc.store = new_store
+                self.logger.info("Switched active ledger database to %s", new_db_path.name)
+
+            broker_changed = (
+                new_cfg.broker_provider != old_cfg.broker_provider
+                or new_env != old_env
+                or new_cfg.account_mode != old_cfg.account_mode
+                or new_cfg.schwab.model_dump() != old_cfg.schwab.model_dump()
+                or new_cfg.alpaca.model_dump() != old_cfg.alpaca.model_dump()
+                or new_cfg.alpaca_trading.model_dump() != old_cfg.alpaca_trading.model_dump()
+            )
+            if broker_changed:
+                if hasattr(self.daemon.gateway, "close"):
+                    self.daemon.gateway.close()
+                self.daemon.gateway = create_broker_gateway(fresh)
+                self.invalidate_broker_status_cache()
+                self.logger.info(
+                    "Hot-reloaded passive broker gateway (provider=%s, env=%s)",
+                    new_cfg.broker_provider,
+                    new_env,
                 )
-                if res.get("phase") == "MARKET_CLOSED" or not res.get("market_open", True):
-                    if not was_closed_logged:
-                        self.logger.info("%s", res.get("session_message", "Market closed — pipeline idle"))
-                        was_closed_logged = True
-                else:
-                    was_closed_logged = False
-                    self.logger.info(
-                        "Pipeline tick completed: phase=%s, regime=%s, entries=%d, exits=%d, next=%dm",
-                        res.get("phase", res.get("market_phase", "ACTIVE")),
-                        res.get("regime", "IDLE"),
-                        len(res.get("entries", [])),
-                        len(res.get("exits", [])),
-                        res.get("next_sleep_minutes", 5),
-                    )
-                sleep_s = max(30, int(res.get("next_sleep_minutes", 5) * 60))
-            except Exception as exc:
-                self.logger.error("Scheduler cycle error: %s", exc)
-                sleep_s = 60
 
-            for _ in range(sleep_s):
-                if not self.auto_loop_enabled:
-                    break
-                await asyncio.sleep(1)
-
-    def refresh_config_if_needed(self) -> None:
-        """Hot-reloads config/settings.json & config/*.yaml, including live SIMULATE <-> REAL DB & broker switches."""
-        fresh = AppSettings.load(self.settings.root_dir)
-        old_cfg = self.settings.runtime_cfg
-        new_cfg = fresh.runtime_cfg
-        old_env = self.settings.effective_trd_env
-        new_env = fresh.effective_trd_env
-
-        self.settings = fresh
-        self.daemon.settings = fresh
-        self.daemon.fee_model = build_fee_model_for_provider(new_cfg.broker_provider)
-        self.daemon.exit_engine.fee_model = self.daemon.fee_model
-        self.daemon.watchlist_scorer.cfg = fresh.watchlist_cfg
-        self.daemon.exit_engine.cfg = fresh.strategy_cfg.exit_models
-        self.daemon.risk_gate.daemon_cfg = fresh.strategy_cfg.daemon
-        self.daemon.swing_pipeline.swing_engine = DailySwingSignalEngine(
-            entry_cfg=fresh.strategy_cfg.entry,
-            regime_cfg=fresh.strategy_cfg.regime,
-            swing_cfg=fresh.strategy_cfg.swing,
-        )
-        self.daemon.swing_pipeline.swing_scorer = SwingWatchlistScorer(
-            cfg=fresh.watchlist_cfg,
-            swing_cfg=fresh.strategy_cfg.swing,
-        )
-        self.portfolio_svc.settings = fresh
-
-        if hasattr(self.daemon.market_data, "api_key"):
-            apca = fresh.runtime_cfg.alpaca
-            self.daemon.market_data.enabled = apca.enabled  # type: ignore[attr-defined]
-            self.daemon.market_data.api_key = (apca.api_key or "").strip()  # type: ignore[attr-defined]
-            self.daemon.market_data.secret_key = (apca.secret_key or "").strip()  # type: ignore[attr-defined]
-            self.daemon.market_data.feed = (apca.feed or "iex").strip().lower()  # type: ignore[attr-defined]
-
-        new_db_path = fresh.resolve_db_path()
-        if new_db_path != self.store.db_path:
-            new_store = StateStore(new_db_path)
-            self.store = new_store
-            self.daemon.store = new_store
-            self.daemon.risk_gate.store = new_store
-            self.portfolio_svc.store = new_store
-            self.history_svc.store = new_store
-            self.logger.info("Switched active ledger database to %s", new_db_path.name)
-
-        broker_changed = (
-            new_cfg.broker_provider != old_cfg.broker_provider
-            or new_env != old_env
-            or new_cfg.account_mode != old_cfg.account_mode
-            or new_cfg.schwab.model_dump() != old_cfg.schwab.model_dump()
-            or new_cfg.alpaca.model_dump() != old_cfg.alpaca.model_dump()
-            or new_cfg.alpaca_trading.model_dump() != old_cfg.alpaca_trading.model_dump()
-        )
-        if broker_changed:
-            if hasattr(self.daemon.gateway, "close"):
-                self.daemon.gateway.close()
-            self.daemon.gateway = create_broker_gateway(fresh)
-            self.daemon.gateway.register_order_callback(self.daemon.on_broker_order_update)
-            rec = self.daemon.startup_reconcile()
-            self.logger.info(
-                "Hot-reloaded broker gateway (provider=%s, env=%s, connected=%s)",
-                new_cfg.broker_provider,
-                new_env,
-                rec.get("broker_connected"),
-            )
+            self._cfg_signature = fresh_sig
+            return True
 
     def get_sanitized_connection_status(
         self, raw_broker: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """Returns broker connection health & data integrity alerts without exposing secrets."""
-        raw = raw_broker if raw_broker is not None else self.daemon.gateway.get_broker_status()
+        raw = raw_broker if raw_broker is not None else self.get_cached_broker_status()
         connected = bool(raw.get("connected"))
         prov = str(raw.get("broker_provider") or self.settings.runtime_cfg.broker_provider or "schwab")
         prov_label = {
@@ -267,25 +320,48 @@ class ControlCenterApplication:
         }
 
     def get_git_revision(self) -> Dict[str, str]:
-        """Reads active Git branch and short commit SHA directly from `.git` metadata."""
-        git_dir = self.settings.root_dir / ".git"
-        head_file = git_dir / "HEAD"
-        if not head_file.exists():
-            return {"branch": "unknown", "commit": ""}
+        """Reads active Git branch and short commit SHA from `.git` metadata (supports linked worktrees)."""
+        git_entry = self.settings.root_dir / ".git"
         try:
+            git_dir = git_entry
+            if git_entry.is_file():
+                raw_ptr = git_entry.read_text(encoding="utf-8").strip()
+                if raw_ptr.startswith("gitdir:"):
+                    ptr_path = Path(raw_ptr.split(":", 1)[1].strip())
+                    git_dir = (
+                        ptr_path
+                        if ptr_path.is_absolute()
+                        else (self.settings.root_dir / ptr_path).resolve()
+                    )
+            head_file = git_dir / "HEAD"
+            if not head_file.exists():
+                return {"branch": "unknown", "commit": ""}
+
+            common_dir = git_dir
+            commondir_file = git_dir / "commondir"
+            if commondir_file.is_file():
+                rel_common = Path(commondir_file.read_text(encoding="utf-8").strip())
+                common_dir = (
+                    rel_common
+                    if rel_common.is_absolute()
+                    else (git_dir / rel_common).resolve()
+                )
+
             head_val = head_file.read_text(encoding="utf-8").strip()
             if head_val.startswith("ref: "):
                 ref_rel = head_val[5:].strip()
                 branch = ref_rel.replace("refs/heads/", "")
-                ref_file = git_dir / ref_rel
-                if ref_file.exists():
-                    sha = ref_file.read_text(encoding="utf-8").strip()[:7]
-                    return {"branch": branch, "commit": sha}
-                packed = git_dir / "packed-refs"
-                if packed.exists():
-                    for line in packed.read_text(encoding="utf-8").splitlines():
-                        if not line.startswith("#") and line.endswith(f" {ref_rel}"):
-                            return {"branch": branch, "commit": line.split()[0][:7]}
+                for base_dir in (git_dir, common_dir):
+                    ref_file = base_dir / ref_rel
+                    if ref_file.is_file():
+                        sha = ref_file.read_text(encoding="utf-8").strip()[:7]
+                        return {"branch": branch, "commit": sha}
+                for base_dir in (git_dir, common_dir):
+                    packed = base_dir / "packed-refs"
+                    if packed.is_file():
+                        for line in packed.read_text(encoding="utf-8").splitlines():
+                            if not line.startswith("#") and line.endswith(f" {ref_rel}"):
+                                return {"branch": branch, "commit": line.split()[0][:7]}
                 return {"branch": branch, "commit": ""}
             return {"branch": "detached", "commit": head_val[:7]}
         except Exception:
@@ -339,17 +415,10 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    auto_env = os.getenv("ZY_AUTO_START_DAEMON")
-    should_auto = (
-        auto_env == "1"
-        if auto_env is not None
-        else ctx.settings.runtime_cfg.web.auto_start_daemon
-    )
-    if should_auto:
-        await ctx.start_auto_loop()
+    # Web hosts strictly passive observation — zero in-process daemon scheduler loop!
     yield
-    await ctx.stop_auto_loop()
-    ctx.daemon.gateway.close()
+    if hasattr(ctx.daemon.gateway, "close"):
+        ctx.daemon.gateway.close()
 
 
 app = FastAPI(title="zy-quant", version="0.2.0", lifespan=_lifespan)
@@ -388,71 +457,27 @@ def serve_spa() -> FileResponse:
 @app.get("/api/overview")
 def get_dashboard() -> Dict[str, Any]:
     ctx.refresh_config_if_needed()
-    regime = ctx.store.get_flag("latest_regime")
-    if regime is None:
-        if ctx.settings.strategy_cfg.mode == "swing_1d":
-            pipe = ctx.daemon.swing_pipeline
-            today_et = datetime.now(timezone.utc).astimezone(ET_TZ).date()
-            scan_syms = [u.symbol for u in ctx.daemon._select_quota_safe_universe()]
-            d_map = pipe._fetch_260d_universe(scan_syms)
-            snap = pipe.swing_engine.evaluate_regime(
-                qqq_daily=d_map.get("QQQ", []),
-                spy_daily=d_map.get("SPY", []),
-                universe_daily=d_map,
-                as_of_date=today_et,
-            )
-            regime = {
-                "light": snap.light.value,
-                "mode": "swing_1d",
-                "qqq_price": round(snap.qqq_price, 2),
-                "qqq_vwap": round(snap.qqq_vwap, 2),
-                "qqq_sma20": round(snap.qqq_sma20, 2),
-                "qqq_sma50": snap.qqq_sma50,
-                "qqq_sma200": snap.qqq_sma200,
-                "spy_price": round(snap.spy_price, 2),
-                "spy_sma50": snap.spy_sma50,
-                "spy_sma200": snap.spy_sma200,
-                "breadth_above_sma50_pct": snap.breadth_above_sma50_pct,
-                "qqq_intraday_return_pct": round(snap.qqq_intraday_return * 100.0, 2),
-                "vix_level": round(snap.vix_level, 2),
-                "recommended_scan_minutes": snap.recommended_scan_minutes,
-                "reason": snap.reason,
-                "evaluated_at": snap.evaluated_at.isoformat(),
-            }
-            ctx.store.set_flag("latest_regime", regime)
-            if not ctx.store.get_watchlist_scores():
-                earn_ev = ctx.daemon.earnings_feed.get_upcoming_events(
-                    symbols=scan_syms, ref_day=today_et, allow_network=False
-                )
-                scored = pipe.swing_scorer.rank_swing_universe(
-                    quotes={},
-                    daily_bars_map=d_map,
-                    qqq_daily_bars=d_map.get("QQQ", []),
-                    regime_light=snap.light,
-                    as_of_date=today_et,
-                    earnings_events=earn_ev,
-                )
-                if scored:
-                    ctx.store.save_watchlist_scores(scored, prune_stale=True)
-        else:
-            snap = ctx.daemon.evaluate_regime()
-            regime = ctx.store.get_flag("latest_regime")
-            if not ctx.store.get_watchlist_scores():
-                ctx.daemon.refresh_watchlist(snap, check_edgar=False)
-
-    raw_broker = ctx.daemon.gateway.get_broker_status()
+    regime = ctx.store.get_flag("latest_regime") or {}
+    raw_broker = ctx.get_cached_broker_status()
     live_snap = ctx.portfolio_svc.build_live_portfolio_snapshot(
-        broker_summary=raw_broker.get("account_summary")
+        broker_summary=raw_broker.get("account_summary"),
+        persist_curve=False,
     )
-    session_status = asdict(get_us_market_session())
+    now_utc = datetime.now(timezone.utc)
+    session_status = asdict(get_us_market_session(now_utc))
     conn_status = ctx.get_sanitized_connection_status(raw_broker=raw_broker)
+    telemetry = compute_daemon_telemetry(ctx.store, now_utc=now_utc)
 
     return {
-        "server_time_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "server_time_utc": now_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
         "git_revision": ctx.get_git_revision(),
         "market_session": session_status,
         "connection": conn_status,
-        "daemon_running": ctx.auto_loop_enabled,
+        "daemon_status": telemetry["daemon_status"],
+        "daemon_running": telemetry["daemon_running"],
+        "daemon_heartbeat": telemetry["daemon_heartbeat"],
+        "daily_pipeline_runs": telemetry["daily_pipeline_runs"],
+        "next_scheduled_wake": telemetry["next_scheduled_wake"],
         "halt_state": ctx.store.get_halt_state(),
         "regime": regime,
         "portfolio": live_snap["portfolio"],
@@ -523,36 +548,40 @@ def get_backend_logs(
     level: Optional[str] = Query(default=None),
     limit: int = Query(default=150, ge=1, le=400),
 ) -> Dict[str, Any]:
+    ctx.log_tailer.poll()
     entries = ctx.log_buffer.query(since_id=since_id, level=level, limit=limit)
     return {
         "logs": entries,
-        "latest_id": entries[-1]["id"] if entries else since_id,
+        "latest_id": ctx.log_buffer.latest_id,
     }
 
 
 @app.post("/api/scan")
 def trigger_manual_scan() -> Dict[str, Any]:
-    ctx.daemon._last_watchlist_scan_at = None
-    cycle = ctx.daemon.step_scheduled(
-        tier_override=ctx.settings.active_tier_key,
+    ctx.refresh_config_if_needed()
+    cycle = ctx.daemon.swing_pipeline.run_readonly_scan(
         check_edgar=False,
-        force_when_closed=True,
+        reconcile_orders=False,
     )
     ctx.logger.info(
-        "Manual market scan completed: phase=%s, regime=%s",
-        cycle.get("phase", cycle.get("market_phase", "MANUAL")),
+        "Read-only market scan completed: phase=%s, regime=%s, persisted=%s",
+        cycle.get("phase", "MANUAL"),
         cycle.get("regime", "OK"),
+        cycle.get("watchlist_refreshed", False),
     )
     return {"cycle": cycle}
 
 
 @app.post("/api/daemon/toggle")
 async def toggle_daemon(req: DaemonToggleRequest) -> Dict[str, Any]:
-    if req.running:
-        await ctx.start_auto_loop()
-    else:
-        await ctx.stop_auto_loop()
-    return {"daemon_running": ctx.auto_loop_enabled}
+    _ = req
+    raise HTTPException(
+        status_code=409,
+        detail=(
+            "In-process Web daemon loop is disabled by single-writer architecture; "
+            "scheduled trading runs exclusively in com.zyquant.daemon."
+        ),
+    )
 
 
 @app.post("/api/halt")

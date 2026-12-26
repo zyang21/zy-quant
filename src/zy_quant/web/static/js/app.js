@@ -131,6 +131,20 @@ class QuantWorkspaceApp {
       ? statusBadge(`API Connected · ${conn.execution_mode}`, 'up')
       : statusBadge(`Fallback Feed · ${conn.execution_mode}`, 'warn');
 
+    // Decoupled Daemon Standby / Active Status Badge
+    const daemonBadgeEl = document.getElementById('hdrDaemonBadge');
+    if (daemonBadgeEl) {
+      const dStatus = d.daemon_status || (d.daemon_running ? 'ACTIVE' : 'SCHEDULED_STANDBY');
+      const dBadgeMap = {
+        ACTIVE: { text: 'Daemon Active', variant: 'up', pulse: true },
+        SCHEDULED_STANDBY: { text: 'Daemon Standby', variant: 'neutral', pulse: false },
+        STOPPED: { text: 'Daemon Stopped', variant: 'warn', pulse: false },
+        STALE: { text: 'Daemon Stale', variant: 'down', pulse: true },
+      };
+      const db = dBadgeMap[dStatus] || dBadgeMap.SCHEDULED_STANDBY;
+      daemonBadgeEl.innerHTML = statusBadge(db.text, db.variant, db.pulse);
+    }
+
     // Market Open/Closed Badge
     document.getElementById('hdrMarketBadge').innerHTML = ms.is_open
       ? statusBadge('US Market Open', 'up')
@@ -147,9 +161,9 @@ class QuantWorkspaceApp {
       haltBtn.className = 'btn btn-danger';
     }
 
-    // Data Integrity / Fallback Banner (Explicit alert whenever fallback or synthetic data is active)
+    // Data Integrity / Broker & OAuth Alert Banner (always surface conn.fallback_alert even with Alpaca active)
     const fbBanner = document.getElementById('fallbackAlertBanner');
-    if (conn.is_fallback_or_fake && conn.fallback_alert) {
+    if (conn.fallback_alert) {
       fbBanner.style.display = 'flex';
       document.getElementById('fallbackAlertText').textContent = `ALERT: ${conn.fallback_alert}`;
     } else {

@@ -23,7 +23,7 @@ Authoritative operating manual for AI agents working in `/Users/yangzhang/Dev/zy
 2. **Zero-Tolerance Secret & State Isolation:**
    - **NEVER** write `alpaca.api_key`, `alpaca.secret_key`, `schwab.app_key`, `schwab.app_secret`, `schwab.account_hash`, webhook URLs, or private LAN/Tailscale host IPs into tracked `config/settings.json` or any tracked source/test file.
    - Secrets belong **exclusively** in gitignored `config/settings.local.json` (`chmod 600`), and OAuth2 tokens belong **exclusively** in gitignored `data/.schwab_tokens.json` (`chmod 600`). `AppSettings.load()` enforces a hard `SECURITY BLOCK` exception if secret keys appear in `config/settings.json`, and blocks `trd_env == "REAL"` whenever a paper-only `broker_provider` (`alpaca_paper`, `paper_local`) is active.
-   - Never stage or commit `data/*.db*`, `data/.schwab_tokens*`, `data/cache/`, `data/.manual_start`, `logs/`, or `.env`.
+   - Never stage or commit `data/*.db*`, `data/.schwab_tokens*`, `data/cache/`, `logs/`, or `.env`.
 3. **Physical Environment Separation:**
    - Paper simulation (`SIMULATE`) writes strictly to `data/zy_quant_sim.db`.
    - Live brokerage (`REAL`) writes strictly to `data/zy_quant_real.db`.
@@ -62,7 +62,7 @@ Every strategy, adapter, risk-gate, or backtest change **must** respect these do
 5. **Concurrency, Idempotency & macOS Daemon Safety:**
    - Order state transitions (`ZyTradeOrderHandler` push callbacks + `reconcile_open_orders()` polling) must acquire `self._order_lock` and settle strictly by incremental `delta_shares = filled_shares - reconciled_shares`.
    - SQLite schema changes in `StateStore._init_db()` must be idempotent (`CREATE TABLE IF NOT EXISTS` + column existence checks before `ALTER TABLE`).
-   - `launchd` runs `deploy/run_daemon.sh` with `WorkingDirectory=/tmp`: never assume `cwd` is repo root; never use interactive `sudo` inside daemon/stop scripts (use `sudo -n` with warning fallback); preserve `data/.manual_start` vs. scheduled `StartCalendarInterval` auto-exit semantics (`./deploy/stop.sh --superkill` completely uninstalls `launchd` + `pmset` on Dev hosts).
+   - `launchd` runs resident `com.zyquant.web` (`zy-quant dashboard`, zero `caffeinate`) and scheduled `com.zyquant.daemon` (`deploy/run_daemon.sh` -> `caffeinate -is zy-quant daemon --scheduled`) with `WorkingDirectory=/tmp`: never assume `cwd` is repo root; never use interactive `sudo` inside daemon/start/stop scripts (use `sudo -n` with warning fallback); keep single-writer broker/SQLite isolation between Web and Daemon (`./deploy/stop.sh --superkill` completely uninstalls both `launchd` services + `pmset` on Dev hosts).
 6. **Mandatory Multi-Cycle Empirical A/B Benchmark & Anti-Over-Engineering Gate:**
    - **Never over-engineer functions, abstractions, or mathematical formulas:** Every extra state branch, indirection layer, or free parameter in a formula multiplies the risk of silent miscalculation, backtest-to-live divergence, overfitting, and edge-case bugs. Prefer flat, auditable, closed-form arithmetic and single-path control flow where every term has a clear physical/financial meaning.
    - **Never adopt a new strategy concept, indicator, exit rule, or polling cadence on theoretical intuition or a single 1–1.5Y window alone** (single regimes create false `+30%` mirages that vanish or reverse in adjacent years).
@@ -149,7 +149,7 @@ Launch a **separate `Review Agent`** (`task` tool with fresh context, or dedicat
 | **`G3` Calendar & Timezones** | All `.date()` calls anchored to `ET_TZ`? Early-close (`13:00 ET`) & RTH filters honored? `BMO` (`T-1`) vs. `AMC` (`T-0`) earnings timing handled safely? |
 | **`G4` Risk & Sizing Math** | Does `ATR` timeframe (`1d` vs `15m`) match stop multipliers and `max_hard_stop_pct` without silent clamping? Portfolio heat & single-name/sector caps enforced? |
 | **`G5` State, Locks & Recovery** | `_order_lock` + `delta_shares` idempotency intact under concurrent push + poll? SQLite migrations backward-compatible with existing `data/zy_quant_*.db`? |
-| **`G6` Daemon, CLI & Deploy** | `WorkingDirectory=/tmp` imports clean? English-only shell scripts? `.manual_start` vs scheduled auto-exit preserved? Non-interactive `sudo -n`? Web API sanitized against secret leaks? |
+| **`G6` Daemon, CLI & Deploy** | `WorkingDirectory=/tmp` imports clean? English-only shell scripts? Dual `com.zyquant.web` (zero `caffeinate`) + `com.zyquant.daemon` (scheduled auto-exit) isolation preserved? Non-interactive `sudo -n`? Web API sanitized against secret leaks? |
 | **`G7` Spec & Test Completeness** | Every bullet in `TODO.md` implemented and covered by deterministic automated tests (no network-flaky unit tests)? |
 | **`G8` Multi-Cycle A/B & Anti-Over-Engineering** | Did a controlled `2021–2026` multi-regime A/B benchmark prove a real upgrade over current & prior baselines? Is any function, abstraction, or mathematical equation over-engineered where simpler, auditable arithmetic avoids backtest/live miscalculation risk? |
 
@@ -168,10 +168,10 @@ Once `Review Agent` approves and the user confirms merge:
    .venv/bin/pytest -v
    ```
 2. Move the completed `[Pn]` milestone from `TODO.md` into `HISTORY.md` (Section 3B) and commit `docs(roadmap): archive [Pn] to HISTORY.md` (either on the feature branch right before merge or on `main`).
-3. Push `main` (and feature branch if requested) to `origin`. **Only** restart the local background service if `com.zyquant.daemon` is intentionally enabled on this host (keep Dev Mac stopped via `./deploy/stop.sh --superkill` so it never competes with Prod `MacBook-Air.local` on Schwab/Alpaca APIs or submits duplicate orders):
+3. Push `main` (and feature branch if requested) to `origin`. **Only** restart the local background services if `com.zyquant.web` or `com.zyquant.daemon` is intentionally enabled on this host (keep Dev Mac stopped via `./deploy/stop.sh --superkill` so it never competes with Prod `MacBook-Air.local` on Schwab/Alpaca APIs or submits duplicate orders):
    ```bash
    git push origin main
-   if launchctl print "gui/$(id -u)/com.zyquant.daemon" >/dev/null 2>&1; then
+   if launchctl print "gui/$(id -u)/com.zyquant.web" >/dev/null 2>&1 || launchctl print "gui/$(id -u)/com.zyquant.daemon" >/dev/null 2>&1; then
      .venv/bin/zy-quant service restart
      curl -sS --max-time 5 http://127.0.0.1:8088/api/dashboard | .venv/bin/python -c "import sys,json; print(json.load(sys.stdin)['git_revision'])"
    fi

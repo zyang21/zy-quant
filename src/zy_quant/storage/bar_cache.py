@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, Iterator, List, Optional, Sequence
 
 from zy_quant.models import Bar
 
@@ -16,20 +17,31 @@ class HistoricalBarCache:
     - Supports incremental delta fetching so only uncached historical windows hit Alpaca REST API
     """
 
+    UPSERT_CHUNK_SIZE = 5000
+
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=30000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS market_bars (
@@ -74,9 +86,7 @@ class HistoricalBarCache:
             )
             for b in bars
         ]
-        with self._connect() as conn:
-            conn.executemany(
-                """
+        sql = """
                 INSERT INTO market_bars(symbol, timeframe, ts_epoch, ts_iso, open, high, low, close, volume)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(symbol, timeframe, ts_epoch) DO UPDATE SET
@@ -85,9 +95,11 @@ class HistoricalBarCache:
                     low=excluded.low,
                     close=excluded.close,
                     volume=excluded.volume
-                """,
-                rows,
-            )
+                """
+        for idx in range(0, len(rows), self.UPSERT_CHUNK_SIZE):
+            chunk = rows[idx : idx + self.UPSERT_CHUNK_SIZE]
+            with self._connect() as conn:
+                conn.executemany(sql, chunk)
         return len(rows)
 
     def get_bars(
